@@ -234,13 +234,14 @@ impl Default for ApiConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq, Default)]
 pub enum PairingEncryption {
     #[serde(rename = "none")]
     None,
     #[serde(rename = "x25519")]
     X25519,
     #[serde(rename = "ml-kem-768")]
+    #[default]
     MlKem768,
 }
 
@@ -268,12 +269,6 @@ impl PairingEncryption {
             Self::MlKem768 => Self::X25519,
             Self::X25519 => Self::None,
         }
-    }
-}
-
-impl Default for PairingEncryption {
-    fn default() -> Self {
-        Self::MlKem768
     }
 }
 
@@ -1705,7 +1700,7 @@ fn load_config_document(data_dir: &PathBuf) -> anyhow::Result<DocumentMut> {
     }
 }
 
-fn write_config_document(data_dir: &PathBuf, document: &DocumentMut) -> anyhow::Result<()> {
+fn write_config_document(data_dir: &Path, document: &DocumentMut) -> anyhow::Result<()> {
     secure_fs::ensure_owner_only_dir(data_dir)
         .with_context(|| format!("failed to create config directory {}", data_dir.display()))?;
     let path = data_dir.join("config.toml");

@@ -118,7 +118,7 @@ mod tests {
     #[test]
     fn actual_ansi_positions_survive_terminal_width_disagreements() {
         let symbols = ["│", "·", "A", "─", "中", " ", "↑", "│"];
-        let cells = symbols.map(|symbol| Cell::new(symbol));
+        let cells = symbols.map(Cell::new);
         let positions = [0, 1, 2, 3, 4, 6, 7, 8];
         let content = || positions.iter().zip(&cells).map(|(&x, cell)| (x, 2, cell));
         let mut old = Vec::new();
@@ -179,15 +179,15 @@ mod tests {
                     screen[y as usize][col as usize] = Some((x, width, ch));
                 }
             }
-            for y in 0..6 {
-                for x in 0..32 {
+            for (y, row) in screen.iter().enumerate() {
+                for (x, cell) in row.iter().enumerate() {
                     let expected = match (x, y) {
                         (0 | 31, 0 | 5) => '+',
                         (_, 0 | 5) => '-',
                         (0 | 31, _) => '|',
                         _ => continue,
                     };
-                    assert_eq!(screen[y][x].map(|(_, _, ch)| ch), Some(expected));
+                    assert_eq!(cell.map(|(_, _, ch)| ch), Some(expected));
                 }
             }
         }

@@ -794,9 +794,14 @@ mod tests {
         .unwrap();
 
         let store = ConversationStore::new(root.clone()).await.unwrap();
-        let first = migrate_legacy_codex_sessions(&root, &[workspace_root.clone()], &store, true)
-            .await
-            .unwrap();
+        let first = migrate_legacy_codex_sessions(
+            &root,
+            std::slice::from_ref(&workspace_root),
+            &store,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(first.imported, 1);
         assert_eq!(first.skipped, 0);
         assert_eq!(
@@ -826,9 +831,14 @@ mod tests {
         );
         assert!(provider_state.recoverable);
 
-        let second = migrate_legacy_codex_sessions(&root, &[workspace_root.clone()], &store, true)
-            .await
-            .unwrap();
+        let second = migrate_legacy_codex_sessions(
+            &root,
+            std::slice::from_ref(&workspace_root),
+            &store,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(second.imported, 0);
         assert_eq!(second.already_imported, 1);
         assert_eq!(store.list().await.unwrap().len(), 1);
@@ -847,9 +857,14 @@ mod tests {
             .unwrap()
             .write_all(format!("{}\n", appended).as_bytes())
             .unwrap();
-        let third = migrate_legacy_codex_sessions(&root, &[workspace_root.clone()], &store, true)
-            .await
-            .unwrap();
+        let third = migrate_legacy_codex_sessions(
+            &root,
+            std::slice::from_ref(&workspace_root),
+            &store,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(third.imported, 1);
         let manifests_after_append = store.list().await.unwrap();
         assert_eq!(manifests_after_append.len(), 1);
@@ -905,10 +920,15 @@ mod tests {
 
         let store = ConversationStore::new(root.clone()).await.unwrap();
         assert_eq!(
-            migrate_legacy_codex_sessions(&root, &[workspace_root.clone()], &store, true)
-                .await
-                .unwrap()
-                .imported,
+            migrate_legacy_codex_sessions(
+                &root,
+                std::slice::from_ref(&workspace_root),
+                &store,
+                true
+            )
+            .await
+            .unwrap()
+            .imported,
             1
         );
         let conversation_id = store.list().await.unwrap()[0].id.clone();
@@ -939,9 +959,14 @@ mod tests {
             )
             .unwrap();
 
-        let report = migrate_legacy_codex_sessions(&root, &[workspace_root.clone()], &store, true)
-            .await
-            .unwrap();
+        let report = migrate_legacy_codex_sessions(
+            &root,
+            std::slice::from_ref(&workspace_root),
+            &store,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(report.imported, 0);
         assert_eq!(report.skipped, 1);
         let replay = store.replay(&conversation_id, 0, 10).await.unwrap();

@@ -571,7 +571,7 @@ mod tests {
         for path in ["../outside.txt", "/abs.txt", "", "dir/../../x"] {
             assert!(fixture.diff(path).await.is_err(), "path {path:?} accepted");
         }
-        let result = file(&[fixture.root.clone()], &fixture.root, "a.txt").await;
+        let result = file(std::slice::from_ref(&fixture.root), &fixture.root, "a.txt").await;
         assert!(matches!(result, Err(AppError::InvalidRequest(_))));
     }
 }

@@ -311,7 +311,7 @@ async fn run_locked(
     workspace: &Path,
     request: &GitRunRequest,
 ) -> Result<GitRunResponse> {
-    let repository = resolve_repository(&configured_roots, &workspace).await?;
+    let repository = resolve_repository(configured_roots, workspace).await?;
     let repository = match (&request.action, repository) {
         (GitAction::Initial, Some(repository)) if repository == workspace => repository,
         (GitAction::Initial, Some(_)) => {
@@ -330,7 +330,7 @@ async fn run_locked(
         (_, None) => return Err(AppError::GitRepositoryNotFound),
     };
     if repository.join(".git").exists() {
-        validate_mutation_repository_metadata(&configured_roots, &repository).await?;
+        validate_mutation_repository_metadata(configured_roots, &repository).await?;
         validate_mutation_execution_config(&repository).await?;
         // Refuse a push the remote cannot get before commit-push commits.
         if request.action.is_push() {
@@ -356,7 +356,7 @@ async fn run_locked(
     match request.action {
         GitAction::Initial => {
             run_step(&repository, git_args(&["init"]), "git init", &mut output).await?;
-            validate_mutation_repository_metadata(&configured_roots, &repository).await?;
+            validate_mutation_repository_metadata(configured_roots, &repository).await?;
             validate_mutation_execution_config(&repository).await?;
             if request.include_unstaged {
                 run_step(
@@ -389,7 +389,7 @@ async fn run_locked(
                 )
                 .await?;
             }
-            let summary = summarize_repository(&configured_roots, &repository).await?;
+            let summary = summarize_repository(configured_roots, &repository).await?;
             let fallback = format_commit_message(&summary);
             let message = commit_message(request.message.as_deref(), &fallback)?;
             run_step(

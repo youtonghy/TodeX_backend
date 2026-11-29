@@ -224,7 +224,7 @@ impl KanbanTaskStore {
                 .then_with(|| left.id.cmp(&right.id))
         });
         prune_tombstones(&mut tasks, now);
-        enforce_task_limit(&mut tasks, owner_id)?;
+        enforce_task_limit(&tasks, owner_id)?;
         let snapshot = KanbanTaskSnapshot {
             tasks,
             updated_at: now,

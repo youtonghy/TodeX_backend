@@ -243,7 +243,9 @@ fn parse_log_z(bytes: &[u8]) -> Result<Vec<GitLogCommit>> {
         return Err(malformed("log record"));
     }
     fields
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|record| {
             let sha = std::str::from_utf8(record[0]).map_err(|_| malformed("commit id"))?;
             if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {

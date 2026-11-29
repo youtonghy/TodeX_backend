@@ -5773,7 +5773,7 @@ mod tests {
         );
         // Each snapshot follows the tool card that caused it.
         let position = |predicate: &dyn Fn(&crate::conversation::ConversationEvent) -> bool| {
-            events.iter().position(|event| predicate(event)).unwrap()
+            events.iter().position(predicate).unwrap()
         };
         assert!(
             position(&|event| event.event_type == "tool.completed"

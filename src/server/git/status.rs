@@ -152,10 +152,10 @@ fn parse_status_z(bytes: &[u8]) -> Result<StatusPaths> {
         let path = &record[3..];
         // Porcelain -z lists destination then the old path as a separate field.
         // A rename/copy is still one changed file.
-        if status.iter().any(|byte| matches!(byte, b'R' | b'C')) {
-            if records.next().is_none_or(|path| path.is_empty()) {
-                return Err(malformed("rename record"));
-            }
+        if status.iter().any(|byte| matches!(byte, b'R' | b'C'))
+            && records.next().is_none_or(|path| path.is_empty())
+        {
+            return Err(malformed("rename record"));
         }
         changed_paths.insert(path.to_vec());
         if status == b"??" {
@@ -355,7 +355,9 @@ mod tests {
     async fn status_resolves_main_linked_and_subdirectories_without_scanning_children() {
         let fixture = Fixture::new().await;
         fixture.commit().await;
-        let not_repository = read(&[fixture.root.clone()], &fixture.root).await.unwrap();
+        let not_repository = read(std::slice::from_ref(&fixture.root), &fixture.root)
+            .await
+            .unwrap();
         assert!(
             !not_repository.initialized,
             "a child repository must not be scanned"
@@ -372,7 +374,9 @@ mod tests {
         assert_eq!(main.changed_files, 0);
         let nested = fixture.repo.join("nested");
         fs::create_dir(&nested).unwrap();
-        let nested_status = read(&[fixture.root.clone()], &nested).await.unwrap();
+        let nested_status = read(std::slice::from_ref(&fixture.root), &nested)
+            .await
+            .unwrap();
         assert_eq!(nested_status.repository_path, main.repository_path);
         assert_eq!(nested_status.branch, main.branch);
         let linked = fixture.root.join("linked");
@@ -387,7 +391,9 @@ mod tests {
                 linked.to_str().unwrap(),
             ])
             .await;
-        let linked_status = read(&[fixture.root.clone()], &linked).await.unwrap();
+        let linked_status = read(std::slice::from_ref(&fixture.root), &linked)
+            .await
+            .unwrap();
         assert_eq!(linked_status.worktree_kind, Some(GitWorktreeKind::Linked));
         assert_eq!(linked_status.branch.as_deref(), Some("linked"));
         assert_eq!(linked_status.changed_files, 0);

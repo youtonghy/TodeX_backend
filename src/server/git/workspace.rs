@@ -296,9 +296,9 @@ pub(crate) async fn operate(
     #[cfg(not(unix))]
     {
         let _ = (roots, data_dir, workspace, operation);
-        return Err(AppError::Unsupported(
+        Err(AppError::Unsupported(
             "Fixed Git mutations require Unix process isolation".to_owned(),
-        ));
+        ))
     }
     #[cfg(unix)]
     {
@@ -696,7 +696,13 @@ mod tests {
             }
         }
         async fn action(&self, operation: GitOperation) -> Result<GitOperationResponse> {
-            operate(&[self.root.clone()], &self.data, &self.repo, &operation).await
+            operate(
+                std::slice::from_ref(&self.root),
+                &self.data,
+                &self.repo,
+                &operation,
+            )
+            .await
         }
         async fn seed(&self) {
             self.action(GitOperation::Init {}).await.unwrap();
@@ -738,12 +744,12 @@ mod tests {
     #[tokio::test]
     async fn init_branch_and_worktree_lifecycle_preserves_commits_and_branches() {
         let fixture = Fixture::new();
-        let before = snapshot(&[fixture.root.clone()], &fixture.repo)
+        let before = snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
             .await
             .unwrap();
         assert!(!before.initialized);
         fixture.action(GitOperation::Init {}).await.unwrap();
-        let initialized = snapshot(&[fixture.root.clone()], &fixture.repo)
+        let initialized = snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
             .await
             .unwrap();
         assert!(initialized.initialized);
@@ -773,7 +779,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let before_branch = snapshot(&[fixture.root.clone()], &fixture.repo)
+        let before_branch = snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
             .await
             .unwrap()
             .current_branch;
@@ -785,7 +791,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            snapshot(&[fixture.root.clone()], &fixture.repo)
+            snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
                 .await
                 .unwrap()
                 .current_branch,
@@ -806,7 +812,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let state = snapshot(&[fixture.root.clone()], &fixture.repo)
+        let state = snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
             .await
             .unwrap();
         assert_eq!(state.current_branch, "feature");
@@ -836,7 +842,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!tree.exists());
-        assert!(snapshot(&[fixture.root.clone()], &fixture.repo)
+        assert!(snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
             .await
             .unwrap()
             .branches
@@ -1026,7 +1032,7 @@ mod tests {
             .await
             .unwrap();
         assert!(tree.join("README.md").exists());
-        assert!(snapshot(&[fixture.root.clone()], &fixture.repo)
+        assert!(snapshot(std::slice::from_ref(&fixture.root), &fixture.repo)
             .await
             .unwrap()
             .worktrees

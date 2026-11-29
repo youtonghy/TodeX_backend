@@ -1924,9 +1924,7 @@ impl PermissionBroker {
         if sink.agent_call {
             requested["lifetime"] = json!("call");
         }
-        if let Err(error) = sink.emit("permission.requested", requested).await {
-            return Err(error);
-        }
+        sink.emit("permission.requested", requested).await?;
         // A standing policy answers right away; the request and its
         // resolution are journalled like any other.
         if let Some(policy) = self.policy() {

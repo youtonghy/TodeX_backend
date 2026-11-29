@@ -140,7 +140,7 @@ mod tests {
         let child = root.join("project");
         fs::create_dir_all(&child).unwrap();
 
-        let validated = validate_workspace_directory(&[root.clone()], &child).unwrap();
+        let validated = validate_workspace_directory(std::slice::from_ref(&root), &child).unwrap();
 
         assert_eq!(validated, fs::canonicalize(&child).unwrap());
         let _ = fs::remove_dir_all(root);
@@ -151,8 +151,8 @@ mod tests {
         let root = make_temp_dir("todex-workspace-paths-root");
         let outside = make_temp_dir("todex-workspace-paths-outside");
 
-        let error =
-            validate_workspace_directory(&[root.clone()], &outside).expect_err("outside root");
+        let error = validate_workspace_directory(std::slice::from_ref(&root), &outside)
+            .expect_err("outside root");
 
         assert!(matches!(error, AppError::WorkspacePathOutsideRoot));
         let _ = fs::remove_dir_all(root);

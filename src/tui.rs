@@ -623,9 +623,8 @@ impl TuiApp {
                     .text("Failed to render pairing QR.", "无法生成配对二维码。")
                     .to_owned();
                 self.last_error = Some(error.to_string());
-                return;
             }
-        };
+        }
     }
 
     async fn show_credentials(&mut self) {
@@ -5811,12 +5810,7 @@ mod tests {
 
         // Same key already registered, and revoked from history earlier.
         request.peer_address = "192.0.2.4".to_owned();
-        request.revoked_at = Some(
-            "2026-09-01T08:30:00Z"
-                .parse::<jiff::Timestamp>()
-                .unwrap()
-                .into(),
-        );
+        request.revoked_at = Some("2026-09-01T08:30:00Z".parse::<jiff::Timestamp>().unwrap());
         app.device_pairing.replace(vec![request]);
         app.device_pairing
             .replace_devices(vec![crate::devices::DeviceRecord {
@@ -5944,9 +5938,10 @@ mod tests {
         };
         let payload = "todex-pairing-test:no-real-credentials";
         let qr = QrCode::encode_text(payload, QrCodeEcc::Low).unwrap();
-        let mut config = crate::config::Config::default();
-        config.data_dir =
-            std::env::temp_dir().join(format!("todex-qr-test-{}", uuid::Uuid::new_v4()));
+        let config = crate::config::Config {
+            data_dir: std::env::temp_dir().join(format!("todex-qr-test-{}", uuid::Uuid::new_v4())),
+            ..Default::default()
+        };
         let mut app = super::TuiApp::new(config);
         // A CJK title's wide-glyph continuation cells carry no style, so pin
         // the language instead of following the host locale.
@@ -6014,9 +6009,10 @@ mod tests {
         let full = render_qr_text_for_bounds(payload, 100, 60).unwrap();
         let small = render_qr_text_for_bounds(payload, full.width - 1, full.height - 1).unwrap();
         assert_eq!(full, small);
-        let mut config = crate::config::Config::default();
-        config.data_dir =
-            std::env::temp_dir().join(format!("todex-qr-test-{}", uuid::Uuid::new_v4()));
+        let config = crate::config::Config {
+            data_dir: std::env::temp_dir().join(format!("todex-qr-test-{}", uuid::Uuid::new_v4())),
+            ..Default::default()
+        };
         let mut app = super::TuiApp::new(config);
         app.language = super::TuiLanguage::English;
         app.pairing_qr = Some(super::PairingQr {
