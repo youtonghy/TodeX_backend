@@ -329,13 +329,13 @@ impl Cli {
         cancelled: &AtomicBool,
     ) -> Result<Value, Failure> {
         if cancelled.load(Ordering::SeqCst) {
-            return Err(Failure::Final(cancelled_error()));
+            return Err(Failure::fatal(cancelled_error()));
         }
         let mut command = Command::new(&self.path);
         if let Some(tmp_dir) = &self.tmp_dir {
             // Fails when another user owns it: never share it.
             if let Err(error) = crate::secure_fs::ensure_owner_only_dir(tmp_dir) {
-                return Err(Failure::Final(ComputerError::platform(format!(
+                return Err(Failure::fatal(ComputerError::platform(format!(
                     "cannot prepare {} for agent-desktop: {error}",
                     tmp_dir.display()
                 ))));
@@ -350,7 +350,7 @@ impl Cli {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| {
-                Failure::Final(ComputerError::new(
+                Failure::fatal(ComputerError::new(
                     "ENGINE_UNAVAILABLE",
                     format!("cannot run agent-desktop: {error}"),
                 ))
@@ -372,13 +372,13 @@ impl Cli {
                 Ok(None) => {}
                 Err(error) => {
                     let _ = child.kill();
-                    return Err(Failure::Final(ComputerError::platform(error)));
+                    return Err(Failure::fatal(ComputerError::platform(error)));
                 }
             }
             if cancelled.load(Ordering::SeqCst) || started.elapsed() > timeout {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(Failure::Final(if cancelled.load(Ordering::SeqCst) {
+                return Err(Failure::fatal(if cancelled.load(Ordering::SeqCst) {
                     cancelled_error()
                 } else {
                     ComputerError::new(
@@ -396,13 +396,13 @@ impl Cli {
         let bytes = reader
             .join()
             .map_err(|_| {
-                Failure::Final(ComputerError::platform(
+                Failure::fatal(ComputerError::platform(
                     "agent-desktop output reader failed",
                 ))
             })?
-            .map_err(|error| Failure::Final(ComputerError::platform(error)))?;
+            .map_err(|error| Failure::fatal(ComputerError::platform(error)))?;
         if bytes.len() > MAX_OUTPUT_BYTES {
-            return Err(Failure::Final(ComputerError::platform(
+            return Err(Failure::fatal(ComputerError::platform(
                 "agent-desktop printed more than TodeX reads",
             )));
         }
@@ -410,7 +410,7 @@ impl Cli {
             // A process that died without an envelope says why only by
             // its status.
             Failure::Final(error) if error.code == "EXECUTOR_FAILED" && !status.success() => {
-                Failure::Final(ComputerError::platform(format!(
+                Failure::fatal(ComputerError::platform(format!(
                     "agent-desktop {} failed ({status})",
                     args[0]
                 )))
@@ -430,14 +430,23 @@ fn cancelled_error() -> ComputerError {
 #[derive(Debug)]
 enum Failure {
     /// Safe to retry after the delay.
-    Retry(Duration, ComputerError),
-    Final(ComputerError),
+    Retry(Duration, Box<ComputerError>),
+    Final(Box<ComputerError>),
 }
 
 impl Failure {
+    // The error is boxed so `Result<_, Failure>` stays small.
+    fn fatal(error: ComputerError) -> Self {
+        Self::Final(Box::new(error))
+    }
+
+    fn retry(after: Duration, error: ComputerError) -> Self {
+        Self::Retry(after, Box::new(error))
+    }
+
     fn into_error(self) -> ComputerError {
         match self {
-            Self::Retry(_, error) | Self::Final(error) => error,
+            Self::Retry(_, error) | Self::Final(error) => *error,
         }
     }
 }
@@ -445,7 +454,7 @@ impl Failure {
 /// The `data` of a successful envelope, or its error as TodeX reports it.
 fn parse_envelope(bytes: &[u8]) -> Result<Value, Failure> {
     let envelope: Value = serde_json::from_slice(bytes).map_err(|error| {
-        Failure::Final(ComputerError::platform(format!(
+        Failure::fatal(ComputerError::platform(format!(
             "agent-desktop printed no JSON envelope: {error}"
         )))
     })?;
@@ -494,9 +503,9 @@ fn parse_envelope(bytes: &[u8]) -> Result<Value, Failure> {
         let after = envelope["error"]["recovery"]["retry_after_ms"]
             .as_u64()
             .unwrap_or(250);
-        Failure::Retry(Duration::from_millis(after), error)
+        Failure::retry(Duration::from_millis(after), error)
     } else {
-        Failure::Final(error)
+        Failure::fatal(error)
     })
 }
 

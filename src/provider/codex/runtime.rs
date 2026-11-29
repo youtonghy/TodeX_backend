@@ -588,6 +588,10 @@ struct Pending {
     ordinal: u64,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each borrow is a distinct piece of the driver loop's state"
+)]
 async fn active_turn(
     process: &mut JsonLineProcess,
     thread: &str,

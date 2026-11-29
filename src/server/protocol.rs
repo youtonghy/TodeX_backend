@@ -372,7 +372,8 @@ pub enum ClientMessageKind {
     #[serde(rename = "codex.local.stop")]
     CodexLocalStop(CodexLocalStopRequest),
     #[serde(rename = "codex.local.turn")]
-    CodexLocalTurn(CodexLocalTurnRequest),
+    // Boxed: by far the largest request, and every message carries the enum.
+    CodexLocalTurn(Box<CodexLocalTurnRequest>),
     #[serde(rename = "codex.local.input")]
     CodexLocalInput(CodexLocalInputRequest),
     #[serde(rename = "codex.local.steer")]

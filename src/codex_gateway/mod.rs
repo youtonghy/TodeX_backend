@@ -42,15 +42,11 @@ pub type GatewayRequestId = String;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum CodexReviewDelivery {
+    #[default]
     Inline,
     Detached,
-}
-
-impl Default for CodexReviewDelivery {
-    fn default() -> Self {
-        Self::Inline
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,7 +660,8 @@ impl CodexLocalAdapterLifecycleError {
 pub type CodexLocalAdapterLifecycleResult<T> =
     std::result::Result<T, CodexLocalAdapterLifecycleError>;
 
-pub type CodexLocalFixtureResult<T> = std::result::Result<T, CodexLocalFixtureError>;
+// Boxed: the error carries six owned fields, and every fixture step returns it.
+pub type CodexLocalFixtureResult<T> = std::result::Result<T, Box<CodexLocalFixtureError>>;
 
 #[derive(Debug)]
 enum CodexLocalAdapterReaderMessage {
@@ -834,7 +831,7 @@ impl CodexLocalFixture {
                 );
                 self.runtime.fail();
                 self.push_error(error.clone());
-                Err(error)
+                Err(Box::new(error))
             }
             CodexLocalFixtureScenario::Crash => {
                 self.runtime
@@ -864,7 +861,7 @@ impl CodexLocalFixture {
                 );
                 self.runtime.fail();
                 self.push_error(error.clone());
-                Err(error)
+                Err(Box::new(error))
             }
             _ => {
                 self.runtime
@@ -902,7 +899,7 @@ impl CodexLocalFixture {
             );
             self.runtime.fail();
             self.push_error(error.clone());
-            return Err(error);
+            return Err(Box::new(error));
         }
 
         self.runtime
@@ -1250,10 +1247,21 @@ fn default_codex_local_adapter_startup_timeout_ms() -> u64 {
     CODEX_LOCAL_ADAPTER_STARTUP_TIMEOUT.as_millis() as u64
 }
 
+/// The optional `turn/start` settings a client may override for one turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodexLocalTurnOverrides {
+    pub approvals_reviewer: Option<String>,
+    pub approval_policy: Option<Value>,
+    pub sandbox_policy: Option<Value>,
+    pub service_tier: Option<Value>,
+    pub collaboration_mode: Option<Value>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{payload:?}")]
 pub struct CodexLocalAdapterProcessError {
-    pub payload: CodexLocalErrorPayload,
+    // Boxed so the many `Result`s that carry this error stay small.
+    pub payload: Box<CodexLocalErrorPayload>,
 }
 
 impl CodexLocalAdapterProcessError {
@@ -1265,14 +1273,14 @@ impl CodexLocalAdapterProcessError {
         operation: &str,
     ) -> Self {
         Self {
-            payload: CodexLocalErrorPayload {
+            payload: Box::new(CodexLocalErrorPayload {
                 code,
                 message: message.into(),
                 codex_session_id: codex_session_id.to_owned(),
                 request_id: request_id.map(ToOwned::to_owned),
                 operation: Some(operation.to_owned()),
                 upstream_request_id: None,
-            },
+            }),
         }
     }
 }
@@ -1452,11 +1460,7 @@ impl CodexLocalAdapterSupervisor {
         request_id: &str,
         thread_id: &str,
         input: Value,
-        approvals_reviewer: Option<String>,
-        approval_policy: Option<Value>,
-        sandbox_policy: Option<Value>,
-        service_tier: Option<Value>,
-        collaboration_mode: Option<Value>,
+        overrides: CodexLocalTurnOverrides,
     ) -> CodexLocalAdapterProcessResult<()> {
         let Some(adapter) = self.get(codex_session_id) else {
             return Err(CodexLocalAdapterProcessError::new(
@@ -1468,16 +1472,7 @@ impl CodexLocalAdapterSupervisor {
             ));
         };
         adapter
-            .run_turn(
-                request_id,
-                thread_id,
-                input,
-                approvals_reviewer,
-                approval_policy,
-                sandbox_policy,
-                service_tier,
-                collaboration_mode,
-            )
+            .run_turn(request_id, thread_id, input, overrides)
             .await
     }
 
@@ -1945,12 +1940,15 @@ impl LocalCodexAdapter {
         request_id: &str,
         thread_id: &str,
         input: Value,
-        approvals_reviewer: Option<String>,
-        approval_policy: Option<Value>,
-        sandbox_policy: Option<Value>,
-        service_tier: Option<Value>,
-        collaboration_mode: Option<Value>,
+        overrides: CodexLocalTurnOverrides,
     ) -> CodexLocalAdapterProcessResult<()> {
+        let CodexLocalTurnOverrides {
+            approvals_reviewer,
+            approval_policy,
+            sandbox_policy,
+            service_tier,
+            collaboration_mode,
+        } = overrides;
         let codex_session_id = self.runtime.lock().await.codex_session_id.clone();
         if approvals_reviewer
             .as_deref()
@@ -2528,6 +2526,10 @@ async fn write_json_line_to_child_stdin(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the spawned reader task owns every handle it needs"
+)]
 fn spawn_local_stdout_reader(
     codex_session_id: String,
     startup_request_id: String,
@@ -5776,11 +5778,7 @@ mod tests {
                 "local-turn-1",
                 "thread-idle-1",
                 json!([{ "type": "text", "text": "complete and idle" }]),
-                None,
-                None,
-                None,
-                None,
-                None,
+                CodexLocalTurnOverrides::default(),
             )
             .await
             .unwrap();

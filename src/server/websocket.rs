@@ -9,7 +9,7 @@ use crate::{
     app_state::AppState,
     codex_gateway::{
         CodexGatewayEvent, CodexGatewayEventRecord, CodexLocalAdapterProcessError,
-        CodexLocalAdapterRuntime, CodexLocalAdapterStartOptions,
+        CodexLocalAdapterRuntime, CodexLocalAdapterStartOptions, CodexLocalTurnOverrides,
     },
     error::AppError,
     event::{EventRecord, PublishedEvent},
@@ -669,14 +669,14 @@ async fn dispatch(
                         &payload.codex_session_id,
                         last_cursor,
                         CodexLocalAdapterProcessError {
-                            payload: CodexLocalErrorPayload {
+                            payload: Box::new(CodexLocalErrorPayload {
                                 code: CodexLocalErrorCode::InvalidCwd,
                                 message: error.to_string(),
                                 codex_session_id: payload.codex_session_id.clone(),
                                 request_id: Some(message.id.clone()),
                                 operation: Some("codex.local.start".to_owned()),
                                 upstream_request_id: None,
-                            },
+                            }),
                         },
                     )
                     .await?;
@@ -780,11 +780,13 @@ async fn dispatch(
                     &message.id,
                     &payload.thread_id,
                     payload.input,
-                    payload.approvals_reviewer,
-                    payload.approval_policy,
-                    payload.sandbox_policy,
-                    payload.service_tier,
-                    payload.collaboration_mode,
+                    CodexLocalTurnOverrides {
+                        approvals_reviewer: payload.approvals_reviewer,
+                        approval_policy: payload.approval_policy,
+                        sandbox_policy: payload.sandbox_policy,
+                        service_tier: payload.service_tier,
+                        collaboration_mode: payload.collaboration_mode,
+                    },
                 )
                 .await
             {
@@ -1932,6 +1934,10 @@ fn codex_action_name(action: crate::server::protocol::CodexGatewayAction) -> &'s
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the audit record"
+)]
 async fn audit_codex_decision(
     state: &AppState,
     request_id: &str,
@@ -2660,7 +2666,7 @@ mod tests {
         dispatch(
             ClientMessage {
                 id: "local-turn-1".to_owned(),
-                kind: ClientMessageKind::CodexLocalTurn(CodexLocalTurnRequest {
+                kind: ClientMessageKind::CodexLocalTurn(Box::new(CodexLocalTurnRequest {
                     codex_session_id: "cdxs_local_turn".to_owned(),
                     tenant_id: "local".to_owned(),
                     thread_id: "thread_1".to_owned(),
@@ -2670,7 +2676,7 @@ mod tests {
                     sandbox_policy: None,
                     service_tier: None,
                     collaboration_mode: None,
-                }),
+                })),
             },
             &state,
             Some(&test_auth()),
@@ -2782,7 +2788,7 @@ mod tests {
         dispatch(
             ClientMessage {
                 id: "local-permission-turn".to_owned(),
-                kind: ClientMessageKind::CodexLocalTurn(CodexLocalTurnRequest {
+                kind: ClientMessageKind::CodexLocalTurn(Box::new(CodexLocalTurnRequest {
                     codex_session_id: "cdxs_local_requests".to_owned(),
                     tenant_id: "local".to_owned(),
                     thread_id: "thread_1".to_owned(),
@@ -2792,7 +2798,7 @@ mod tests {
                     sandbox_policy: None,
                     service_tier: None,
                     collaboration_mode: None,
-                }),
+                })),
             },
             &state,
             Some(&test_auth()),
@@ -2942,7 +2948,7 @@ mod tests {
             dispatch(
                 ClientMessage {
                     id: request_id.to_owned(),
-                    kind: ClientMessageKind::CodexLocalTurn(CodexLocalTurnRequest {
+                    kind: ClientMessageKind::CodexLocalTurn(Box::new(CodexLocalTurnRequest {
                         codex_session_id: "cdxs_busy_turn".to_owned(),
                         tenant_id: "local".to_owned(),
                         thread_id: "thread_busy".to_owned(),
@@ -2952,7 +2958,7 @@ mod tests {
                         sandbox_policy: None,
                         service_tier: None,
                         collaboration_mode: None,
-                    }),
+                    })),
                 },
                 &state,
                 Some(&test_auth()),
@@ -2991,7 +2997,7 @@ mod tests {
         dispatch(
             ClientMessage {
                 id: "missing-turn-1".to_owned(),
-                kind: ClientMessageKind::CodexLocalTurn(CodexLocalTurnRequest {
+                kind: ClientMessageKind::CodexLocalTurn(Box::new(CodexLocalTurnRequest {
                     codex_session_id: "cdxs_missing_turn".to_owned(),
                     tenant_id: "local".to_owned(),
                     thread_id: "thread_missing".to_owned(),
@@ -3001,7 +3007,7 @@ mod tests {
                     sandbox_policy: None,
                     service_tier: None,
                     collaboration_mode: None,
-                }),
+                })),
             },
             &state,
             Some(&test_auth()),

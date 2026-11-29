@@ -4611,6 +4611,10 @@ pub(super) fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<Auth
     device_auth::verified_context(state, headers)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the audit record"
+)]
 async fn append_git_audit(
     state: &AppState,
     auth: &AuthContext,
