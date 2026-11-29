@@ -42,8 +42,9 @@ Reference: [Official model guidance — prompting best practices](https://develo
 
 TodeX lives in sibling checkouts under the same parent directory:
 
-- `../TodeX_desktop` — Electron desktop client (React + HeroUI, `src/renderer/`)
-- `../TodeX_web` — Web client (React + HeroUI, `src/renderer/`)
+- `../TodeX_desktop` — Electron desktop client (React + BoardUI, `src/renderer/`)
+- `../TodeX_web` — Web client (React + BoardUI workbench, `src/renderer/`)
+- `../TodeX_boardui` — private repository with the licensed BoardUI component source both clients build from; never copy its content into a public repository
 - `../TodeX_container` — Docker image that bundles `todex-agentd` with agent CLIs; it depends on the container-facing CLI commands, environment variables and `/v2/version` fields (`docs/PLAN.md` there), so keep them aligned
 - `../TodeX_native` — Expo / React Native mobile client (HeroUI Native + Pro); it consumes the same API contract as the desktop and web clients
 
