@@ -20,6 +20,8 @@ pub(crate) const MAX_PRESETS: usize = 50;
 pub(crate) const MAX_NAME_CHARS: usize = 80;
 pub(crate) const MAX_DESCRIPTION_CHARS: usize = 500;
 pub(crate) const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+/// The avatar a client draws for a preset, as serialized JSON.
+pub(crate) const MAX_AVATAR_BYTES: usize = 4 * 1024;
 const STORE_FILE: &str = "agent-presets.json";
 /// Claude reads a preset's system prompt from a file here
 /// (`--append-system-prompt-file`), named by the text's hash.
@@ -65,6 +67,11 @@ pub(crate) struct AgentPreset {
     pub agent: Option<ProviderKind>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// How clients draw the preset (an avatar recipe); opaque to the daemon.
+    /// Always present, `null` when unset, so clients can tell a daemon that
+    /// stores it from an older one.
+    #[serde(default)]
+    pub avatar: Option<serde_json::Value>,
     /// Bumped on every edit; updates name the revision they were based on.
     pub revision: u64,
     pub updated_at: u64,
@@ -90,6 +97,8 @@ pub(crate) struct AgentPresetInput {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<serde_json::Value>,
 }
 
 pub(crate) fn list(store: &AgentPresetStore) -> Result<AgentPresetList, AppError> {
@@ -159,6 +168,7 @@ pub(crate) fn create(
         agent: input.agent,
         model: input.model,
         reasoning_effort: input.reasoning_effort,
+        avatar: input.avatar,
         revision: 1,
         updated_at: crate::agent_providers::now_millis(),
     };
@@ -193,6 +203,7 @@ pub(crate) fn update(
     preset.agent = input.agent;
     preset.model = input.model;
     preset.reasoning_effort = input.reasoning_effort;
+    preset.avatar = input.avatar;
     preset.revision += 1;
     preset.updated_at = crate::agent_providers::now_millis();
     let preset = preset.clone();
@@ -457,6 +468,19 @@ fn checked(input: AgentPresetInput) -> Result<AgentPresetInput, AppError> {
             "a preset can fix the reasoning effort only together with the model".to_owned(),
         ));
     }
+    let avatar = input.avatar.filter(|avatar| !avatar.is_null());
+    if let Some(avatar) = &avatar {
+        if !avatar.is_object() {
+            return Err(AppError::InvalidRequest(
+                "a preset avatar must be an object".to_owned(),
+            ));
+        }
+        if serde_json::to_vec(avatar)?.len() > MAX_AVATAR_BYTES {
+            return Err(AppError::InvalidRequest(
+                "a preset avatar is limited to 4 KiB".to_owned(),
+            ));
+        }
+    }
     Ok(AgentPresetInput {
         name,
         description,
@@ -464,6 +488,7 @@ fn checked(input: AgentPresetInput) -> Result<AgentPresetInput, AppError> {
         agent: input.agent,
         model,
         reasoning_effort,
+        avatar,
     })
 }
 
@@ -520,6 +545,7 @@ mod tests {
             agent: None,
             model: None,
             reasoning_effort: None,
+            avatar: None,
         }
     }
 
@@ -579,7 +605,24 @@ mod tests {
         effort_without_model.agent = Some(ProviderKind::Codex);
         effort_without_model.reasoning_effort = Some("high".to_owned());
         assert!(refused(effort_without_model));
-        for index in 1..MAX_PRESETS {
+        let mut bad_avatar = input("E");
+        bad_avatar.avatar = Some(serde_json::json!("blob"));
+        assert!(refused(bad_avatar));
+        let mut big_avatar = input("F");
+        big_avatar.avatar = Some(serde_json::json!({ "x": "y".repeat(MAX_AVATAR_BYTES) }));
+        assert!(refused(big_avatar));
+        // A file written before avatars reads as no avatar; one is kept as given.
+        let old: AgentPreset = serde_json::from_value(serde_json::json!({
+            "id": "i", "name": "n", "description": "", "systemPrompt": "s", "agent": null,
+            "model": null, "reasoningEffort": null, "revision": 1, "updatedAt": 0
+        }))
+        .unwrap();
+        assert_eq!(old.avatar, None);
+        let mut with_avatar = input("G");
+        with_avatar.avatar = Some(serde_json::json!({ "hue": 215, "eyes": "happy" }));
+        let saved = create(&store, with_avatar).expect("avatar");
+        assert_eq!(saved.avatar.unwrap()["hue"], 215);
+        for index in 2..MAX_PRESETS {
             create(&store, input(&format!("p{index}"))).expect("fill");
         }
         assert!(refused(input("one too many")));
@@ -595,6 +638,7 @@ mod tests {
             agent: Some(ProviderKind::Codex),
             model: Some("gpt-6".to_owned()),
             reasoning_effort: None,
+            avatar: None,
             revision: 1,
             updated_at: 0,
         };
@@ -700,6 +744,7 @@ mod tests {
             agent: None,
             model: None,
             reasoning_effort: None,
+            avatar: None,
             revision: 1,
             updated_at: 0,
         };

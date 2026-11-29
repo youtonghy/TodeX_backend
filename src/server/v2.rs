@@ -13839,6 +13839,8 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{created}");
         assert_eq!(created["agent"], "codex");
         assert_eq!(created["revision"], 1);
+        // Present even when unset, so clients know the daemon stores it.
+        assert_eq!(created["avatar"], Value::Null);
         let id = created["id"].as_str().unwrap().to_owned();
 
         for bad in [
@@ -13861,11 +13863,13 @@ mod tests {
         update["revision"] = json!(1);
         update["model"] = Value::Null;
         update["agent"] = Value::Null;
+        update["avatar"] = json!({ "hue": 215, "eyes": "happy" });
         let (status, updated) =
             call(signed_request(&device, "PUT", &uri, &update.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{updated}");
         assert_eq!(updated["revision"], 2);
         assert_eq!(updated["agent"], Value::Null);
+        assert_eq!(updated["avatar"]["eyes"], "happy");
         let (status, _) = call(signed_request(&device, "PUT", &uri, &update.to_string())).await;
         assert_eq!(status, StatusCode::CONFLICT, "stale revision");
 

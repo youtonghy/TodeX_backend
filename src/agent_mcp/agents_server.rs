@@ -1412,6 +1412,7 @@ mod tests {
                     agent,
                     model: model.map(str::to_owned),
                     reasoning_effort: None,
+                    avatar: None,
                 },
             )
             .unwrap()
