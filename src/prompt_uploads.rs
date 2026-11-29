@@ -360,16 +360,17 @@ fn is_private(path: &Path, dir: bool) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if metadata.file_type().is_symlink() || metadata.is_dir() != dir {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return false;
-        }
-    }
+    !metadata.file_type().is_symlink() && metadata.is_dir() == dir && owned_by_us(&metadata)
+}
+
+#[cfg(unix)]
+fn owned_by_us(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_us(_metadata: &std::fs::Metadata) -> bool {
     true
 }
 

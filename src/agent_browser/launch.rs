@@ -858,19 +858,20 @@ mod job {
 /// Chromium renders, screenshots and streams frames the same; it only has no
 /// window to place or restore.
 pub(crate) fn headless() -> bool {
-    if std::env::var(HEADLESS_ENV)
+    std::env::var(HEADLESS_ENV)
         .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True"))
-    {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        no_graphical_session() && find_in_path("Xvfb").is_none()
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+        || no_display_available()
+}
+
+/// No graphical session and no Xvfb to make one.
+#[cfg(unix)]
+fn no_display_available() -> bool {
+    no_graphical_session() && find_in_path("Xvfb").is_none()
+}
+
+#[cfg(not(unix))]
+fn no_display_available() -> bool {
+    false
 }
 
 /// Linux with neither an X nor a Wayland display.

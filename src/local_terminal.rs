@@ -1049,18 +1049,19 @@ fn terminal_lock_error(name: &str) -> AppError {
 }
 
 fn is_pty_eof(error: &std::io::Error) -> bool {
-    if matches!(
+    matches!(
         error.kind(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
-    ) {
-        return true;
-    }
+    ) || is_eio(error)
+}
 
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::EIO) {
-        return true;
-    }
+#[cfg(unix)]
+fn is_eio(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EIO)
+}
 
+#[cfg(not(unix))]
+fn is_eio(_error: &std::io::Error) -> bool {
     false
 }
 
