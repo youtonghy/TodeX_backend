@@ -201,7 +201,7 @@ Clients talk to the backend over the `/v2` REST API and one multiplexed WebSocke
 ```bash
 cargo build --release
 cargo fmt --all --check
-cargo clippy --locked --all-targets --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test
 
 # Read-only check of installed agents, logins and discovery

@@ -199,7 +199,7 @@ port = 7346
 ```bash
 cargo build --release
 cargo fmt --all --check
-cargo clippy --locked --all-targets --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test
 
 # 只读检查已安装的 Agent、登录状态与能力发现

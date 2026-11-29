@@ -100,10 +100,9 @@ jobs:
       - name: Check all targets
         run: cargo check --locked --all-targets --all-features
 
-      # Advisory until the existing lints are fixed: capped at warn so the
-      # job-wide -D warnings, which check already enforces, does not fail it.
+      # The job-wide RUSTFLAGS -D warnings makes any Clippy lint fail the job.
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets --all-features -- --cap-lints warn
+        run: cargo clippy --locked --all-targets --all-features
 
       - name: Run tests
         run: cargo test --locked --all-targets --all-features
