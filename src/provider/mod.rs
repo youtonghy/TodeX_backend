@@ -37,7 +37,7 @@ pub(crate) use supervisor::{
 };
 pub use supervisor::{
     CancelOutcome, CleanupReport, CleanupThresholds, ConversationPrompt, ConversationSupervisor,
-    FollowUpAddOutcome, PromptContentRef, PromptSkillRef,
+    FollowUpAddOutcome, PromptContentRef, PromptSkillRef, RollbackMode,
 };
 pub use types::{AfterPlan, PermissionDecision, PermissionOutcome, PermissionPolicy, Replan};
 

@@ -26,6 +26,7 @@ pub struct ManagedServer {
     history_cleanup_task: Option<JoinHandle<()>>,
     /// Removes expired prompt uploads.
     upload_cleanup_task: Option<JoinHandle<()>>,
+    checkpoint_task: Option<JoinHandle<()>>,
     /// Keeps a macOS host awake; see [`crate::keep_awake`].
     keep_awake_task: Option<JoinHandle<()>>,
     /// Runs due kanban task schedules.
@@ -410,6 +411,10 @@ impl ManagedServer {
         });
         let history_cleanup_task = Some(crate::history_cleanup::spawn(state.clone()));
         let upload_cleanup_task = Some(crate::prompt_uploads::spawn_cleanup());
+        let checkpoint_task = state
+            .conversations
+            .checkpoints_available()
+            .then(|| state.conversations.spawn_checkpoint_maintenance());
         let keep_awake_task = crate::keep_awake::spawn(&config);
         let app = if config.network_enabled {
             server::router(state.clone())
@@ -504,6 +509,7 @@ impl ManagedServer {
             history_cleanup_task,
             keep_awake_task,
             upload_cleanup_task,
+            checkpoint_task,
             kanban_schedule_task,
             mesh_node_task,
             mesh_uplink_task,
@@ -591,6 +597,9 @@ impl ManagedServer {
         if let Some(task) = self.upload_cleanup_task.take() {
             task.abort();
         }
+        if let Some(task) = self.checkpoint_task.take() {
+            task.abort();
+        }
         crate::keep_awake::stop(self.keep_awake_task.take());
         if let Some(task) = self.kanban_schedule_task.take() {
             task.abort();
@@ -640,6 +649,9 @@ impl ManagedServer {
             task.abort();
         }
         if let Some(task) = self.upload_cleanup_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.checkpoint_task.take() {
             task.abort();
         }
         crate::keep_awake::stop(self.keep_awake_task.take());
@@ -1414,6 +1426,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         };
 
         let server = ManagedServer::start(config, ProviderProcessTracking::Disabled)
@@ -1504,6 +1517,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         };
 
         let mut server = ManagedServer::start(config, ProviderProcessTracking::Disabled)
@@ -1592,6 +1606,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         };
         assert!(
             ManagedServer::start(config, ProviderProcessTracking::Disabled)

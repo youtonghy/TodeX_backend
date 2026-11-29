@@ -104,6 +104,9 @@ dsh --version
 | `TODEX_AGENTD_PROVIDER_IDLE_TIMEOUT_MINUTES` | Provider 空闲超时分钟数（默认 60，`0` 关闭） |
 | `TODEX_AGENTD_PROVIDER_KEEPALIVE_SECONDS` | 常驻 Provider 进程无 turn 时的保活秒数（默认 300，最小 30） |
 | `TODEX_AGENTD_PROVIDER_PREWARM` | 是否允许 `conversation.warm` 预先启动会话的 Provider 进程（默认 `true`） |
+| `TODEX_AGENTD_CHECKPOINTS_ENABLED` | 是否在每个 turn 后为工作区拍检查点（默认 `true`，仅 Unix） |
+| `TODEX_AGENTD_CHECKPOINT_MAX_FILE_BYTES` | 进入检查点的单个文件上限字节数（默认 10 MiB） |
+| `TODEX_AGENTD_CHECKPOINT_KEEP_TURNS` | 每个会话保留的 turn 检查点数（默认 30，最小 1） |
 | `TODEX_AGENTD_LEGACY_CODEX_GATEWAY` | 是否提供旧 `codex.local.*` 网关（默认 `false`）；它把会话以明文 JSONL 写在 `$DATA_DIR/codex_gateway/sessions`，不经端到端加密历史 |
 | `TODEX_AGENTD_DEFAULT_AGENT` | 默认 agent 名称 |
 | `TODEX_AGENTD_ENABLE_AUTH` | 是否开启认证 |
@@ -192,6 +195,11 @@ keep_awake = true     # 顶层键：macOS 上网络监听开启且接电源时�
 
 [update]
 auto_update = true    # false 关闭启动时与运行中 daemon 的自动更新（TODEX_AUTO_UPDATE=0 同样关闭）；手动 update 不受影响
+
+[checkpoints]         # 每个 turn 结束后为工作区拍快照，供「回滚到此处」使用（docs/API.md「工作区检查点」）；仅 Unix
+enabled = true        # TODEX_AGENTD_CHECKPOINTS_ENABLED
+max_file_bytes = 10485760  # 大于此值的文件不进快照，回滚也不改动它们；TODEX_AGENTD_CHECKPOINT_MAX_FILE_BYTES
+keep_turns = 30       # 每个会话保留的 turn 检查点数；TODEX_AGENTD_CHECKPOINT_KEEP_TURNS
 
 [tui]
 language = "zh-CN" # 也可使用 "en"；可在 TUI 中按 l 切换并持久化

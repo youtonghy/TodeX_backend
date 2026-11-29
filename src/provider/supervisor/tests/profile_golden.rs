@@ -75,6 +75,7 @@ fn golden_config(root: &Path, executable: Option<&str>) -> Config {
         deployment: Default::default(),
         ipc: Default::default(),
         update: Default::default(),
+        checkpoints: Default::default(),
     }
 }
 

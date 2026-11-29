@@ -4160,6 +4160,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .expect("create app state")

@@ -10,6 +10,7 @@ mod app_state;
 mod autostart;
 mod camera;
 mod catalog;
+mod checkpoints;
 mod cli_instructions;
 mod cli_settings;
 mod codex_gateway;

@@ -48,8 +48,10 @@ use super::types::{
     ProviderWork, ProviderWorkHandle, TurnHandles, TurnModeHandle,
 };
 
+mod checkpoints;
 mod follow_ups;
 mod history_cleanup;
+pub use checkpoints::RollbackMode;
 pub use follow_ups::FollowUpAddOutcome;
 pub(crate) use history_cleanup::{
     plan_policy_deletions, CleanupSkip, NativeSessionRef, PolicyCandidate, PolicyRule,
@@ -432,6 +434,11 @@ pub struct ConversationSupervisor {
     /// Observer of turn ends and conversation removals; see
     /// [`ConversationHooks`].
     hooks: Arc<std::sync::RwLock<Option<Arc<dyn ConversationHooks>>>>,
+    /// Per-turn workspace snapshots; see [`crate::checkpoints`].
+    checkpoints: crate::checkpoints::Checkpoints,
+    /// Conversations whose files were rolled back in place since their last
+    /// turn: the next prompt tells the agent to re-read what it edits.
+    restore_notes: Arc<DashMap<String, ()>>,
 }
 
 /// Told about conversation lifecycle events the supervisor itself does not
@@ -533,6 +540,7 @@ impl ConversationSupervisor {
             0 => None,
             minutes => Some(Duration::from_secs(minutes.saturating_mul(60))),
         };
+        let checkpoints = crate::checkpoints::Checkpoints::new(&config);
         Self {
             registry: DriverRegistry::new(&config),
             provider_idle_timeout,
@@ -557,6 +565,8 @@ impl ConversationSupervisor {
             prewarms: Arc::new(tokio::sync::Semaphore::new(MAX_PREWARMS)),
             prewarm_sinks: Arc::default(),
             hooks: Arc::default(),
+            checkpoints,
+            restore_notes: Arc::default(),
         }
     }
 
@@ -1682,6 +1692,7 @@ impl ConversationSupervisor {
             crate::private_dirs::root().remove_conversation(&manifest.id);
         }
         self.revoke_agent_mcp(&manifest.id).await;
+        self.remove_checkpoints(manifest).await;
         if let Some(hooks) = self.hooks() {
             hooks.conversation_removed(manifest);
         }
@@ -1888,6 +1899,30 @@ impl ConversationSupervisor {
         // writable conversation.
         let source = self.writable_owned(owner_id, conversation_id).await?;
         refuse_private(&source, "forked")?;
+        let driver = self.fork_driver(&source, through_turn_id.is_some()).await?;
+        let _cli_permit = self
+            .start_permits(source.provider, source.provider_profile.as_deref())
+            .await;
+        let _cleanup = self.reserve(
+            &source,
+            "fork",
+            "Wait for the active turn to finish before forking.",
+        )?;
+        self.validate_workspace(&source.workspace)?;
+        let fork = self
+            .fork_reserved(owner_id, &source, driver, title, through_turn_id)
+            .await?;
+        self.copy_checkpoints(&source, &fork).await;
+        Ok(fork)
+    }
+
+    /// The driver of `source` when it can fork natively (at a turn, with
+    /// `at_turn`).
+    async fn fork_driver(
+        &self,
+        source: &ConversationManifest,
+        at_turn: bool,
+    ) -> Result<Arc<dyn ProviderDriver>, AppError> {
         let driver = self.registry.driver(source.provider)?;
         // ACP-family drivers learn fork support by probing the installed
         // agent; refresh so a direct conversation.fork does not fail on an
@@ -1898,40 +1933,55 @@ impl ConversationSupervisor {
                 "Native conversation fork is not supported by this provider.".to_owned(),
             ));
         }
-        let _cli_permit = self
-            .start_permits(source.provider, source.provider_profile.as_deref())
-            .await;
+        if at_turn && !driver.supports_fork_at() {
+            return Err(AppError::Unsupported(
+                "This provider can only fork the whole conversation.".to_owned(),
+            ));
+        }
+        Ok(driver)
+    }
+
+    /// Reserves `conversation`'s active slot for an operation other than a
+    /// turn (`label`); `CONFLICT` with `busy` while anything runs there.
+    fn reserve(
+        &self,
+        conversation: &ConversationManifest,
+        label: &str,
+        busy: &str,
+    ) -> Result<ActiveTurnCleanup, AppError> {
         let (cancel, _) = watch::channel(false);
-        match self.active.entry(conversation_id.to_owned()) {
-            Entry::Occupied(_) => {
-                return Err(AppError::Conflict(
-                    "Wait for the active turn to finish before forking.".to_owned(),
-                ))
-            }
+        match self.active.entry(conversation.id.clone()) {
+            Entry::Occupied(_) => return Err(AppError::Conflict(busy.to_owned())),
             Entry::Vacant(entry) => {
                 entry.insert(ActiveTurn {
-                    turn_id: "fork".to_owned(),
+                    turn_id: label.to_owned(),
                     cancel,
-                    provider: source.provider,
-                    provider_profile: source.provider_profile.clone(),
+                    provider: conversation.provider,
+                    provider_profile: conversation.provider_profile.clone(),
                 });
             }
         }
-        let _cleanup = ActiveTurnCleanup {
+        Ok(ActiveTurnCleanup {
             active: self.active.clone(),
-            conversation_id: conversation_id.to_owned(),
+            conversation_id: conversation.id.clone(),
             agent_mcp: None,
-        };
-        self.validate_workspace(&source.workspace)?;
+        })
+    }
+
+    /// [`Self::fork_owned`] once the request gate and the active slot of
+    /// `source` are held. The fork gets no checkpoints (see
+    /// [`Self::copy_checkpoints`]).
+    async fn fork_reserved(
+        &self,
+        owner_id: &str,
+        source: &ConversationManifest,
+        driver: Arc<dyn ProviderDriver>,
+        title: Option<String>,
+        through_turn_id: Option<String>,
+    ) -> Result<ConversationManifest, AppError> {
+        let conversation_id = source.id.as_str();
         let through = match through_turn_id {
-            Some(turn_id) => {
-                if !driver.supports_fork_at() {
-                    return Err(AppError::Unsupported(
-                        "This provider can only fork the whole conversation.".to_owned(),
-                    ));
-                }
-                Some(self.turn_fork_point(conversation_id, &turn_id).await?)
-            }
+            Some(turn_id) => Some(self.turn_fork_point(conversation_id, &turn_id).await?),
             None => None,
         };
         let provider_state = self.store.provider_state(conversation_id).await?;
@@ -2764,7 +2814,11 @@ impl ConversationSupervisor {
             .iter()
             .map(|skill| (skill.name.clone(), skill.content.clone()))
             .collect::<Vec<_>>();
-        let provider_text = provider_prompt_text(manifest.provider, &user_text, &injected);
+        let mut provider_text = provider_prompt_text(manifest.provider, &user_text, &injected);
+        let restore_note = self.restore_notes.contains_key(conversation_id);
+        if restore_note {
+            provider_text.insert_str(0, checkpoints::RESTORE_NOTE);
+        }
         if provider_text.len() > MAX_PROMPT_BYTES {
             return Err(AppError::InvalidRequest(format!(
                 "prompt exceeds {MAX_PROMPT_BYTES} bytes after skill injection"
@@ -2827,6 +2881,10 @@ impl ConversationSupervisor {
             });
         }
         let (turn_id, cancel_rx) = self.begin_turn(conversation_id, &manifest).await?;
+        if restore_note {
+            self.restore_notes.remove(conversation_id);
+        }
+        self.checkpoint_baseline(&manifest).await;
 
         let sealed_key = fingerprint_key
             .as_deref()
@@ -2977,6 +3035,7 @@ impl ConversationSupervisor {
             queued,
         } = turn;
         let conversation_id = manifest.id.clone();
+        let checkpoint_target = (manifest.workspace.clone(), manifest.ephemeral);
         // The turn has started: TodeX's own MCP tools follow its permission
         // mode until it ends (then they fall back to asking).
         if let Some(agent_mcp) = &self.agent_mcp {
@@ -3065,6 +3124,17 @@ impl ConversationSupervisor {
                     provider_state,
                     outcome,
                     idle_timeout,
+                )
+                .await;
+            // While the turn still holds the conversation, so the next one
+            // cannot change the files before they are snapshotted.
+            supervisor
+                .checkpoint_turn(
+                    &conversation_id,
+                    &checkpoint_target.0,
+                    checkpoint_target.1,
+                    &spawned_turn_id,
+                    terminal,
                 )
                 .await;
             // The queue's next prompt needs the conversation released first.
@@ -4396,6 +4466,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let mut store = ConversationStore::new(config.data_dir.clone())
             .await
@@ -4698,6 +4769,201 @@ mod tests {
         assert_eq!(request["params"]["lastTurnId"], json!(native_first));
         // A partial fork has no request of its own to retry yet.
         assert!(store.last_request(&fork.id).await.unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoints_roll_files_back_in_place_with_undo_and_through_a_fork() {
+        let (root, store, mut supervisor, workspace) = control_fixture("todex-checkpoints").await;
+        supervisor.checkpoints = crate::checkpoints::Checkpoints::with_settings(
+            root.join("data/checkpoints"),
+            crate::config::CheckpointConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let manifest = supervisor
+            .create_owned("local", ProviderKind::Codex, workspace.clone(), None, None)
+            .await
+            .unwrap();
+        let prompt = |text: &str| ConversationPrompt {
+            client_request_id: Some(text.to_owned()),
+            text: text.to_owned(),
+            model: Some("fixture-model".to_owned()),
+            reasoning_effort: None,
+            skills: Vec::new(),
+            content: Vec::new(),
+            permission_mode: None,
+            work_mode: None,
+            permission_profile: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            after_plan: None,
+            replan: None,
+        };
+        let last_turn_request = || {
+            fs::read_to_string(workspace.join("turn-requests.log"))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .to_owned()
+        };
+        fs::write(workspace.join("a.txt"), "1").unwrap();
+        let first = supervisor
+            .prompt_owned("local", &manifest.id, prompt("first"))
+            .await
+            .unwrap();
+        wait_until_idle(&supervisor).await;
+        fs::write(workspace.join("a.txt"), "2").unwrap();
+        fs::write(workspace.join("b.txt"), "b").unwrap();
+        let second = supervisor
+            .prompt_owned("local", &manifest.id, prompt("second"))
+            .await
+            .unwrap();
+        wait_until_idle(&supervisor).await;
+
+        let history = store.complete_history(&manifest.id).await.unwrap();
+        let created = history
+            .iter()
+            .filter(|event| event.event_type == "checkpoint.created")
+            .map(|event| event.payload["turnId"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(created, [first.clone(), second.clone()]);
+        let listed = supervisor
+            .list_checkpoints_owned("local", &manifest.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|info| info.checkpoint_id)
+            .collect::<Vec<_>>();
+        assert_eq!(listed, ["base".to_owned(), first.clone(), second.clone()]);
+
+        let preview = supervisor
+            .preview_checkpoint_owned("local", &manifest.id, &first)
+            .await
+            .unwrap();
+        let mut paths = preview
+            .changes
+            .changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.change))
+            .filter(|(path, _)| !path.ends_with(".log"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, [("a.txt", "modify"), ("b.txt", "delete")]);
+        assert_eq!(preview.blocked, None);
+
+        // In place: the files go back, the next prompt warns the agent once.
+        let rolled = supervisor
+            .rollback_owned("local", &manifest.id, &first, RollbackMode::FilesOnly)
+            .await
+            .unwrap();
+        assert_eq!(rolled.conversation_id, manifest.id);
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "1");
+        assert!(!workspace.join("b.txt").exists());
+        let history = store.complete_history(&manifest.id).await.unwrap();
+        let restored = history.last().unwrap();
+        assert_eq!(restored.event_type, "checkpoint.restored");
+        assert_eq!(
+            restored.payload["undoCheckpointId"],
+            json!(rolled.undo_checkpoint_id)
+        );
+        supervisor
+            .prompt_owned("local", &manifest.id, prompt("third"))
+            .await
+            .unwrap();
+        wait_until_idle(&supervisor).await;
+        assert!(last_turn_request().contains("rolled the workspace files back"));
+        supervisor
+            .prompt_owned("local", &manifest.id, prompt("fourth"))
+            .await
+            .unwrap();
+        wait_until_idle(&supervisor).await;
+        assert!(!last_turn_request().contains("rolled the workspace files back"));
+
+        // Undo brings back the files the rollback replaced.
+        fs::write(workspace.join("a.txt"), "after").unwrap();
+        let undo = supervisor
+            .rollback_owned(
+                "local",
+                &manifest.id,
+                &rolled.undo_checkpoint_id,
+                RollbackMode::FilesOnly,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(workspace.join("b.txt")).unwrap(), "b");
+        assert_ne!(undo.undo_checkpoint_id, rolled.undo_checkpoint_id);
+
+        // Through a fork: the files and the history both stop at the turn,
+        // and the fork keeps the checkpoints it has the turns of.
+        let forked = supervisor
+            .rollback_owned("local", &manifest.id, &first, RollbackMode::Fork)
+            .await
+            .unwrap();
+        assert_eq!(forked.forked_from.as_deref(), Some(manifest.id.as_str()));
+        assert_ne!(forked.conversation_id, manifest.id);
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "1");
+        let fork_checkpoints = supervisor
+            .list_checkpoints_owned("local", &forked.conversation_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|info| info.checkpoint_id)
+            .collect::<Vec<_>>();
+        assert_eq!(fork_checkpoints, ["base".to_owned(), first.clone()]);
+        let fork_history = store
+            .complete_history(&forked.conversation_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            fork_history.last().unwrap().event_type,
+            "checkpoint.restored"
+        );
+        assert!(!fork_history
+            .iter()
+            .any(|event| event.payload["turnId"] == json!(second)));
+        assert!(matches!(
+            supervisor
+                .rollback_owned("local", &manifest.id, "base", RollbackMode::Fork)
+                .await,
+            Err(AppError::InvalidRequest(_))
+        ));
+
+        supervisor
+            .delete_owned("local", &manifest.id)
+            .await
+            .unwrap();
+        let repo_listed = supervisor
+            .checkpoints
+            .list(&workspace, &manifest.id)
+            .await
+            .unwrap();
+        assert!(repo_listed.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_conversations_get_no_checkpoints() {
+        let (root, _store, mut supervisor, workspace) =
+            control_fixture("todex-checkpoints-private").await;
+        supervisor.checkpoints = crate::checkpoints::Checkpoints::with_settings(
+            root.join("data/checkpoints"),
+            crate::config::CheckpointConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let mut manifest =
+            ConversationManifest::new(ProviderKind::Codex, workspace.clone(), None, None);
+        manifest.ephemeral = true;
+        supervisor.checkpoint_baseline(&manifest).await;
+        supervisor
+            .checkpoint_turn(&manifest.id, &workspace, true, "turn_x", "turn.completed")
+            .await;
+        assert!(!root.join("data/checkpoints").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5529,6 +5795,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let store = ConversationStore::new(config.data_dir.clone())
             .await
@@ -8284,6 +8551,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let store = ConversationStore::new(config.data_dir.clone())
             .await
@@ -8562,6 +8830,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let store = ConversationStore::new(config.data_dir.clone())
             .await
@@ -8767,6 +9036,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let store = ConversationStore::new(config.data_dir.clone())
             .await
@@ -8843,6 +9113,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let store = ConversationStore::new(data_dir.clone()).await.unwrap();
         let supervisor =
@@ -8992,6 +9263,7 @@ elif [ "$mode" = "app-server" ]; then
         printf '{"method":"item/completed","params":{"threadId":"codex-native","item":{"type":"contextCompaction","id":"compact-item"}}}\n'
         ;;
       *'"method":"turn/start"'*)
+        printf '%s\n' "$line" >> turn-requests.log
         id=$(extract_id "$line")
         printf '{"id":"%s","result":{"turn":{"id":"native-%s"}}}\n' "$id" "$id"
         printf '{"method":"item/agentMessage/delta","params":{"turnId":"native-%s","delta":"codex fixture"}}\n' "$id"
@@ -9818,6 +10090,7 @@ done
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let store = ConversationStore::new(config.data_dir.clone())
             .await

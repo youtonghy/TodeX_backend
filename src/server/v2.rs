@@ -109,6 +109,7 @@ fn is_v2_native_command(command_type: &str) -> bool {
             | "conversation.retry"
             | "conversation.resume"
             | "conversation.fork"
+            | "conversation.rollback"
             | "conversation.compact"
             | "conversation.goal"
             | "conversation.control"
@@ -499,6 +500,14 @@ fn authenticated_routes() -> Router<AppState> {
             get(conversation_turns),
         )
         .route(
+            "/v2/conversations/{conversation_id}/checkpoints",
+            get(conversation_checkpoints),
+        )
+        .route(
+            "/v2/conversations/{conversation_id}/checkpoints/{checkpoint_id}/preview",
+            get(conversation_checkpoint_preview),
+        )
+        .route(
             "/v2/conversations/{conversation_id}/prompt",
             post(prompt_conversation),
         )
@@ -573,8 +582,16 @@ pub(super) async fn version(
         node_id: state.mesh.as_ref().map(|mesh| mesh.node_id().to_owned()),
         mesh_hub: state.mesh.as_ref().map(|_| true),
         read_sync: super::read_positions::READ_SYNC_VERSION,
+        checkpoints: state
+            .conversations
+            .checkpoints_available()
+            .then_some(CHECKPOINTS_VERSION),
     })
 }
+
+/// `/v2/version` `checkpoints`: turn checkpoints, their preview and
+/// `conversation.rollback` (docs/API.md, "Checkpoints").
+const CHECKPOINTS_VERSION: u8 = 1;
 
 pub(super) async fn workspaces(
     State(state): State<AppState>,
@@ -2617,6 +2634,35 @@ async fn replay_conversation(
 /// Turn outline: every user prompt's sequence, plus a page of those
 /// `message.created` events (newest first, returned ascending) so a client
 /// can label and jump to turns it has not loaded. Summary detail by default.
+async fn conversation_checkpoints(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(conversation_id): AxumPath<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let auth = require_auth(&state, &headers)?;
+    let checkpoints = state
+        .conversations
+        .list_checkpoints_owned(&auth.tenant_id, &conversation_id)
+        .await?;
+    Ok(Json(json!({
+        "conversationId": conversation_id,
+        "checkpoints": checkpoints,
+    })))
+}
+
+async fn conversation_checkpoint_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((conversation_id, checkpoint_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    let auth = require_auth(&state, &headers)?;
+    let preview = state
+        .conversations
+        .preview_checkpoint_owned(&auth.tenant_id, &conversation_id, &checkpoint_id)
+        .await?;
+    Ok(Json(preview))
+}
+
 async fn conversation_turns(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4326,6 +4372,44 @@ async fn dispatch_lane_command(
                 .await?;
             Ok(json!({ "conversationId": fork.id, "forkedFrom": request.conversation_id }))
         }
+        "conversation.rollback" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct RollbackCommand {
+                conversation_id: String,
+                checkpoint_id: String,
+                mode: crate::provider::RollbackMode,
+            }
+            let request: RollbackCommand = Deserialize::deserialize(&command.payload)?;
+            let result = state
+                .conversations
+                .rollback_owned(
+                    owner_id,
+                    &request.conversation_id,
+                    &request.checkpoint_id,
+                    request.mode,
+                )
+                .await;
+            let event = crate::event::EventRecord::new(
+                "checkpoint.audit",
+                None,
+                None,
+                None,
+                json!({
+                    "action": "rollback",
+                    "tenant_id": owner_id,
+                    "device_id": device_id,
+                    "conversation_id": request.conversation_id,
+                    "checkpoint_id": request.checkpoint_id,
+                    "decision": if result.is_ok() { "allowed" } else { "failed" },
+                    "changed_files": result.as_ref().ok().map(|outcome| outcome.changed_files),
+                }),
+            );
+            if let Err(error) = websocket::append_audit_event(state, &event).await {
+                warn!(%error, "rollback finished but its audit record was not written");
+            }
+            Ok(serde_json::to_value(result?)?)
+        }
         "conversation.cancel" | "conversation.interrupt" | "conversation.stop" => {
             let request: WsConversationRequest = Deserialize::deserialize(&command.payload)?;
             let outcome = state
@@ -4639,6 +4723,10 @@ pub(super) struct VersionResponse {
     /// `conversation.read` and announced by the `conversation.read` event.
     #[serde(rename = "readSync")]
     read_sync: u8,
+    /// Workspace checkpoints are taken after each turn and can be rolled
+    /// back to; absent when the server has them turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoints: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -5533,6 +5621,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -5787,6 +5876,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -6278,6 +6368,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -6441,6 +6532,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -6567,6 +6659,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -6738,6 +6831,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -6915,6 +7009,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -7067,6 +7162,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -7218,6 +7314,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -7518,6 +7615,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -7720,6 +7818,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -7859,6 +7958,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -8371,6 +8471,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -9263,6 +9364,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -9493,6 +9595,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -9826,6 +9929,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -9923,6 +10027,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -10082,6 +10187,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         };
 
         // Token-less deployments keep the historical local trust model: the
@@ -10270,6 +10376,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         })
         .await
         .unwrap();
@@ -10782,6 +10889,7 @@ mod tests {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         }
     }
 

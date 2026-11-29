@@ -67,6 +67,35 @@ pub struct Config {
     pub ipc: IpcConfig,
     /// `[update]`: self-update preferences.
     pub update: UpdateConfig,
+    /// `[checkpoints]`: per-turn workspace snapshots (`crate::checkpoints`).
+    pub checkpoints: CheckpointConfig,
+}
+
+/// `[checkpoints]`. After each turn the daemon snapshots the conversation's
+/// workspace into a shadow Git repository under the data directory, so the
+/// files can be rolled back to that turn (docs/API.md, "Checkpoints").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointConfig {
+    pub enabled: bool,
+    /// Files larger than this are left out of snapshots (and so never
+    /// touched by a rollback).
+    pub max_file_bytes: u64,
+    /// Turn checkpoints kept per conversation; older ones are dropped.
+    pub keep_turns: usize,
+}
+
+pub const DEFAULT_CHECKPOINT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub const DEFAULT_CHECKPOINT_KEEP_TURNS: usize = 30;
+
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            // Tests opt in, so the journals other tests check stay as they are.
+            enabled: !cfg!(test),
+            max_file_bytes: DEFAULT_CHECKPOINT_MAX_FILE_BYTES,
+            keep_turns: DEFAULT_CHECKPOINT_KEEP_TURNS,
+        }
+    }
 }
 
 /// `[ipc]`: a Unix socket (named pipe on Windows) that only the daemon's
@@ -403,6 +432,14 @@ struct FileConfig {
     workspace: Option<PartialWorkspaceConfig>,
     ipc: Option<PartialIpcConfig>,
     update: Option<PartialUpdateConfig>,
+    checkpoints: Option<PartialCheckpointConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialCheckpointConfig {
+    enabled: Option<bool>,
+    max_file_bytes: Option<u64>,
+    keep_turns: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -610,6 +647,32 @@ impl Config {
                 .update
                 .and_then(|update| update.auto_update)
                 .unwrap_or(defaults.update.auto_update),
+        };
+        let checkpoints_file = file_config.checkpoints.unwrap_or_default();
+        let checkpoints = CheckpointConfig {
+            enabled: coalesce(
+                None,
+                env_bool("TODEX_AGENTD_CHECKPOINTS_ENABLED"),
+                checkpoints_file.enabled,
+                defaults.checkpoints.enabled,
+            ),
+            max_file_bytes: coalesce(
+                None,
+                env::var("TODEX_AGENTD_CHECKPOINT_MAX_FILE_BYTES")
+                    .ok()
+                    .and_then(|value| value.trim().parse().ok()),
+                checkpoints_file.max_file_bytes,
+                defaults.checkpoints.max_file_bytes,
+            ),
+            keep_turns: coalesce(
+                None,
+                env::var("TODEX_AGENTD_CHECKPOINT_KEEP_TURNS")
+                    .ok()
+                    .and_then(|value| value.trim().parse().ok()),
+                checkpoints_file.keep_turns,
+                defaults.checkpoints.keep_turns,
+            )
+            .max(1),
         };
         let security_file = file_config.security.unwrap_or_default();
         let api_file = file_config.api.unwrap_or_default();
@@ -834,6 +897,7 @@ impl Config {
             deployment,
             ipc,
             update,
+            checkpoints,
         })
     }
 
@@ -1136,6 +1200,7 @@ impl Default for Config {
             deployment: DeploymentConfig::default(),
             ipc: IpcConfig::default(),
             update: UpdateConfig::default(),
+            checkpoints: CheckpointConfig::default(),
         }
     }
 }
@@ -1305,6 +1370,17 @@ fn merge_file_config(mut base: FileConfig, overlay: FileConfig) -> FileConfig {
     if let Some(overlay_update) = overlay.update {
         let base_update = base.update.get_or_insert_with(PartialUpdateConfig::default);
         replace_some!(base_update.auto_update, overlay_update.auto_update);
+    }
+    if let Some(overlay_checkpoints) = overlay.checkpoints {
+        let base_checkpoints = base
+            .checkpoints
+            .get_or_insert_with(PartialCheckpointConfig::default);
+        replace_some!(base_checkpoints.enabled, overlay_checkpoints.enabled);
+        replace_some!(
+            base_checkpoints.max_file_bytes,
+            overlay_checkpoints.max_file_bytes
+        );
+        replace_some!(base_checkpoints.keep_turns, overlay_checkpoints.keep_turns);
     }
     if let Some(overlay_workspace) = overlay.workspace {
         let base_workspace = base

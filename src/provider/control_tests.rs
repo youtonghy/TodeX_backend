@@ -93,6 +93,7 @@ impl Harness {
             deployment: Default::default(),
             ipc: Default::default(),
             update: Default::default(),
+            checkpoints: Default::default(),
         });
         let mut store = ConversationStore::new(config.data_dir.clone())
             .await

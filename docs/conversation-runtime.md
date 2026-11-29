@@ -22,6 +22,14 @@ optional and canonical aliases are recomputed when old journals are replayed.
 - Fork and manual compact are exposed only when advertised. Codex uses native
   operations; legacy resume is not presented as retry. Retry starts a new turn
   from a validated request snapshot and does not undo prior file changes.
+- Workspace checkpoints (`crate::checkpoints`, `docs/API.md` "工作区检查点")
+  are taken after a turn's terminal event and before the turn releases the
+  conversation, so a queued prompt never starts on files that are still being
+  snapshotted. They live in a shadow repository under the data directory, never
+  in the workspace's own `.git`. `conversation.rollback` holds the request gate
+  and the active slot like fork and compact, and is refused while another
+  conversation runs in an overlapping directory; an in-place rollback marks the
+  conversation so its next prompt tells the agent to re-read files.
 - Usage belongs to a turn/message and updates a stable snapshot. Unknown usage
   is not zero. TPS is omitted without a reliable generation interval. Automatic
   compaction updates its own state without ending the parent turn.
