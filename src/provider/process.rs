@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -181,12 +181,7 @@ impl JsonLineProcess {
         }
         let mut command = provider_command(&spec.program);
         command.args(&spec.args).current_dir(&spec.cwd);
-        for key in &spec.env_remove {
-            command.env_remove(key);
-        }
-        for (key, value) in &spec.env {
-            command.env(key, value);
-        }
+        apply_spec_environment(&mut command, spec);
 
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -407,12 +402,7 @@ pub async fn run_bounded_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for key in &spec.env_remove {
-        command.env_remove(key);
-    }
-    for (key, value) in &spec.env {
-        command.env(key, value);
-    }
+    apply_spec_environment(&mut command, spec);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -842,18 +832,95 @@ pub(crate) fn kill_process_group(child: &Child) {
     let _ = child;
 }
 
+/// Applies a spec's environment on top of [`secure_command`]'s. A `PATH`
+/// forwarded from the daemon's environment (an allowlist naming it) replaces
+/// the one `secure_command` extended, so it is extended the same way.
+fn apply_spec_environment(command: &mut Command, spec: &CommandSpec) {
+    for key in &spec.env_remove {
+        command.env_remove(key);
+    }
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    if let Some(path) = spec.env.get("PATH") {
+        let resolved = resolve_executable(&spec.program);
+        if let Some(path) = child_path(Some(OsStr::new(path)), resolved.as_deref()) {
+            command.env("PATH", path);
+        }
+    }
+}
+
+/// Symlink hops followed from a launched executable; bounds a link cycle.
+const MAX_SYMLINK_HOPS: usize = 8;
+
+/// The child's `PATH`: `base` (the daemon's), followed by the directory of
+/// every hop of `resolved`'s symlink chain that `base` lacks.
+///
+/// A daemon started by launchd, systemd or a GUI app has a sparse `PATH`, and
+/// [`resolve_executable`] may find a CLI only in a per-user directory. A CLI
+/// that is a script (`#!/usr/bin/env node`) then needs its interpreter, which
+/// version managers keep beside the link target (`~/.local/bin/pi` ->
+/// `~/.nvm/versions/node/<v>/bin/pi`, next to `node`). The directories are
+/// appended, so the daemon's own `PATH` keeps precedence.
+fn child_path(base: Option<&OsStr>, resolved: Option<&Path>) -> Option<OsString> {
+    let Some(resolved) = resolved.filter(|path| path.is_absolute()) else {
+        return base.map(OsStr::to_os_string);
+    };
+    let mut paths: Vec<PathBuf> = base
+        .map(|base| std::env::split_paths(base).collect())
+        .unwrap_or_default();
+    let inherited = paths.len();
+    for dir in executable_dirs(resolved) {
+        if !paths.contains(&dir) {
+            paths.push(dir);
+        }
+    }
+    if paths.len() == inherited {
+        return base.map(OsStr::to_os_string);
+    }
+    match std::env::join_paths(&paths) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            // A directory containing the separator cannot be listed; launch
+            // with the inherited PATH rather than a truncated one.
+            tracing::debug!(%error, "could not extend the child PATH");
+            base.map(OsStr::to_os_string)
+        }
+    }
+}
+
+/// The directory of each hop of `executable`'s symlink chain (absolute path
+/// expected), canonicalized when possible, without duplicates.
+fn executable_dirs(executable: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut current = executable.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let Some(parent) = current.parent().map(Path::to_path_buf) else {
+            break;
+        };
+        let dir = std::fs::canonicalize(&parent).unwrap_or_else(|_| parent.clone());
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        current = parent.join(target);
+    }
+    dirs
+}
+
 pub(crate) fn secure_command(program: impl AsRef<OsStr>) -> Command {
     let program = program.as_ref();
-    let resolved = program
-        .to_str()
-        .and_then(resolve_executable)
-        .unwrap_or_else(|| PathBuf::from(program));
-    let mut command = Command::new(resolved);
+    let resolved = program.to_str().and_then(resolve_executable);
+    let mut command = Command::new(resolved.clone().unwrap_or_else(|| PathBuf::from(program)));
     // Only the allowlist below reaches the child, so daemon secrets such as
     // TODEX_AGENTD_* never do; no per-variable removal is needed.
     command.env_clear();
+    if let Some(path) = child_path(std::env::var_os("PATH").as_deref(), resolved.as_deref()) {
+        command.env("PATH", path);
+    }
     for key in [
-        "PATH",
         "HOME",
         "USER",
         "LOGNAME",
@@ -1331,6 +1398,130 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[cfg(unix)]
+    fn temp_root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("todex-{name}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::canonicalize(root).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_path_appends_every_symlink_hop_directory_once() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("child-path");
+        let (links, bin, package) = (
+            root.join("links"),
+            root.join("node/bin"),
+            root.join("node/lib/cli"),
+        );
+        for dir in [&links, &bin, &package] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(package.join("cli.js"), "").unwrap();
+        // Absolute first hop, relative second hop (as npm writes `bin/` links).
+        symlink(bin.join("tool"), links.join("tool")).unwrap();
+        symlink("../lib/cli/cli.js", bin.join("tool")).unwrap();
+
+        let base = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let path = child_path(Some(&base), Some(&links.join("tool"))).unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                links.clone(),
+                bin.clone(),
+                package.clone()
+            ],
+            "inherited entries keep precedence; link directories follow in hop order"
+        );
+
+        let present = std::env::join_paths([&links, &bin, &package]).unwrap();
+        assert_eq!(
+            child_path(Some(&present), Some(&links.join("tool"))),
+            Some(present.clone())
+        );
+        assert_eq!(
+            child_path(None, Some(&package.join("cli.js"))),
+            Some(package.clone().into_os_string())
+        );
+        assert_eq!(
+            child_path(Some(&base), None),
+            Some(base.clone()),
+            "an unresolved program keeps the inherited PATH"
+        );
+        assert_eq!(
+            child_path(Some(&base), Some(Path::new("bin/tool"))),
+            Some(base.clone()),
+            "relative paths add nothing"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_path_stops_at_a_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("child-path-cycle");
+        symlink(root.join("b"), root.join("a")).unwrap();
+        symlink(root.join("a"), root.join("b")).unwrap();
+        let path = child_path(None, Some(&root.join("a"))).unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            std::slice::from_ref(&root)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A CLI reached through a link whose script needs an interpreter that
+    /// sits beside the link target, not on the daemon's PATH (`~/.local/bin/pi`
+    /// -> `~/.nvm/.../bin/pi`, `#!/usr/bin/env node`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_script_finds_the_interpreter_beside_its_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = temp_root("linked-script");
+        let (links, bin) = (root.join("links"), root.join("toolchain/bin"));
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let interpreter = format!("todex-test-interp-{}", uuid::Uuid::new_v4().simple());
+        for (path, body) in [
+            (
+                bin.join(&interpreter),
+                "#!/bin/sh\necho interpreted\n".to_owned(),
+            ),
+            (bin.join("tool"), format!("#!/usr/bin/env {interpreter}\n")),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(bin.join("tool"), links.join("tool")).unwrap();
+
+        let output = run_bounded_command(
+            &CommandSpec::new(links.join("tool").to_str().unwrap(), &root),
+            64 * 1024,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.success,
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "interpreted"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn silent_provider_control_times_out_and_can_be_reaped() {
