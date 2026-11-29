@@ -147,6 +147,11 @@ pub struct ConversationManifest {
     /// unless `includeChildren=true`. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_conversation_id: Option<String>,
+    /// Set on an agent-call child started from an agent preset: the preset
+    /// and the model and effort it fixes, so later turns keep them. The
+    /// system prompt itself stays in the preset store. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_preset: Option<AgentPresetRef>,
     /// Private conversation: it lives only in daemon memory (no
     /// conversation folder, no journal, no keyring entry) and is gone after
     /// a daemon restart. Fork, compaction and schedules are refused.
@@ -160,6 +165,22 @@ pub struct ConversationManifest {
     /// conversation (one from before read positions) as read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_sequence: Option<u64>,
+}
+
+/// `manifest.agentPreset`: the agent preset an agent-call child was started
+/// from.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPresetRef {
+    pub id: String,
+    pub name: String,
+    /// The model the preset fixes; `None` leaves it to the calling agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort the preset fixes; `None` leaves it to the
+    /// calling agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// `manifest.schedule`. The held prompts live in daemon memory only, so a
@@ -219,6 +240,7 @@ impl ConversationManifest {
             legacy_plaintext: false,
             schedule: None,
             parent_conversation_id: None,
+            agent_preset: None,
             ephemeral: false,
             read_sequence: None,
         }

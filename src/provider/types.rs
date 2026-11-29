@@ -354,6 +354,9 @@ pub struct DriverContext {
     pub provider_state: ProviderState,
     /// TodeX's own MCP server to load into the session, when enabled.
     pub agent_mcp: Option<crate::agent_mcp::AgentMcpLaunch>,
+    /// The agent preset's system prompt of an agent-call child started from
+    /// a preset; `None` otherwise.
+    pub instructions: Option<crate::agent_presets::SessionInstructions>,
     /// Ways a driver acts on the running turn's daemon-side state.
     pub handles: TurnHandles,
 }

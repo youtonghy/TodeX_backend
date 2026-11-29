@@ -790,6 +790,25 @@ daemon 按文件修改时间重新加载 key，修改无需重启就会生效。
 
 修改设置会写一条审计事件 `agent_calling.settings.audit`。
 
+### Agent 预设
+
+`$DATA_DIR/agent-presets.json`（0600，原子替换，`version: 1`）保存用户定义的 Agent 预设：带系统提示词的“子代理”，可由 `todex_agents` 的 `agent_run`（`preset` 参数）启动，见 [Agent 调用（MCP `todex_agents`）](#agent-调用mcp-todex_agents)。
+
+```json
+{
+  "id": "uuid", "name": "设计师", "description": "评审界面与交互",
+  "systemPrompt": "You are a product designer...",
+  "agent": "claude-code", "model": "claude-opus-5-5", "reasoningEffort": null,
+  "revision": 1, "updatedAt": 1764400000000
+}
+```
+
+- `agent` / `model` / `reasoningEffort`：已设置的字段是**锁定**的，调用方不能改为其他值；为 `null` 的字段由调用方决定。`model` 必须与 `agent` 一起设置，`reasoningEffort` 必须与 `model` 一起设置。
+- 校验：`name` 去掉首尾空白后 1–80 字符，不区分大小写唯一；`description` ≤ 500 字符；`systemPrompt` 必填，≤ 64 KiB；最多 50 个预设。不满足返回 400 `INVALID_REQUEST`。
+- 路由（端口 7345）：`GET /v2/agent-presets`（需要设备认证）→ `{ presets: [AgentPreset] }`；`POST /v2/agent-presets`（需要设备签名）请求体 `{ name, description?, systemPrompt, agent?, model?, reasoningEffort? }` → 201 `AgentPreset`；`PUT /v2/agent-presets/{id}`（需要设备签名）请求体同上并带 `revision`，`revision` 过期返回 409 `CONFLICT` → `AgentPreset`（`revision` 加 1）；`DELETE /v2/agent-presets/{id}`（需要设备签名）→ 204。不存在的 id 返回 404。未知字段返回 400。
+- 系统提示词的送达方式：Claude Code 每次启动时带 `--append-system-prompt-file=<文件>`（文件为 `$DATA_DIR/agent-presets/prompt-<sha256>.md`，0600，提示词不出现在命令行上；不再被任何预设使用且超过 1 小时的文件在修改或删除预设时清理）；Codex 在 `thread/start` 与 `thread/resume` 带 `developerInstructions`；其他 Agent（ACP 系、Pi）没有启动时的系统提示词入口，提示词以 `<agent-preset name="…">…</agent-preset>` 块放在子会话第一条消息的任务之前，约束力弱于真正的系统提示词，上下文压缩后可能淡化。Claude Code 与 Codex 每次启动时从预设库读取当前文本，因此修改预设会在子会话下次启动进程时生效；预设被删除后，子会话不再带该提示词启动。
+- 修改预设会写一条审计事件 `agent_presets.audit`（`action`：`create`、`update`、`delete`；不含系统提示词）。
+
 ### 鉴权、隔离与 workspace 范围
 
 **鉴权：**
@@ -1652,21 +1671,22 @@ Computer Use 由 daemon 在**自己所在的主机**上执行（`src/computer`�
 | 工具 | 对应 `/api/v1` | 输入 | 有副作用 |
 |---|---|---|---|
 | `agents_list` | `GET /agents`（含模型） | `{}` | 否 |
-| `agent_run` | `POST /runs` | `{ agent, text, model?, reasoningEffort?, title?, waitSecs? }` | 是 |
+| `agent_run` | `POST /runs` | `{ agent?, preset?, text, model?, reasoningEffort?, title?, waitSecs? }`（`agent` 与 `preset` 至少给一个） | 是 |
 | `agent_turn` | `POST /conversations/{id}/turns` | `{ conversationId, text, model?, reasoningEffort?, waitSecs? }` | 是 |
 | `agent_wait` | — | `{ conversationId, turnId?, waitSecs? }` | 否 |
 | `agent_cancel` | `POST /conversations/{id}/cancel` | `{ conversationId, turnId? }` | 否（只停止自己的子会话） |
 
 - 结果（结构化 JSON）：
-  - `agents_list` → `{ agents: [{ agent, displayName, available, models: [{ id, displayName, isDefault, supportedReasoningEfforts, defaultReasoningEffort? }] }], limits: { maxConcurrentCalls, maxWaitSecs, defaultWaitSecs } }`，按全局范围过滤 Agent 与模型。`available` 的 Agent 的 `models` 是在父会话工作区实时查询到的目录（与 `GET /api/v1/agents/{agent}/models` 相同，各 Agent 并行查询并沿用其缓存），也是 `agent_run`/`agent_turn` 校验 `reasoningEffort` 所用的目录；查询失败或超时的 Agent 保留 Provider 快照中的模型（多数 Agent 为空），并带 `modelsError: "CODE: message"`，其他 Agent 不受影响。不可用的 Agent 不查询。
+  - `agents_list` → `{ agents: [{ agent, displayName, available, models: [{ id, displayName, isDefault, supportedReasoningEfforts, defaultReasoningEffort? }] }], presets: [{ name, description, lockedAgent, lockedModel, lockedReasoningEffort }], limits: { maxConcurrentCalls, maxWaitSecs, defaultWaitSecs } }`。`presets` 是 [Agent 预设](#agent-预设)（不含系统提示词），`locked*` 为 `null` 的字段由调用方决定。按全局范围过滤 Agent 与模型。`available` 的 Agent 的 `models` 是在父会话工作区实时查询到的目录（与 `GET /api/v1/agents/{agent}/models` 相同，各 Agent 并行查询并沿用其缓存），也是 `agent_run`/`agent_turn` 校验 `reasoningEffort` 所用的目录；查询失败或超时的 Agent 保留 Provider 快照中的模型（多数 Agent 为空），并带 `modelsError: "CODE: message"`，其他 Agent 不受影响。不可用的 Agent 不查询。
   - `agent_run` / `agent_turn` / `agent_wait` → `{ conversationId, turnId, status, output, error }`。`status` 为 `running`、`completed`、`failed`、`cancelled`、`interrupted` 之一（等待权限时仍报 `running`）；`output` 是被调用 Agent 主代理的回复文本（不含子代理与工具输出，最多 256 KiB，超出截断并附 `[output truncated]`）；`error` 在未完成时为 `{ code?, message }`，否则为 `null`。
   - `agent_cancel` → `{ conversationId, cancelled, turnId }`：`cancelled` 表示是否向正在运行的轮次发出了停止（没有运行中的轮次或 `turnId` 不是运行中的轮次时为 `false`）。
 - 等待语义：`waitSecs` 默认 300，取值限制在 1–1200。到时轮次仍在运行则返回 `status: "running"` 与目前的输出，子会话**继续运行、不会被取消**；之后用 `agent_wait` 取结果（不给 `turnId` 时等最近一次调用的轮次）。已结束轮次的结果（`status`、`output`、`error`）可被 `agent_wait` 重复读取，直到该子会话开始下一轮或轮次结束 30 分钟后 `output` 从内存中丢弃，之后的 `agent_wait` 只返回状态与空 `output`（父会话事件中仍有记录）。Agent 的工具调用被取消时停止等待，子会话不受影响。
+- 预设：`agent_run` 带 `preset`（预设名，不区分大小写，或预设 id）时按该预设启动：预设锁定的 `agent`/`model`/`reasoningEffort` 不可更改，调用方省略或传相同值均可，传其他值返回 `PRESET_LOCKED`（在创建子会话之前）；预设未设置的字段由调用方传入，未传时同普通调用（预设未设置 Agent 且调用方未传 `agent` 时返回 `INVALID_REQUEST`）。不存在的预设返回 `NOT_FOUND`，消息中列出已有预设名。子会话的 manifest 带 `agentPreset: { id, name, model?, reasoningEffort? }`（只记引用与锁定值，不含提示词）；之后的 `agent_turn` 同样不能改锁定的模型与思考强度（`PRESET_LOCKED`），未给出时沿用锁定值。服务说明（MCP `instructions`）末尾列出会话启动时已有的预设名与说明（总长约 4 KiB 以内），之后新增的预设通过 `agents_list` 可见。
 - 限制与错误（工具错误文本为 `CODE: message`）：每个父会话最多 4 个同时运行的调用（`AGENT_CALL_LIMIT`）；Agent、模型不在全局范围内或 `reasoningEffort` 不在模型的 `supportedReasoningEfforts` 中返回 `UNAUTHORIZED`；`agent_turn`/`agent_wait`/`agent_cancel` 只接受调用者自己的子会话，其他会话（包括不存在的）一律 `NOT_FOUND`；子会话仍在运行轮次、或另一调用正在为它启动轮次时 `agent_turn` 返回 `CONFLICT`（同一子会话同时到达的两个 `agent_turn` 只有一个启动）；Plan 模式下 `agent_run`/`agent_turn` 返回 `PLAN_MODE`；创建与 Provider 错误按原错误码透传（如 `PROVIDER_UNAVAILABLE`）。
-- 子会话：`agent_run` 以父会话的 owner、父会话的工作区创建新会话（标题为给定的 `title`，缺省 `Agent call · <Agent 显示名>`），manifest 带 `parentConversationId: <父会话 id>`。模型解析同外部 API：该 Agent 受 `scope.models` 限制时，未指定 `model` 的调用取 Provider 默认模型（若允许），否则取第一个允许的模型，并明确发给 Agent——对已有子会话的 `agent_turn` 也一样，可能在会话中途切换模型；不受限制时由 Agent 使用自己的默认模型。子会话首个 prompt 失败时（例如 Provider 报错），刚创建的子会话随即删除，不留下隐藏会话（外部 API `runs` 的行为不变）。
+- 子会话：`agent_run` 以父会话的 owner、父会话的工作区创建新会话（标题为给定的 `title`，缺省 `Agent call · <Agent 显示名>`，按预设启动时为 `<预设名> · <Agent 显示名>`），manifest 带 `parentConversationId: <父会话 id>`。模型解析同外部 API：该 Agent 受 `scope.models` 限制时，未指定 `model` 的调用取 Provider 默认模型（若允许），否则取第一个允许的模型，并明确发给 Agent——对已有子会话的 `agent_turn` 也一样，可能在会话中途切换模型；不受限制时由 Agent 使用自己的默认模型。子会话首个 prompt 失败时（例如 Provider 报错），刚创建的子会话随即删除，不留下隐藏会话（外部 API `runs` 的行为不变）。
 - 权限：子轮次的权限模式由 `mcp.childPermission` 决定。`full-access`（默认）时以被调用 Agent 支持的最高模式运行，不受父会话模式限制——即 `full-access`（只提供 `ask` 的 Grok Build 与通用 ACP 仍为 `ask`）；`inherit` 时不超过父会话当前轮次的模式：取被调用 Agent 支持的、不高于父模式（`ask` < `accept-edits` < `auto` < `full-access`）的最高模式（例如 Devin 在父模式 `auto` 下以 `ask` 运行，Codex 在父模式 `accept-edits` 下以 `ask` 运行）；父会话的 `auto` 受 OS 沙箱约束（Codex，`enforcement: "sandbox"`）而被调用 Agent 只按自身策略执行时，上限再降为 `accept-edits`（只有 Claude Code 提供该档，其他降为 `ask`），子会话不会在父会话的沙箱之外自由执行；没有这样的模式时（如 Pi 只支持 `full-access`，而父模式更低）返回 `UNAUTHORIZED`。`workMode` 为 `implement`。`agent_run`/`agent_turn` 本身是有副作用的工具：父会话为 `ask` 时每次调用先发出 `permission.requested`（`input` 带 Agent、模型、标题与任务文本的前 4 KiB）。子会话在该模式下发出的权限请求再按 `agent-calling.json` 的 `mcp.approval` 处理：`ask` 照常交给用户（已配对设备，在子会话中作答）、`auto-approve` 自动批准（设备绑定的请求除外，一律拒绝）、`reject` 自动拒绝。因此设为 `auto-approve` 时，即使父会话处于 `ask` 模式，子会话的权限请求也会被自动批准——这是用户在设置中的明确选择。
 - 父会话事件（写入**父会话**的事件记录，照常加密；`turnId` 由后端填为父会话当时运行中的轮次，子会话一律用 `childConversationId`/`childTurnId`）：
-  - `agent.call.started { childConversationId, childTurnId, agent, model?, reasoningEffort?, text, title?, status: "running", startedAt }`（`text` 最多 16 KiB；`title` 只在 `agent_run` 时给出）。
+  - `agent.call.started { childConversationId, childTurnId, agent, model?, reasoningEffort?, text, title?, presetId?, presetName?, status: "running", startedAt }`（`text` 最多 16 KiB，是调用方给的任务文本，不含预设提示词；`title` 只在 `agent_run` 时给出；`presetId`/`presetName` 在子会话按预设启动时给出，`agent_turn` 也带）。
   - `agent.call.updated { childConversationId, childTurnId, status: "running" | "waiting_permission" }`：子轮次发出权限请求时为 `waiting_permission`，请求全部答复后回到 `running`。
   - `agent.call.completed { childConversationId, childTurnId, status: "completed", output, durationMs }`。
   - `agent.call.failed { childConversationId, childTurnId, status: "failed" | "interrupted", error: { code?, message }, output?, durationMs? }`。

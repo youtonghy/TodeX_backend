@@ -1068,6 +1068,13 @@ async fn finish_claude_launch_spec(
         spec.args
             .extend(super::mcp_injection::claude_args(launch).await?);
     }
+    // An agent preset's system prompt, on every launch: Claude records the
+    // prompt of a session's first request and reuses it on `--resume`, and
+    // rebuilds it from these flags after a compaction.
+    if let Some(instructions) = &context.instructions {
+        let file = instructions.file().await?;
+        spec.push_flag_value("--append-system-prompt-file", &file.to_string_lossy())?;
+    }
     // Files uploaded with a prompt sit outside the workspace; without this
     // Claude asks before every read of them.
     if let Some(uploads) = crate::prompt_uploads::readable_root().await {
@@ -2276,6 +2283,65 @@ mod tests {
         };
 
         assert_eq!(claude_user_content(&prompt), json!("hello"));
+    }
+
+    #[tokio::test]
+    async fn an_agent_presets_system_prompt_is_appended_from_a_file() {
+        use crate::conversation::{ConversationManifest, ProviderKind, ProviderState};
+        use crate::provider::types::{DriverContext, DriverPrompt};
+        let dir =
+            std::env::temp_dir().join(format!("todex-claude-preset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt = DriverPrompt {
+            turn_id: "turn-1".to_owned(),
+            text: "hello".to_owned(),
+            content: Vec::new(),
+            skills: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            work_mode: None,
+            permission_profile: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            after_plan: None,
+            replan: None,
+        };
+        let context = |instructions| DriverContext {
+            manifest: ConversationManifest::new(ProviderKind::ClaudeCode, dir.clone(), None, None),
+            provider_state: ProviderState::new(ProviderKind::ClaudeCode),
+            agent_mcp: None,
+            instructions,
+            handles: Default::default(),
+        };
+        let (plain, _) = super::claude_launch_spec("claude", &context(None), &prompt)
+            .await
+            .unwrap();
+        assert!(!plain
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--append-system-prompt")));
+
+        let instructions =
+            crate::agent_presets::SessionInstructions::for_test("You are a designer.", &dir);
+        let (spec, _) = super::claude_launch_spec("claude", &context(Some(instructions)), &prompt)
+            .await
+            .unwrap();
+        let at = spec
+            .args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt-file")
+            .expect("flag");
+        let file = Path::new(&spec.args[at + 1]);
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "You are a designer."
+        );
+        // The text itself stays off the command line.
+        assert!(!spec
+            .args
+            .iter()
+            .any(|arg| arg.contains("You are a designer.")));
     }
 
     #[test]

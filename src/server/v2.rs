@@ -439,6 +439,7 @@ fn authenticated_routes() -> Router<AppState> {
         .merge(super::dsh_plugins::routes())
         .merge(super::pi_mcp::routes())
         .merge(super::cli_instructions::routes())
+        .merge(super::agent_presets::routes())
         .merge(super::ssh::routes())
         .merge(super::agent_desktop::routes())
         .merge(super::remote::routes())
@@ -5326,6 +5327,7 @@ mod tests {
                 None,
                 None,
                 &parent.id,
+                None,
             )
             .await
             .unwrap();
@@ -13777,6 +13779,101 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn agent_presets_are_read_by_devices_and_changed_by_signed_ones() {
+        let root = std::env::temp_dir().join(format!("todex-v2-agent-presets-{}", Uuid::new_v4()));
+        let state = auth_test_state(&root).await;
+        let app = crate::server::loopback_test_router(state.clone());
+        let device = enroll(&root.join("data"));
+        let call = |request: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+        for (method, uri) in [
+            ("GET", "/v2/agent-presets"),
+            ("POST", "/v2/agent-presets"),
+            ("PUT", "/v2/agent-presets/x"),
+            ("DELETE", "/v2/agent-presets/x"),
+        ] {
+            let (status, _) = call(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        let (status, list) = call(signed_request(&device, "GET", "/v2/agent-presets", "")).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list, json!({ "presets": [] }));
+
+        let body = json!({
+            "name": "Designer",
+            "description": "UI reviews",
+            "systemPrompt": "You are a product designer.",
+            "agent": "codex",
+            "model": "gpt-6",
+            "reasoningEffort": null,
+        });
+        let (status, created) = call(signed_request(
+            &device,
+            "POST",
+            "/v2/agent-presets",
+            &body.to_string(),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["agent"], "codex");
+        assert_eq!(created["revision"], 1);
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        for bad in [
+            json!({ "name": "designer", "systemPrompt": "x" }),
+            json!({ "name": "A", "systemPrompt": "x", "model": "m" }),
+            json!({ "name": "A", "systemPrompt": "x", "extra": true }),
+        ] {
+            let (status, error) = call(signed_request(
+                &device,
+                "POST",
+                "/v2/agent-presets",
+                &bad.to_string(),
+            ))
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {error}");
+        }
+
+        let uri = format!("/v2/agent-presets/{id}");
+        let mut update = body.clone();
+        update["revision"] = json!(1);
+        update["model"] = Value::Null;
+        update["agent"] = Value::Null;
+        let (status, updated) =
+            call(signed_request(&device, "PUT", &uri, &update.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["revision"], 2);
+        assert_eq!(updated["agent"], Value::Null);
+        let (status, _) = call(signed_request(&device, "PUT", &uri, &update.to_string())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "stale revision");
+
+        let (status, _) = call(signed_request(&device, "DELETE", &uri, "")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(signed_request(&device, "DELETE", &uri, "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

@@ -378,6 +378,7 @@ async fn run(
                 reasoning_effort: request.reasoning_effort,
                 ..TurnInput::default()
             },
+            preset: None,
         },
     )
     .await?;

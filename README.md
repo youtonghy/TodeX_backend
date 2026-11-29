@@ -66,6 +66,8 @@ Agents can work on the backend's computer through two desktop tools:
 
 Agents can call other agents: a task is handed to another agent and model in a child conversation of the same workspace, within the agents and models you allow. Scripts and services can do the same through an optional external API (REST and server-sent events on its own port) with API keys, each limited to its own conversations, agents, models and workspaces. Results come back decrypted for the key while history on disk stays end-to-end encrypted.
 
+Agent presets turn this into named sub-agents: define one in Settings with a system prompt (a "designer", a "reviewer") and optionally fix its agent, model and reasoning effort. An agent then starts it by name; fields the preset fixes cannot be changed by the calling agent, and fields left empty are its choice.
+
 ![Agent Calling](docs/screenshots/settings-agent-calling-en.png)
 
 ### Multiple backends and backend groups

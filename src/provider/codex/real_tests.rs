@@ -74,6 +74,7 @@ impl Harness {
             manifest: self.store.get(id).await.unwrap(),
             provider_state: self.store.provider_state(id).await.unwrap(),
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         }
     }

@@ -1,5 +1,6 @@
 mod agent_calling;
 mod agent_desktop;
+mod agent_presets;
 mod agent_providers;
 pub(crate) mod api;
 mod api_keys;

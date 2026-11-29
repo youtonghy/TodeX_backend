@@ -4004,6 +4004,7 @@ mod tests {
                 manifest: self.manifest.clone(),
                 provider_state: self.store.provider_state(&self.manifest.id).await.unwrap(),
                 agent_mcp: None,
+                instructions: None,
                 handles: Default::default(),
             };
             let prompt = DriverPrompt {
@@ -4855,6 +4856,7 @@ mod tests {
                     .await
                     .unwrap(),
                 agent_mcp: None,
+                instructions: None,
                 handles: Default::default(),
             }
         };
@@ -4898,6 +4900,7 @@ mod tests {
                 .await
                 .unwrap(),
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         };
         let (_cancel, cancel) = watch::channel(false);
@@ -6004,6 +6007,7 @@ mod tests {
             provider_state: fixture.store.provider_state(&manifest.id).await.unwrap(),
             manifest: manifest.clone(),
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         };
         let prompt = DriverPrompt {

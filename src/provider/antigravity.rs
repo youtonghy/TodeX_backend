@@ -1000,6 +1000,7 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
                     manifest: self.manifest.clone(),
                     provider_state: self.store.provider_state(&self.manifest.id).await.unwrap(),
                     agent_mcp,
+                    instructions: None,
                     handles,
                 }
             }

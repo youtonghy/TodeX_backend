@@ -16,8 +16,9 @@ use std::{path::Path, time::Duration};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::agent_presets::{self, AgentPreset, AgentPresetStore, ResolvedPreset};
 use crate::app_state::AppState;
-use crate::conversation::{ConversationManifest, ProviderKind};
+use crate::conversation::{AgentPresetRef, ConversationManifest, ProviderKind};
 use crate::error::AppError;
 use crate::provider::types::{ProviderModelDescriptor, ProviderSnapshot};
 use crate::provider::{CancelOutcome, ConversationPrompt, PermissionDecision, PromptSkillRef};
@@ -88,6 +89,28 @@ pub(crate) struct RunInput {
     pub title: Option<String>,
     pub profile: Option<String>,
     pub turn: TurnInput,
+    /// The agent preset the call starts, already applied to `agent` and the
+    /// turn's model and effort by [`apply_preset`].
+    pub preset: Option<AgentPreset>,
+}
+
+/// Looks up the agent preset `name` (or id) and applies it to what the
+/// caller asked for: the fields it fixes are kept (asking for another value
+/// is `PRESET_LOCKED`), the others are the caller's.
+pub(crate) async fn apply_preset(
+    state: &AppState,
+    name: &str,
+    agent: Option<ProviderKind>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+) -> Result<(AgentPreset, ResolvedPreset), AppError> {
+    let store = AgentPresetStore::new(&state.config.data_dir);
+    let name = name.to_owned();
+    let preset = tokio::task::spawn_blocking(move || agent_presets::find(&store, &name))
+        .await
+        .map_err(|error| AppError::Anyhow(error.into()))??;
+    let resolved = agent_presets::resolve(&preset, agent, model, reasoning_effort)?;
+    Ok((preset, resolved))
 }
 
 /// A started turn. `events`, when requested, starts with the turn's first
@@ -182,7 +205,7 @@ pub(crate) async fn create<C: Caller + ?Sized>(
 ) -> Result<ConversationManifest, AppError> {
     ensure_agent(state, caller, agent)?;
     let workspace = caller.authorize_workspace(state, workspace)?;
-    create_conversation(state, caller, agent, workspace, title, profile).await
+    create_conversation(state, caller, agent, workspace, title, profile, None).await
 }
 
 /// Creates `caller`'s conversation; an agent caller's is a child of its
@@ -194,13 +217,14 @@ async fn create_conversation<C: Caller + ?Sized>(
     workspace: std::path::PathBuf,
     title: Option<String>,
     profile: Option<String>,
+    preset: Option<AgentPresetRef>,
 ) -> Result<ConversationManifest, AppError> {
     let owner = caller.owner_id();
     match caller.parent_conversation_id() {
         Some(parent) => {
             state
                 .conversations
-                .create_child_owned(&owner, agent, workspace, title, profile, parent)
+                .create_child_owned(&owner, agent, workspace, title, profile, parent, preset)
                 .await
         }
         None => {
@@ -286,6 +310,11 @@ pub(crate) async fn start_turn<C: Caller + ?Sized>(
         .await?;
     ensure_agent(state, caller, manifest.provider)?;
     caller.check_workspace(&manifest.workspace)?;
+    let mut input = input;
+    if let Some(preset) = &manifest.agent_preset {
+        (input.model, input.reasoning_effort) =
+            agent_presets::resolve_turn(preset, input.model, input.reasoning_effort)?;
+    }
     let prompt = prepare_prompt(state, manifest.provider, &manifest.workspace, input).await?;
     let (model, reasoning_effort) = (prompt.model.clone(), prompt.reasoning_effort.clone());
     let events = if follow {
@@ -321,12 +350,36 @@ pub(crate) async fn run<C: Caller + ?Sized>(
     let agent = input.agent;
     ensure_agent(state, caller, agent)?;
     let workspace = caller.authorize_workspace(state, input.workspace.as_deref())?;
+    let mut turn = input.turn;
+    // An agent that takes no system prompt at launch gets the preset's in
+    // its first message.
+    if let Some(preset) = input
+        .preset
+        .as_ref()
+        .filter(|_| !agent_presets::native_instructions(agent))
+    {
+        turn.text = agent_presets::first_message(preset, &turn.text);
+    }
     // Before the conversation exists, so a refused model leaves nothing.
-    let prompt = prepare_prompt(state, agent, &workspace, input.turn).await?;
+    let prompt = prepare_prompt(state, agent, &workspace, turn).await?;
     let (model, reasoning_effort) = (prompt.model.clone(), prompt.reasoning_effort.clone());
     let owner = caller.owner_id();
-    let manifest =
-        create_conversation(state, caller, agent, workspace, input.title, input.profile).await?;
+    let preset = input.preset.as_ref().map(|preset| AgentPresetRef {
+        id: preset.id.clone(),
+        name: preset.name.clone(),
+        model: preset.model.clone(),
+        reasoning_effort: preset.reasoning_effort.clone(),
+    });
+    let manifest = create_conversation(
+        state,
+        caller,
+        agent,
+        workspace,
+        input.title,
+        input.profile,
+        preset,
+    )
+    .await?;
     let started = async {
         let events = caller
             .subscribe(state, &manifest.id, manifest.last_sequence)

@@ -858,6 +858,7 @@ async fn prepare_codex_thread(
                 resume_params["config"] = json!({ "model_reasoning_effort": effort });
             }
             add_agent_mcp_config(&mut resume_params, &context);
+            add_instructions(&mut resume_params, &context);
             process
                 .send(&json!({
                     "id": "thread",
@@ -891,6 +892,7 @@ async fn prepare_codex_thread(
                 params["ephemeral"] = json!(true);
             }
             add_agent_mcp_config(&mut params, &context);
+            add_instructions(&mut params, &context);
             process
                 .send(&json!({
                     "id": "thread",
@@ -976,6 +978,14 @@ async fn disable_codex_memories(
 }
 
 /// Adds TodeX's MCP servers to a `thread/start|resume` `config` override.
+/// Adds an agent preset's system prompt to a `thread/start|resume`: Codex
+/// keeps `developerInstructions` with the thread.
+fn add_instructions(params: &mut Value, context: &DriverContext) {
+    if let Some(instructions) = &context.instructions {
+        params["developerInstructions"] = Value::String(instructions.text.clone());
+    }
+}
+
 fn add_agent_mcp_config(params: &mut Value, context: &DriverContext) {
     let Some(launch) = &context.agent_mcp else {
         return;
@@ -2505,6 +2515,10 @@ done
                         manifest: manifest.clone(),
                         provider_state: provider_state.clone(),
                         agent_mcp: None,
+                        instructions: Some(crate::agent_presets::SessionInstructions::for_test(
+                            "Be a product designer.",
+                            &root,
+                        )),
                         handles: Default::default(),
                     },
                     DriverPrompt {
@@ -2529,10 +2543,51 @@ done
                 .unwrap();
             provider_state.native_session_id = Some("native".to_owned());
         }
+        // A new process (a daemon restart) resumes the thread, again with
+        // the preset's system prompt.
+        let restarted = CodexDriver {
+            binary: script.display().to_string(),
+            sessions: runtime::Sessions::new(),
+            control_probe: ControlProbeCache::default(),
+            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+        };
+        restarted
+            .run_turn(
+                DriverContext {
+                    manifest: manifest.clone(),
+                    provider_state: provider_state.clone(),
+                    agent_mcp: None,
+                    instructions: Some(crate::agent_presets::SessionInstructions::for_test(
+                        "Be a product designer.",
+                        &root,
+                    )),
+                    handles: Default::default(),
+                },
+                DriverPrompt {
+                    turn_id: "turn".to_owned(),
+                    text: "hello".to_owned(),
+                    content: vec![],
+                    skills: vec![],
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    work_mode: None,
+                    permission_profile: None,
+                    sandbox_mode: None,
+                    approval_policy: None,
+                    after_plan: None,
+                    replan: None,
+                },
+                sink.clone(),
+                cancel_rx.clone(),
+            )
+            .await
+            .unwrap();
         let context = DriverContext {
             manifest,
             provider_state,
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         };
         let fork = driver.fork_session(context.clone()).await.unwrap();
@@ -2566,6 +2621,20 @@ done
         assert!(requests("thread/resume")
             .iter()
             .all(|request| request["params"]["threadId"] == "native"));
+        // An agent preset's system prompt goes with the thread, on start and
+        // on every resume of a turn.
+        assert_eq!(
+            requests("thread/start")[0]["params"]["developerInstructions"],
+            "Be a product designer."
+        );
+        let turn_resumes = requests("thread/resume")
+            .into_iter()
+            .filter(|request| request["params"].get("approvalPolicy").is_some())
+            .collect::<Vec<_>>();
+        assert!(!turn_resumes.is_empty());
+        assert!(turn_resumes.iter().all(|request| {
+            request["params"]["developerInstructions"] == "Be a product designer."
+        }));
         assert_eq!(
             requests("turn/start")[0]["params"]["sandboxPolicy"]["type"],
             "readOnly"

@@ -3,6 +3,7 @@ mod agent_browser;
 mod agent_calls;
 mod agent_desktop;
 mod agent_mcp;
+mod agent_presets;
 mod agent_providers;
 mod api_keys;
 mod app_state;

@@ -41,6 +41,7 @@ use crate::{
         self, AgentToolCaller, CallResult, ChildPermission, RunInput, StartRefusal, TurnInput,
         LIMITS,
     },
+    agent_presets::{self, AgentPreset, AgentPresetStore},
     app_state::AppState,
     conversation::{ConversationManifest, ProviderKind},
     error::AppError,
@@ -81,7 +82,10 @@ struct ListArgs {}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunArgs {
-    agent: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
     text: String,
     #[serde(default)]
     model: Option<String>,
@@ -125,7 +129,8 @@ struct CancelArgs {
 }
 
 struct RunCall {
-    agent: ProviderKind,
+    agent: Option<ProviderKind>,
+    preset: Option<String>,
     text: String,
     model: Option<String>,
     reasoning_effort: Option<String>,
@@ -208,24 +213,40 @@ fn prepare_list(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
 fn prepare_run(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
     let args: RunArgs = parse("agent_run", arguments)?;
     validate_text(&args.text)?;
-    let agent: ProviderKind = args
-        .agent
-        .parse()
-        .map_err(|error: String| format!("INVALID_REQUEST: {error}"))?;
+    let agent = non_empty(args.agent)
+        .map(|agent| {
+            agent
+                .parse::<ProviderKind>()
+                .map_err(|error: String| format!("INVALID_REQUEST: {error}"))
+        })
+        .transpose()?;
+    let preset = non_empty(args.preset);
+    if agent.is_none() && preset.is_none() {
+        return Err("INVALID_REQUEST: agent_run needs agent, preset, or both".to_owned());
+    }
     let title = non_empty(args.title).map(|title| title.chars().take(MAX_TITLE_CHARS).collect());
-    let input = json!({
+    let mut input = json!({
         "agent": agent,
         "model": args.model,
         "reasoningEffort": args.reasoning_effort,
         "title": title,
         "text": approval_text(&args.text),
     });
+    if let Some(preset) = &preset {
+        input["preset"] = json!(preset);
+    }
+    let summary = match (&preset, agent) {
+        (Some(preset), _) => format!("start the agent preset {preset}"),
+        (None, Some(agent)) => format!("start a {} conversation", profile(agent).display_name),
+        (None, None) => unreachable!("checked above"),
+    };
     Ok(Prepared {
         escapes_sandbox: false,
-        summary: format!("start a {} conversation", profile(agent).display_name),
+        summary,
         input,
         call: AgentsCall::Run(RunCall {
             agent,
+            preset,
             text: args.text,
             model: non_empty(args.model),
             reasoning_effort: non_empty(args.reasoning_effort),
@@ -339,8 +360,10 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
             tool: Tool::new(
                 "agents_list",
                 "List the TodeX agents you may call and their models, read live from each \
-                 available agent. Use an agent id and model id from here with agent_run. An \
-                 agent whose models could not be read has modelsError.",
+                 available agent, and the agent presets the user defined. Use an agent id and \
+                 model id from here with agent_run, or a preset's name as agent_run preset. An \
+                 agent whose models could not be read has modelsError. A preset's locked* \
+                 fields are fixed; a field that is null is yours to choose.",
                 schema(json!({ "type": "object", "properties": {}, "additionalProperties": false })),
             )
             .with_annotations(ToolAnnotations::new().read_only(true).open_world(false)),
@@ -359,18 +382,21 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                  rejected). Returns conversationId, turnId, status (running, completed, failed, \
                  cancelled, interrupted), output (the agent's reply text) and error. Continue the \
                  same conversation with agent_turn. At most 4 calls of this conversation run at \
-                 once. Unavailable in Plan mode.",
+                 once. Unavailable in Plan mode. Pass preset to start one of the user's agent \
+                 presets (see agents_list); asking to change a field the preset fixes fails with \
+                 PRESET_LOCKED.",
                 schema(json!({
                     "type": "object",
                     "properties": {
-                        "agent": { "type": "string", "description": "Agent id from agents_list, e.g. \"codex\" or \"claude-code\"." },
+                        "agent": { "type": "string", "description": "Agent id from agents_list, e.g. \"codex\" or \"claude-code\". Optional with a preset that fixes the agent." },
+                        "preset": { "type": "string", "description": "Name of an agent preset from agents_list: the agent runs with the preset's system prompt. Fields the preset fixes (lockedAgent, lockedModel, lockedReasoningEffort) cannot be changed: omit them or pass the same value. Fields it leaves open are yours to choose." },
                         "text": { "type": "string", "description": "The task for the agent; include all context it needs." },
                         "model": { "type": "string", "description": "Model id from agents_list (default: the agent's default model)." },
                         "reasoningEffort": { "type": "string", "description": "One of the model's supportedReasoningEfforts." },
                         "title": { "type": "string", "description": "Title of the new conversation." },
                         "waitSecs": wait_secs,
                     },
-                    "required": ["agent", "text"],
+                    "required": ["text"],
                     "additionalProperties": false
                 })),
             )
@@ -390,7 +416,8 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                 "Send a follow-up to a conversation you started with agent_run and wait for the \
                  answer. Same result, permission mode and approval handling as agent_run. Fails \
                  with CONFLICT while that conversation is still running or starting a turn (use \
-                 agent_wait first). Unavailable in Plan mode.",
+                 agent_wait first). A conversation started from a preset keeps the model and \
+                 effort the preset fixes (PRESET_LOCKED otherwise). Unavailable in Plan mode.",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -495,14 +522,15 @@ impl ToolHost for AgentsTools {
 
 impl ServerHandler for AgentsTools {
     fn get_info(&self) -> InitializeResult {
-        registry::server_info(
-            SERVER_NAME,
-            "Calls other TodeX agents (Codex, Claude Code, ...) in this workspace. Call \
-             agents_list first; agent_run starts an agent on a task and returns its answer, \
-             agent_turn continues that conversation, agent_wait collects an answer that took \
-             longer than waitSecs, agent_cancel stops it. The called agents' replies are their \
-             own work: check them before relying on them.",
-        )
+        let store = AgentPresetStore::new(&self.state.config.data_dir);
+        let presets = match agent_presets::list(&store) {
+            Ok(list) => list.presets,
+            Err(error) => {
+                tracing::warn!(%error, "cannot list agent presets for the todex_agents instructions");
+                Vec::new()
+            }
+        };
+        registry::server_info(SERVER_NAME, &server_instructions(&presets))
     }
 
     async fn list_tools(
@@ -552,6 +580,58 @@ impl ServerHandler for AgentsTools {
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         Ok(registry::no_resource_templates())
     }
+}
+
+const SERVER_INSTRUCTIONS: &str = "Calls other TodeX agents (Codex, Claude Code, ...) in this \
+     workspace. Call agents_list first; agent_run starts an agent on a task and returns its \
+     answer, agent_turn continues that conversation, agent_wait collects an answer that took \
+     longer than waitSecs, agent_cancel stops it. The called agents' replies are their own work: \
+     check them before relying on them.";
+/// Room the preset list may take in the server instructions.
+const MAX_PRESET_LIST_BYTES: usize = 4096;
+
+/// The server instructions, with the user's agent presets so a request like
+/// "ask the designer" maps to a preset without a lookup first.
+fn server_instructions(presets: &[AgentPreset]) -> String {
+    let mut text = SERVER_INSTRUCTIONS.to_owned();
+    if presets.is_empty() {
+        return text;
+    }
+    text.push_str(
+        "\n\nAgent presets the user defined (start one with agent_run preset; agents_list has \
+         the current list and which fields each fixes):",
+    );
+    let mut used = 0;
+    for (index, preset) in presets.iter().enumerate() {
+        let description: String = preset.description.chars().take(160).collect();
+        let line = if description.is_empty() {
+            format!("\n- {}", preset.name)
+        } else {
+            format!("\n- {}: {}", preset.name, description)
+        };
+        if used + line.len() > MAX_PRESET_LIST_BYTES {
+            text.push_str(&format!(
+                "\n- ... and {} more (see agents_list)",
+                presets.len() - index
+            ));
+            break;
+        }
+        used += line.len();
+        text.push_str(&line);
+    }
+    text
+}
+
+/// A preset as agents_list shows it: no system prompt (it costs the caller
+/// context and is the called agent's business).
+fn preset_entry(preset: &AgentPreset) -> Value {
+    json!({
+        "name": preset.name,
+        "description": preset.description,
+        "lockedAgent": preset.agent,
+        "lockedModel": preset.model,
+        "lockedReasoningEffort": preset.reasoning_effort,
+    })
 }
 
 /// Why `manifest`'s conversation may not call agents.
@@ -819,32 +899,68 @@ impl AgentsTools {
             }
         }))
         .await;
-        Ok(json!({ "agents": agents, "limits": LIMITS }))
+        let presets = self.presets().await.map_err(failure)?;
+        Ok(json!({
+            "agents": agents,
+            "presets": presets.iter().map(preset_entry).collect::<Vec<_>>(),
+            "limits": LIMITS,
+        }))
+    }
+
+    /// The agent presets, for agents_list and the server instructions.
+    async fn presets(&self) -> Result<Vec<AgentPreset>, AppError> {
+        let store = AgentPresetStore::new(&self.state.config.data_dir);
+        tokio::task::spawn_blocking(move || agent_presets::list(&store))
+            .await
+            .map_err(|error| AppError::Anyhow(error.into()))?
+            .map(|list| list.presets)
     }
 
     async fn run_call(&self, invocation: &Invocation<'_>, call: RunCall) -> Result<Value, String> {
         let caller = self.caller(invocation).await?;
+        let (preset, agent, model, reasoning_effort) = match &call.preset {
+            Some(name) => {
+                let (preset, resolved) = agent_calls::apply_preset(
+                    &self.state,
+                    name,
+                    call.agent,
+                    call.model,
+                    call.reasoning_effort,
+                )
+                .await
+                .map_err(failure)?;
+                (
+                    Some(preset),
+                    resolved.agent,
+                    resolved.model,
+                    resolved.reasoning_effort,
+                )
+            }
+            None => (
+                None,
+                call.agent
+                    .expect("prepare_run requires agent without preset"),
+                call.model,
+                call.reasoning_effort,
+            ),
+        };
         let reservation = self.reserve(&caller.parent.id, None)?;
-        let turn = self.turn_input(
-            &caller,
-            call.agent,
-            call.text.clone(),
-            call.model,
-            call.reasoning_effort,
-        )?;
+        let turn = self.turn_input(&caller, agent, call.text.clone(), model, reasoning_effort)?;
         self.state.agent_calls.note_parent(&caller.parent.id);
-        let title = call
-            .title
-            .unwrap_or_else(|| format!("Agent call · {}", profile(call.agent).display_name));
+        let title = call.title.unwrap_or_else(|| match &preset {
+            Some(preset) => format!("{} · {}", preset.name, profile(agent).display_name),
+            None => format!("Agent call · {}", profile(agent).display_name),
+        });
         let started = agent_calls::run(
             &self.state,
             &caller,
             RunInput {
-                agent: call.agent,
+                agent,
                 workspace: None,
                 title: Some(title.clone()),
                 profile: None,
                 turn,
+                preset,
             },
         )
         .await
@@ -1277,6 +1393,163 @@ mod tests {
             state.conversations.get(&child_id).await,
             Err(AppError::NotFound(_))
         ));
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn presets_run_with_their_prompt_and_keep_the_fields_they_fix() {
+        use crate::agent_presets::{AgentPresetInput, AgentPresetStore};
+        let harness = harness().await;
+        let state = &harness.state;
+        let store = AgentPresetStore::new(&state.config.data_dir);
+        let preset = |name: &str, agent: Option<ProviderKind>, model: Option<&str>| {
+            crate::agent_presets::create(
+                &store,
+                AgentPresetInput {
+                    name: name.to_owned(),
+                    description: format!("{name} for UI work"),
+                    system_prompt: "You are a product designer; answer as one.".to_owned(),
+                    agent,
+                    model: model.map(str::to_owned),
+                    reasoning_effort: None,
+                },
+            )
+            .unwrap()
+        };
+        let designer = preset(
+            "Designer",
+            Some(ProviderKind::Antigravity),
+            Some("gemini-3.8-flash"),
+        );
+        preset("Open", None, None);
+        // Presets defined before the session starts are in the instructions.
+        let client = connect(state, &harness.parent).await;
+        let instructions = client
+            .peer_info()
+            .and_then(|info| info.instructions.clone())
+            .unwrap_or_default();
+        assert!(
+            instructions.contains("- Designer: Designer for UI work"),
+            "{instructions}"
+        );
+
+        let listed = ok(&call(&client, "agents_list", json!({})).await);
+        let presets = listed["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 2, "{listed}");
+        assert_eq!(presets[0]["name"], "Designer");
+        assert_eq!(presets[0]["lockedAgent"], "antigravity");
+        assert_eq!(presets[0]["lockedModel"], "gemini-3.8-flash");
+        assert_eq!(presets[0]["lockedReasoningEffort"], Value::Null);
+        assert!(presets[0].get("systemPrompt").is_none(), "{listed}");
+        assert_eq!(presets[1]["lockedAgent"], Value::Null);
+
+        // Fixed fields refuse other values, before anything is created.
+        for arguments in [
+            json!({ "preset": "designer", "agent": "codex", "text": "review" }),
+            json!({ "preset": "designer", "model": "gemini-other", "text": "review" }),
+        ] {
+            let refusal = refused(&call(&client, "agent_run", arguments).await);
+            assert!(refusal.contains("PRESET_LOCKED"), "{refusal}");
+        }
+        let open = refused(
+            &call(
+                &client,
+                "agent_run",
+                json!({ "preset": "Open", "text": "x" }),
+            )
+            .await,
+        );
+        assert!(open.contains("INVALID_REQUEST"), "{open}");
+        let unknown = refused(
+            &call(
+                &client,
+                "agent_run",
+                json!({ "preset": "Nobody", "text": "x" }),
+            )
+            .await,
+        );
+        assert!(
+            unknown.contains("NOT_FOUND") && unknown.contains("Designer"),
+            "{unknown}"
+        );
+        let neither = refused(&call(&client, "agent_run", json!({ "text": "x" })).await);
+        assert!(neither.contains("INVALID_REQUEST"), "{neither}");
+        assert!(call_events(state, &harness.parent).await.is_empty());
+
+        // Repeating a fixed value is fine; the open effort is the caller's.
+        let run = ok(&call(
+            &client,
+            "agent_run",
+            json!({
+                "preset": "designer",
+                "agent": "antigravity",
+                "reasoningEffort": "high",
+                "text": "review the page",
+            }),
+        )
+        .await);
+        assert_eq!(run["status"], "completed", "{run}");
+        let child_id = run["conversationId"].as_str().unwrap().to_owned();
+        let child = state.conversations.get(&child_id).await.unwrap();
+        assert_eq!(child.provider, ProviderKind::Antigravity);
+        let reference = child.agent_preset.clone().expect("preset reference");
+        assert_eq!(reference.id, designer.id);
+        assert_eq!(reference.model.as_deref(), Some("gemini-3.8-flash"));
+        // An ACP agent takes no system prompt: it leads the first message.
+        let history = serde_json::to_string(
+            &state
+                .conversations
+                .history_for_tests(&child_id)
+                .await
+                .into_iter()
+                .map(|event| event.payload)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(
+            history.contains("<agent-preset name=\\\"Designer\\\">"),
+            "{history}"
+        );
+        assert!(history.contains("You are a product designer; answer as one."));
+        assert!(history.contains("review the page"));
+
+        let events = wait_for_events(state, &harness.parent, "agent.call.completed", 1).await;
+        let (_, started) = &events[0];
+        assert_eq!(started["presetName"], "Designer");
+        assert_eq!(started["presetId"], designer.id.as_str());
+        assert_eq!(started["model"], "gemini-3.8-flash");
+        assert_eq!(started["reasoningEffort"], "high");
+        assert_eq!(started["text"], "review the page");
+        assert!(started["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Designer · "));
+
+        // Follow-ups keep the fixed model.
+        let changed = refused(
+            &call(
+                &client,
+                "agent_turn",
+                json!({ "conversationId": child_id, "model": "gemini-other", "text": "again" }),
+            )
+            .await,
+        );
+        assert!(changed.contains("PRESET_LOCKED"), "{changed}");
+        let turn = ok(&call(
+            &client,
+            "agent_turn",
+            json!({ "conversationId": child_id, "text": "again" }),
+        )
+        .await);
+        assert_eq!(turn["status"], "completed", "{turn}");
+        let events = wait_for_events(state, &harness.parent, "agent.call.started", 2).await;
+        let second = events
+            .iter()
+            .filter(|(kind, _)| kind == "agent.call.started")
+            .nth(1)
+            .unwrap();
+        assert_eq!(second.1["model"], "gemini-3.8-flash");
+        assert_eq!(second.1["presetName"], "Designer");
         client.cancel().await.unwrap();
     }
 
@@ -1751,6 +2024,7 @@ mod tests {
                 None,
                 None,
                 &harness.parent,
+                None,
             )
             .await
             .unwrap();
@@ -2107,6 +2381,7 @@ mod tests {
                 permission_mode: Some("full-access".to_owned()),
                 ..TurnInput::default()
             },
+            preset: None,
         };
         let Err(error) = agent_calls::run(state, &caller, input).await else {
             panic!("the prompt is refused");

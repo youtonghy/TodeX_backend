@@ -556,10 +556,13 @@ impl AgentCalls {
             "status": CallStatus::Running.as_str(),
             "startedAt": started_at,
         });
+        let preset = child.agent_preset.as_ref();
         for (field, value) in [
             ("model", model.as_deref()),
             ("reasoningEffort", reasoning_effort.as_deref()),
             ("title", title),
+            ("presetId", preset.map(|preset| preset.id.as_str())),
+            ("presetName", preset.map(|preset| preset.name.as_str())),
         ] {
             if let Some(value) = value {
                 payload[field] = json!(value);

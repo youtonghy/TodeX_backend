@@ -5083,6 +5083,7 @@ mod tests {
                 manifest: self.manifest.clone(),
                 provider_state: self.store.provider_state(&self.manifest.id).await.unwrap(),
                 agent_mcp: None,
+                instructions: None,
                 handles: Default::default(),
             };
             let prompt = DriverPrompt {
@@ -5186,6 +5187,7 @@ mod tests {
                 manifest: self.manifest.clone(),
                 provider_state: self.store.provider_state(&self.manifest.id).await.unwrap(),
                 agent_mcp: None,
+                instructions: None,
                 handles: Default::default(),
             };
             let settings = DriverPrompt {

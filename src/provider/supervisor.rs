@@ -659,6 +659,43 @@ impl ConversationSupervisor {
         }
     }
 
+    /// The system prompt of an agent-call child started from an agent
+    /// preset, for an agent that takes one at launch; read from the preset
+    /// store on every launch, so it survives restarts and compaction. A
+    /// preset deleted since leaves the session without it.
+    async fn session_instructions(
+        &self,
+        manifest: &ConversationManifest,
+    ) -> Option<crate::agent_presets::SessionInstructions> {
+        let preset = manifest.agent_preset.as_ref()?;
+        if !crate::agent_presets::native_instructions(manifest.provider) {
+            return None;
+        }
+        let store = crate::agent_presets::AgentPresetStore::new(&self.config.data_dir);
+        let id = preset.id.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            crate::agent_presets::get(&store, &id).map(|preset| (store, preset))
+        })
+        .await;
+        match found {
+            Ok(Ok((store, Some(preset)))) => Some(crate::agent_presets::SessionInstructions::of(
+                &store, &preset,
+            )),
+            Ok(Ok((_, None))) => {
+                tracing::info!(conversation = %manifest.id, preset = %preset.id, "the agent preset of this agent call was deleted; running without its system prompt");
+                None
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(conversation = %manifest.id, %error, "cannot read the agent preset of this agent call");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(conversation = %manifest.id, %error, "cannot read the agent preset of this agent call");
+                None
+            }
+        }
+    }
+
     /// TodeX's MCP servers for a turn of `manifest`. API key conversations
     /// get the provider's own tools only: TodeX's SSH, desktop and browser
     /// tools reach past the key's scope. Agent-call children get every
@@ -1303,6 +1340,7 @@ impl ConversationSupervisor {
             provider_profile,
             None,
             false,
+            None,
         )
         .await
     }
@@ -1326,12 +1364,14 @@ impl ConversationSupervisor {
             provider_profile,
             None,
             true,
+            None,
         )
         .await
     }
 
     /// [`Self::create_owned`] for an agent-call child of `parent_id`
     /// (`manifest.parentConversationId`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_child_owned(
         &self,
         owner_id: &str,
@@ -1340,6 +1380,7 @@ impl ConversationSupervisor {
         title: Option<String>,
         provider_profile: Option<String>,
         parent_id: &str,
+        agent_preset: Option<crate::conversation::AgentPresetRef>,
     ) -> Result<ConversationManifest, AppError> {
         // A private conversation's children are private too: what it hands
         // them must not reach the disk either.
@@ -1352,6 +1393,7 @@ impl ConversationSupervisor {
             provider_profile,
             Some(parent_id.to_owned()),
             ephemeral,
+            agent_preset,
         )
         .await
     }
@@ -1373,6 +1415,7 @@ impl ConversationSupervisor {
             provider_profile,
             None,
             false,
+            None,
         )
         .await
     }
@@ -1387,6 +1430,7 @@ impl ConversationSupervisor {
         provider_profile: Option<String>,
         parent_conversation_id: Option<String>,
         ephemeral: bool,
+        agent_preset: Option<crate::conversation::AgentPresetRef>,
     ) -> Result<ConversationManifest, AppError> {
         validate_owner_id(owner_id)?;
         if ephemeral && workspace.is_none() {
@@ -1437,6 +1481,7 @@ impl ConversationSupervisor {
         }
         manifest.owner_id = owner_id.to_owned();
         manifest.parent_conversation_id = parent_conversation_id;
+        manifest.agent_preset = agent_preset;
         manifest.ephemeral = ephemeral;
         manifest.workspace_id = Some(stable_workspace_id(&manifest.workspace));
         let scratch_folder = manifest
@@ -1900,6 +1945,7 @@ impl ConversationSupervisor {
             manifest: source.clone(),
             provider_state,
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         };
         let native_fork = match &through {
@@ -2105,6 +2151,7 @@ impl ConversationSupervisor {
                         manifest,
                         provider_state,
                         agent_mcp: None,
+                        instructions: None,
                         handles: Default::default(),
                     },
                     instructions,
@@ -2248,10 +2295,12 @@ impl ConversationSupervisor {
             conversation_id,
         )
         .muted();
+        let instructions = self.session_instructions(&manifest).await;
         let context = DriverContext {
             manifest,
             provider_state,
             agent_mcp,
+            instructions,
             handles: Default::default(),
         };
         // Registered before the provider is awaited, so a turn submitted
@@ -2961,10 +3010,12 @@ impl ConversationSupervisor {
             if let Some((_, warm)) = supervisor.prewarm_sinks.remove(&conversation_id) {
                 warm.hand_over(&sink).await;
             }
+            let instructions = supervisor.session_instructions(&manifest).await;
             let driver_context = DriverContext {
                 manifest,
                 provider_state: provider_state.clone(),
                 agent_mcp,
+                instructions,
                 handles: TurnHandles {
                     mode: supervisor
                         .agent_mcp
@@ -3095,6 +3146,7 @@ impl ConversationSupervisor {
             .await;
         let settings = self.warm_settings(&manifest).await?;
         let agent_mcp = self.turn_agent_mcp(&manifest).await;
+        let instructions = self.session_instructions(&manifest).await;
         let sink = DriverEventSink::new(
             self.store.clone(),
             self.hub.clone(),
@@ -3112,6 +3164,7 @@ impl ConversationSupervisor {
                     manifest,
                     provider_state,
                     agent_mcp,
+                    instructions,
                     handles: TurnHandles {
                         provider_work: Some(provider_work),
                         ..Default::default()

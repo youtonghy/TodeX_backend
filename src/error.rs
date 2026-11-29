@@ -52,6 +52,9 @@ pub enum AppError {
     NotFound(String),
     #[error("resource is busy: {0}")]
     Conflict(String),
+    /// An agent call asked to change a field its agent preset fixes.
+    #[error("{0}")]
+    PresetLocked(String),
     #[error("turn was cancelled")]
     TurnCancelled,
     #[error("resource capacity exhausted: {0}")]
@@ -188,6 +191,7 @@ impl AppError {
             Self::Unsupported(_) => "UNSUPPORTED",
             Self::NotFound(_) => "NOT_FOUND",
             Self::Conflict(_) => "CONFLICT",
+            Self::PresetLocked(_) => "PRESET_LOCKED",
             Self::TurnCancelled => "TURN_CANCELLED",
             Self::ResourceExhausted(_) => "RESOURCE_EXHAUSTED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
@@ -241,6 +245,7 @@ impl IntoResponse for AppError {
             Self::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::PresetLocked(_) => StatusCode::CONFLICT,
             Self::TurnCancelled => StatusCode::CONFLICT,
             Self::ResourceExhausted(_) | Self::RateLimited { .. } | Self::PairingBusy(_) => {
                 StatusCode::TOO_MANY_REQUESTS

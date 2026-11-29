@@ -1810,6 +1810,7 @@ done
                     manifest: manifest.clone(),
                     provider_state,
                     agent_mcp: None,
+                    instructions: None,
                     handles,
                 },
                 prompt,
@@ -1969,6 +1970,7 @@ done
                     manifest: manifest.clone(),
                     provider_state: self.store.provider_state(&manifest.id).await.unwrap(),
                     agent_mcp: None,
+                    instructions: None,
                     handles: Default::default(),
                 },
                 settings: DriverPrompt {

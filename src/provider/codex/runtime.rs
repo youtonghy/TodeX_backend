@@ -1286,6 +1286,7 @@ done
             manifest: manifest.clone(),
             provider_state: ProviderState::new(ProviderKind::Codex),
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         };
         let binary = script.display().to_string();
@@ -1568,6 +1569,7 @@ done
             manifest: manifest.clone(),
             provider_state: ProviderState::new(ProviderKind::Codex),
             agent_mcp: None,
+            instructions: None,
             handles: Default::default(),
         };
         let runner = {

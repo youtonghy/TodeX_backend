@@ -230,6 +230,7 @@ async fn private_conversations_refuse_what_would_outlive_them() {
             None,
             None,
             &manifest.id,
+            None,
         )
         .await
         .unwrap();
@@ -242,6 +243,7 @@ async fn private_conversations_refuse_what_would_outlive_them() {
             None,
             None,
             &manifest.id,
+            None,
         )
         .await
         .unwrap_err();
