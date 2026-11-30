@@ -217,6 +217,73 @@ pub(crate) async fn write_chunk(
     })
 }
 
+/// Replaces the whole content of an existing upload with `bytes`, keeping
+/// its path. A client refreshes a file it keeps current this way (the live
+/// transcript of another conversation), so prompts that named the path read
+/// the new content. The content is written aside and renamed over the file,
+/// so an agent reading it never sees a partial write; the temporary name
+/// starts with a dot, which [`sanitize_name`] strips from upload names, so
+/// no chunk can collide with it. The upload must exist (`NOT_FOUND`
+/// otherwise), and the whole content must fit in one chunk.
+pub(crate) async fn replace_upload(
+    root: &Path,
+    upload_id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<StoredUpload, AppError> {
+    if bytes.len() > MAX_UPLOAD_CHUNK_BYTES {
+        return Err(AppError::InvalidRequest(format!(
+            "a replaced upload must be at most {MAX_UPLOAD_CHUNK_BYTES} bytes"
+        )));
+    }
+    if !valid_upload_id(upload_id) {
+        return Err(AppError::InvalidRequest("uploadId is invalid".to_owned()));
+    }
+    let name = sanitize_name(name);
+    let root = ensure_root(root).await.map_err(|error| {
+        AppError::Io(io::Error::other(format!(
+            "the upload directory is unavailable: {error}"
+        )))
+    })?;
+    let dir = root.join(upload_id);
+    let path = dir.join(&name);
+    let content = bytes.to_vec();
+    let target = path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        // Only this user's own upload folder and regular file: `/tmp` is
+        // shared, and a symlink must not redirect the write.
+        if !is_private(&dir, true) || !is_private(&target, false) {
+            return Err(AppError::NotFound("upload not found".to_owned()));
+        }
+        let temp = dir.join(format!(".replace.{}", Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let written = options.open(&temp).and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(&content)?;
+            file.flush()
+        });
+        let result = written.and_then(|()| std::fs::rename(&temp, &target));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result.map_err(AppError::from)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    Ok(StoredUpload {
+        upload_id: upload_id.to_owned(),
+        path,
+        name,
+        size_bytes: bytes.len() as u64,
+    })
+}
+
 /// Whether `canonical` (already canonicalized) lies inside an upload.
 pub(crate) async fn contains(canonical: &Path) -> bool {
     match tokio::fs::canonicalize(upload_root()).await {
@@ -499,6 +566,57 @@ mod tests {
             assert_eq!(mode(&root), 0o700);
             assert_eq!(mode(root.parent().unwrap()), 0o700);
             assert_eq!(mode(&first.path), 0o600);
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacing_an_upload_keeps_its_path() {
+        let root = temp_root();
+        let first = write_chunk(&root, None, "live.md", 0, b"# old transcript")
+            .await
+            .unwrap();
+        let replaced = replace_upload(&root, &first.upload_id, "live.md", b"# new")
+            .await
+            .unwrap();
+        assert_eq!(replaced.path, first.path);
+        assert_eq!(replaced.size_bytes, 5);
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"# new");
+        // Nothing is left beside the file.
+        let dir = first.path.parent().unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+
+        // Appending continues from the replaced size.
+        let appended = write_chunk(&root, Some(&first.upload_id), "live.md", 5, b"!")
+            .await
+            .unwrap();
+        assert_eq!(appended.size_bytes, 6);
+
+        // Only an existing upload can be replaced.
+        let unknown = Uuid::new_v4().simple().to_string();
+        let missing = replace_upload(&root, &unknown, "live.md", b"x").await;
+        assert!(matches!(missing, Err(AppError::NotFound(_))));
+        let other_name = replace_upload(&root, &first.upload_id, "other.md", b"x").await;
+        assert!(matches!(other_name, Err(AppError::NotFound(_))));
+        let invalid = replace_upload(&root, "../x", "live.md", b"x").await;
+        assert!(matches!(invalid, Err(AppError::InvalidRequest(_))));
+        let too_large = vec![0u8; MAX_UPLOAD_CHUNK_BYTES + 1];
+        let too_large = replace_upload(&root, &first.upload_id, "live.md", &too_large).await;
+        assert!(matches!(too_large, Err(AppError::InvalidRequest(_))));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // A symlink in place of the file is refused, not followed.
+            let elsewhere = root.parent().unwrap().join("elsewhere.md");
+            std::fs::write(&elsewhere, b"keep").unwrap();
+            std::fs::remove_file(&first.path).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &first.path).unwrap();
+            let symlinked = replace_upload(&root, &first.upload_id, "live.md", b"x").await;
+            assert!(matches!(symlinked, Err(AppError::NotFound(_))));
+            assert_eq!(std::fs::read(&elsewhere).unwrap(), b"keep");
         }
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }

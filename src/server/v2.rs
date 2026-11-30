@@ -586,8 +586,12 @@ pub(super) async fn version(
             .conversations
             .checkpoints_available()
             .then_some(CHECKPOINTS_VERSION),
+        upload_replace: UPLOAD_REPLACE_VERSION,
     })
 }
+
+/// `/v2/version` `uploadReplace`: `PUT /v2/uploads?replace=true`.
+const UPLOAD_REPLACE_VERSION: u8 = 1;
 
 /// `/v2/version` `checkpoints`: turn checkpoints, their preview and
 /// `conversation.rollback` (docs/API.md, "Checkpoints").
@@ -4731,6 +4735,9 @@ pub(super) struct VersionResponse {
     /// back to; absent when the server has them turned off.
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoints: Option<u8>,
+    /// `PUT /v2/uploads?replace=true` replaces an upload's content in place.
+    #[serde(rename = "uploadReplace")]
+    upload_replace: u8,
 }
 
 #[derive(Debug, Serialize)]

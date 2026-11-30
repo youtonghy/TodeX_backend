@@ -13,7 +13,8 @@ use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::ipc::PeerAddr;
 use crate::prompt_uploads::{
-    register_link, upload_root, verify_link_candidate, write_chunk, MAX_UPLOAD_CHUNK_BYTES,
+    register_link, replace_upload, upload_root, verify_link_candidate, write_chunk,
+    MAX_UPLOAD_CHUNK_BYTES,
 };
 
 use super::v2::{mime_for_name, require_auth, ApiJson};
@@ -37,6 +38,11 @@ struct UploadQuery {
     upload_id: Option<String>,
     #[serde(default)]
     offset: u64,
+    /// Replace the whole content of the existing upload `upload_id` with the
+    /// body, keeping its path (`offset` must be 0). Advertised as
+    /// `uploadReplace` in `GET /v2/version`.
+    #[serde(default)]
+    replace: bool,
     /// A conversation of the caller. A private one stores the upload in its
     /// private folder, deleted with it; any other conversation (or none)
     /// uses the shared upload directory. A conversation that does not exist
@@ -123,14 +129,28 @@ async fn upload(
     let private =
         private_conversation(&state, &auth.tenant_id, query.conversation_id.as_deref()).await?;
     let root = upload_dir(private.as_deref())?;
-    let stored = write_chunk(
-        &root,
-        query.upload_id.as_deref(),
-        &query.name,
-        query.offset,
-        &body,
-    )
-    .await?;
+    let stored = if query.replace {
+        let Some(upload_id) = query.upload_id.as_deref() else {
+            return Err(AppError::InvalidRequest(
+                "replacing an upload needs its uploadId".to_owned(),
+            ));
+        };
+        if query.offset != 0 {
+            return Err(AppError::InvalidRequest(
+                "a replaced upload starts at offset 0".to_owned(),
+            ));
+        }
+        replace_upload(&root, upload_id, &query.name, &body).await?
+    } else {
+        write_chunk(
+            &root,
+            query.upload_id.as_deref(),
+            &query.name,
+            query.offset,
+            &body,
+        )
+        .await?
+    };
     ensure_still_private(&state, private.as_deref())?;
     Ok(Json(UploadResponse {
         mime_type: mime_for_name(&stored.name),
@@ -250,6 +270,41 @@ mod tests {
         let path = std::path::PathBuf::from(second["path"].as_str().unwrap());
         assert!(path.starts_with(std::fs::canonicalize(upload_root()).unwrap()));
         assert_eq!(std::fs::read(&path).unwrap(), b"# a\nb");
+
+        // Replacing keeps the path and swaps the whole content.
+        let response = app
+            .clone()
+            .oneshot(put(
+                format!(
+                    "/v2/uploads?name=%E7%AC%94%E8%AE%B0.md&uploadId={id}&offset=0&replace=true"
+                ),
+                b"# c",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let replaced: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(replaced["path"], second["path"]);
+        assert_eq!(replaced["sizeBytes"], 3);
+        assert_eq!(std::fs::read(&path).unwrap(), b"# c");
+        for uri in [
+            "/v2/uploads?name=x.md&offset=0&replace=true".to_owned(),
+            format!("/v2/uploads?name=%E7%AC%94%E8%AE%B0.md&uploadId={id}&offset=3&replace=true"),
+        ] {
+            let response = app.clone().oneshot(put(uri, b"x")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let unknown = uuid::Uuid::new_v4().simple().to_string();
+        let response = app
+            .clone()
+            .oneshot(put(
+                format!("/v2/uploads?name=x.md&uploadId={unknown}&offset=0&replace=true"),
+                b"x",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let unsigned = Request::builder()
             .method("PUT")
