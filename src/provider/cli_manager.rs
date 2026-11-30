@@ -749,16 +749,56 @@ pub async fn run_upgrade(
         run_npm_install(config, provider).await?;
         return current_version(config, provider).await;
     }
-    let binary = provider.binary(config);
+    if provider == ManagedCli::Devin {
+        return run_installer_upgrade(config, provider).await;
+    }
+    let binary = upgrade_binary(provider, provider.binary(config));
     let cwd = &config.data_dir;
-    let help = run_command(binary, &["--help"], cwd, VERSION_TIMEOUT).await?;
+    let help = run_command(&binary, &["--help"], cwd, VERSION_TIMEOUT).await?;
     if provider == ManagedCli::Codex && !help.contains("update") {
         return Err(AppError::Unsupported(
             "this Codex installation does not expose a safe self-update command".to_owned(),
         ));
     }
-    run_command(binary, provider.upgrade_args(), cwd, UPGRADE_TIMEOUT).await?;
+    run_command(&binary, provider.upgrade_args(), cwd, UPGRADE_TIMEOUT).await?;
     current_version(config, provider).await
+}
+
+/// The program `run_upgrade` launches. `codex update` picks brew, npm or the
+/// standalone updater from the path it was started by, so a link outside the
+/// install (`~/.local/bin/codex` -> `/opt/homebrew/bin/codex`) makes it give
+/// up; it is launched through its real path instead.
+fn upgrade_binary(provider: ManagedCli, binary: &str) -> String {
+    if provider != ManagedCli::Codex {
+        return binary.to_owned();
+    }
+    resolve_executable(binary)
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .unwrap_or_else(|| binary.to_owned())
+}
+
+/// Upgrades by rerunning the vendor installer, which installs the latest
+/// release. `devin update` probes the terminal and exits 130 without one.
+///
+/// The installer's exit status is ignored only when the version changed:
+/// Devin's ends with the interactive `devin setup`, which fails without a
+/// terminal after the new binary is in place.
+async fn run_installer_upgrade(
+    config: &Config,
+    provider: ManagedCli,
+) -> Result<Option<String>, AppError> {
+    let before = current_version(config, provider).await.ok().flatten();
+    let script_error = run_install_script(config, provider).await?;
+    let after = current_version(config, provider).await?;
+    match script_error {
+        Some(error) if after == before => Err(error),
+        Some(error) => {
+            tracing::warn!(provider = provider.id(), error = %error, "CLI installer exited with an error after upgrading");
+            Ok(after)
+        }
+        None => Ok(after),
+    }
 }
 
 /// Run the vendor installer, then confirm through the configured binary.
@@ -778,6 +818,25 @@ pub async fn run_install(
                 .ok_or_else(|| not_found_after_install(config, provider))
         });
     }
+    let script_error = run_install_script(config, provider).await?;
+    match (current_version(config, provider).await, script_error) {
+        (Ok(version), None) => Ok(version),
+        (Ok(version), Some(error)) => {
+            tracing::warn!(provider = provider.id(), error = %error, "CLI installer exited with an error after installing");
+            Ok(version)
+        }
+        (Err(_), Some(error)) => Err(error),
+        (Err(_), None) => Err(not_found_after_install(config, provider)),
+    }
+}
+
+/// Runs `provider`'s vendor install script without a terminal. `Err` when it
+/// cannot run here; otherwise the script's own failure, if any, which the
+/// caller weighs against the version the binary reports afterwards.
+async fn run_install_script(
+    config: &Config,
+    provider: ManagedCli,
+) -> Result<Option<AppError>, AppError> {
     if provider.install_blocker(cfg!(unix), executable_available) == Some(INSTALL_NODE_MISSING) {
         return Err(AppError::Unsupported(format!(
             "{} needs Node.js on PATH to install from TodeX",
@@ -805,20 +864,13 @@ pub async fn run_install(
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
     spec.detach_terminal = true;
-    let script_error = match run_bounded_command(&spec, MAX_OUTPUT_BYTES, INSTALL_TIMEOUT).await {
-        Ok(output) if output.success => None,
-        Ok(output) => Some(install_failure(provider, &output.stderr, &output.stdout)),
-        Err(error) => Some(error),
-    };
-    match (current_version(config, provider).await, script_error) {
-        (Ok(version), None) => Ok(version),
-        (Ok(version), Some(error)) => {
-            tracing::warn!(provider = provider.id(), error = %error, "CLI installer exited with an error after installing");
-            Ok(version)
-        }
-        (Err(_), Some(error)) => Err(error),
-        (Err(_), None) => Err(not_found_after_install(config, provider)),
-    }
+    Ok(
+        match run_bounded_command(&spec, MAX_OUTPUT_BYTES, INSTALL_TIMEOUT).await {
+            Ok(output) if output.success => None,
+            Ok(output) => Some(install_failure(provider, &output.stderr, &output.stdout)),
+            Err(error) => Some(error),
+        },
+    )
 }
 
 fn not_found_after_install(config: &Config, provider: ManagedCli) -> AppError {
@@ -868,6 +920,17 @@ fn npm_install_args(package: &str) -> Vec<String> {
 /// The installer's last non-empty output line, which is where these scripts
 /// print their error (for example Pi's missing Node.js).
 fn install_failure(provider: ManagedCli, stderr: &[u8], stdout: &[u8]) -> AppError {
+    let mut message = format!("{} installer failed", provider.name());
+    if let Some(detail) = last_output_line(stderr, stdout) {
+        message.push_str(": ");
+        message.push_str(&detail);
+    }
+    AppError::ProviderUnavailable(message)
+}
+
+/// The last non-empty line of stderr, else of stdout, without ANSI escapes
+/// and capped at 300 characters: where CLIs print why they failed.
+fn last_output_line(stderr: &[u8], stdout: &[u8]) -> Option<String> {
     let last_line = |bytes: &[u8]| {
         String::from_utf8_lossy(bytes)
             .lines()
@@ -875,13 +938,9 @@ fn install_failure(provider: ManagedCli, stderr: &[u8], stdout: &[u8]) -> AppErr
             .map(|line| strip_ansi(line).trim().to_owned())
             .find(|line| !line.is_empty())
     };
-    let detail = last_line(stderr).or_else(|| last_line(stdout));
-    let mut message = format!("{} installer failed", provider.name());
-    if let Some(detail) = detail {
-        message.push_str(": ");
-        message.extend(detail.chars().take(300));
-    }
-    AppError::ProviderUnavailable(message)
+    last_line(stderr)
+        .or_else(|| last_line(stdout))
+        .map(|line| line.chars().take(300).collect())
 }
 
 fn strip_ansi(line: &str) -> String {
@@ -1136,9 +1195,12 @@ async fn run_command(
     spec.args = args.iter().map(|arg| (*arg).to_owned()).collect();
     let output = run_bounded_command(&spec, MAX_OUTPUT_BYTES, timeout).await?;
     if !output.success {
-        return Err(AppError::ProviderUnavailable(
-            "CLI command did not complete successfully".to_owned(),
-        ));
+        let mut message = "CLI command did not complete successfully".to_owned();
+        if let Some(detail) = last_output_line(&output.stderr, &output.stdout) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        return Err(AppError::ProviderUnavailable(message));
     }
     let mut text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if text.is_empty() {
@@ -1567,5 +1629,35 @@ mod tests {
             .is_none());
         row.managed_by = Some(super::MANAGED_BY_IMAGE.to_owned());
         assert_eq!(serde_json::to_value(&row).unwrap()["managedBy"], "image");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_upgrades_through_its_real_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("todex-upgrade-bin-{}", uuid::Uuid::new_v4()));
+        let real = dir.join("Caskroom").join("codex");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("codex");
+        symlink(&real, &link).unwrap();
+        let link = link.to_str().unwrap();
+
+        assert_eq!(
+            super::upgrade_binary(ManagedCli::Codex, link),
+            std::fs::canonicalize(&real).unwrap().to_str().unwrap()
+        );
+        assert_eq!(super::upgrade_binary(ManagedCli::ClaudeCode, link), link);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn command_failure_keeps_the_last_output_line() {
+        assert_eq!(
+            super::last_output_line(b"", b"Updating\n\x1b[31mError: no brew\x1b[0m\n\n"),
+            Some("Error: no brew".to_owned())
+        );
+        assert_eq!(super::last_output_line(b"\n", b""), None);
     }
 }
