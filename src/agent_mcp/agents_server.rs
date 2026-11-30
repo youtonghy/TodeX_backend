@@ -389,7 +389,7 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                     "type": "object",
                     "properties": {
                         "agent": { "type": "string", "description": "Agent id from agents_list, e.g. \"codex\" or \"claude-code\". Optional with a preset that fixes the agent." },
-                        "preset": { "type": "string", "description": "Name of an agent preset from agents_list: the agent runs with the preset's system prompt. Fields the preset fixes (lockedAgent, lockedModel, lockedReasoningEffort) cannot be changed: omit them or pass the same value. Fields it leaves open are yours to choose." },
+                        "preset": { "type": "string", "description": "Name of an agent preset from agents_list: the agent runs with the preset's system prompt. An `@agent:<name>` mention in the user's message names a preset: pass its name here as is, without quotes. Fields the preset fixes (lockedAgent, lockedModel, lockedReasoningEffort) cannot be changed: omit them or pass the same value. Fields it leaves open are yours to choose." },
                         "text": { "type": "string", "description": "The task for the agent; include all context it needs." },
                         "model": { "type": "string", "description": "Model id from agents_list (default: the agent's default model)." },
                         "reasoningEffort": { "type": "string", "description": "One of the model's supportedReasoningEfforts." },
@@ -586,7 +586,9 @@ const SERVER_INSTRUCTIONS: &str = "Calls other TodeX agents (Codex, Claude Code,
      workspace. Call agents_list first; agent_run starts an agent on a task and returns its \
      answer, agent_turn continues that conversation, agent_wait collects an answer that took \
      longer than waitSecs, agent_cancel stops it. The called agents' replies are their own work: \
-     check them before relying on them.";
+     check them before relying on them. An `@agent:<name>` mention in the user's message (the \
+     name quoted when it has spaces) names one of the user's agent presets: start it with \
+     agent_run, passing that name without quotes as preset.";
 /// Room the preset list may take in the server instructions.
 const MAX_PRESET_LIST_BYTES: usize = 4096;
 
@@ -1433,6 +1435,7 @@ mod tests {
             instructions.contains("- Designer: Designer for UI work"),
             "{instructions}"
         );
+        assert!(instructions.contains("`@agent:<name>`"), "{instructions}");
 
         let listed = ok(&call(&client, "agents_list", json!({})).await);
         let presets = listed["presets"].as_array().unwrap();
