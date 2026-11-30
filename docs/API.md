@@ -808,7 +808,7 @@ daemon 按文件修改时间重新加载 key，修改无需重启就会生效。
 
 ### Agent 预设
 
-`$DATA_DIR/agent-presets.json`（0600，原子替换，`version: 1`）保存用户定义的 Agent 预设：带系统提示词的“子代理”，可由 `todex_agents` 的 `agent_run`（`preset` 参数）启动，见 [Agent 调用（MCP `todex_agents`）](#agent-调用mcp-todex_agents)。
+`$DATA_DIR/agent-presets.json`（0600，原子替换，`version: 1`）保存用户定义的 Agent 预设：“子代理”，可由 `todex_agents` 的 `agent_run`（`preset` 参数）启动，见 [Agent 调用（MCP `todex_agents`）](#agent-调用mcp-todex_agents)。预设的系统提示词可以留空：此时只固定名称、描述和锁定的 Agent、模型与思考强度，子会话不带额外指令。
 
 ```json
 {
@@ -822,9 +822,9 @@ daemon 按文件修改时间重新加载 key，修改无需重启就会生效。
 
 - `agent` / `model` / `reasoningEffort`：已设置的字段是**锁定**的，调用方不能改为其他值；为 `null` 的字段由调用方决定。`model` 必须与 `agent` 一起设置，`reasoningEffort` 必须与 `model` 一起设置。
 - `avatar`：客户端绘制预设头像用的配置，后端不解读，只要求是 JSON 对象且序列化后 ≤ 4 KiB；未设置时为 `null`。响应中始终带这个字段，客户端据此判断后端是否保存头像（更早的版本没有该字段，并且会以未知字段拒绝带 `avatar` 的请求）。
-- 校验：`name` 去掉首尾空白后 1–80 字符，不区分大小写唯一；`description` ≤ 500 字符；`systemPrompt` 必填，≤ 64 KiB；最多 50 个预设。不满足返回 400 `INVALID_REQUEST`。
-- 路由（端口 7345）：`GET /v2/agent-presets`（需要设备认证）→ `{ presets: [AgentPreset] }`；`POST /v2/agent-presets`（需要设备签名）请求体 `{ name, description?, systemPrompt, agent?, model?, reasoningEffort?, avatar? }` → 201 `AgentPreset`；`PUT /v2/agent-presets/{id}`（需要设备签名）请求体同上并带 `revision`，`revision` 过期返回 409 `CONFLICT` → `AgentPreset`（`revision` 加 1）；`DELETE /v2/agent-presets/{id}`（需要设备签名）→ 204。不存在的 id 返回 404。未知字段返回 400。
-- 系统提示词的送达方式：Claude Code 每次启动时带 `--append-system-prompt-file=<文件>`（文件为 `$DATA_DIR/agent-presets/prompt-<sha256>.md`，0600，提示词不出现在命令行上；不再被任何预设使用且超过 1 小时的文件在修改或删除预设时清理）；Codex 在 `thread/start` 与 `thread/resume` 带 `developerInstructions`；其他 Agent（ACP 系、Pi）没有启动时的系统提示词入口，提示词以 `<agent-preset name="…">…</agent-preset>` 块放在子会话第一条消息的任务之前，约束力弱于真正的系统提示词，上下文压缩后可能淡化。Claude Code 与 Codex 每次启动时从预设库读取当前文本，因此修改预设会在子会话下次启动进程时生效；预设被删除后，子会话不再带该提示词启动。
+- 校验：`name` 去掉首尾空白后 1–80 字符，不区分大小写唯一；`description` ≤ 500 字符；`systemPrompt` 选填（省略或留空都可以，≤ 64 KiB）；最多 50 个预设。不满足返回 400 `INVALID_REQUEST`。
+- 路由（端口 7345）：`GET /v2/agent-presets`（需要设备认证）→ `{ presets: [AgentPreset] }`；`POST /v2/agent-presets`（需要设备签名）请求体 `{ name, description?, systemPrompt?, agent?, model?, reasoningEffort?, avatar? }` → 201 `AgentPreset`；`PUT /v2/agent-presets/{id}`（需要设备签名）请求体同上并带 `revision`，`revision` 过期返回 409 `CONFLICT` → `AgentPreset`（`revision` 加 1）；`DELETE /v2/agent-presets/{id}`（需要设备签名）→ 204。不存在的 id 返回 404。未知字段返回 400。
+- 系统提示词的送达方式：Claude Code 每次启动时带 `--append-system-prompt-file=<文件>`（文件为 `$DATA_DIR/agent-presets/prompt-<sha256>.md`，0600，提示词不出现在命令行上；不再被任何预设使用且超过 1 小时的文件在修改或删除预设时清理）；Codex 在 `thread/start` 与 `thread/resume` 带 `developerInstructions`；其他 Agent（ACP 系、Pi）没有启动时的系统提示词入口，提示词以 `<agent-preset name="…">…</agent-preset>` 块放在子会话第一条消息的任务之前，约束力弱于真正的系统提示词，上下文压缩后可能淡化。Claude Code 与 Codex 每次启动时从预设库读取当前文本，因此修改预设会在子会话下次启动进程时生效；预设被删除后，子会话不再带该提示词启动。提示词为空（或只有空白）时，上面几种方式都不发送任何内容，子会话只收到任务本身。
 - 修改预设会写一条审计事件 `agent_presets.audit`（`action`：`create`、`update`、`delete`；不含系统提示词）。
 
 ### 鉴权、隔离与 workspace 范围

@@ -672,7 +672,8 @@ impl ConversationSupervisor {
     /// The system prompt of an agent-call child started from an agent
     /// preset, for an agent that takes one at launch; read from the preset
     /// store on every launch, so it survives restarts and compaction. A
-    /// preset deleted since leaves the session without it.
+    /// preset deleted since, or one without a prompt, leaves the session
+    /// without it.
     async fn session_instructions(
         &self,
         manifest: &ConversationManifest,
@@ -688,9 +689,14 @@ impl ConversationSupervisor {
         })
         .await;
         match found {
-            Ok(Ok((store, Some(preset)))) => Some(crate::agent_presets::SessionInstructions::of(
-                &store, &preset,
-            )),
+            // An empty prompt launches the child without one, as if the
+            // preset set none.
+            Ok(Ok((store, Some(preset)))) if crate::agent_presets::has_system_prompt(&preset) => {
+                Some(crate::agent_presets::SessionInstructions::of(
+                    &store, &preset,
+                ))
+            }
+            Ok(Ok((_, Some(_)))) => None,
             Ok(Ok((_, None))) => {
                 tracing::info!(conversation = %manifest.id, preset = %preset.id, "the agent preset of this agent call was deleted; running without its system prompt");
                 None

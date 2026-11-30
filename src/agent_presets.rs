@@ -322,8 +322,15 @@ pub(crate) fn native_instructions(agent: ProviderKind) -> bool {
     matches!(agent, ProviderKind::ClaudeCode | ProviderKind::Codex)
 }
 
+/// Whether the preset sends any instructions to its child: an empty (or
+/// blank) prompt sends none, whatever the agent's delivery.
+pub(crate) fn has_system_prompt(preset: &AgentPreset) -> bool {
+    !preset.system_prompt.trim().is_empty()
+}
+
 /// The first message of a child whose agent takes no system prompt: the
-/// preset's prompt in a marked block, then the task.
+/// preset's prompt in a marked block, then the task. Only for a preset with
+/// a prompt ([`has_system_prompt`]).
 pub(crate) fn first_message(preset: &AgentPreset, task: &str) -> String {
     format!(
         "<agent-preset name=\"{}\">\nFollow these instructions for this whole conversation; they \
@@ -445,11 +452,6 @@ fn checked(input: AgentPresetInput) -> Result<AgentPresetInput, AppError> {
         return Err(AppError::InvalidRequest(format!(
             "a preset description is limited to {MAX_DESCRIPTION_CHARS} characters"
         )));
-    }
-    if input.system_prompt.trim().is_empty() {
-        return Err(AppError::InvalidRequest(
-            "a preset needs a system prompt".to_owned(),
-        ));
     }
     if input.system_prompt.len() > MAX_SYSTEM_PROMPT_BYTES {
         return Err(AppError::InvalidRequest(
@@ -592,9 +594,6 @@ mod tests {
         assert!(refused(input("DESIGNER")), "duplicate name");
         assert!(refused(input(" ")), "empty name");
         assert!(refused(input(&"x".repeat(MAX_NAME_CHARS + 1))), "long name");
-        let mut no_prompt = input("A");
-        no_prompt.system_prompt = "  ".to_owned();
-        assert!(refused(no_prompt));
         let mut big_prompt = input("B");
         big_prompt.system_prompt = "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1);
         assert!(refused(big_prompt));
@@ -626,6 +625,27 @@ mod tests {
             create(&store, input(&format!("p{index}"))).expect("fill");
         }
         assert!(refused(input("one too many")));
+    }
+
+    #[test]
+    fn a_preset_without_a_system_prompt_is_saved() {
+        let store = temp_store();
+        // A preset may name and lock only its agent, model and effort; an
+        // empty prompt is stored as given and delivered nowhere.
+        let mut empty = input("A");
+        empty.system_prompt = String::new();
+        let saved = create(&store, empty).expect("an empty prompt is allowed");
+        assert_eq!(saved.system_prompt, "");
+        assert!(!has_system_prompt(&saved));
+        assert_eq!(find(&store, &saved.id).expect("find").system_prompt, "");
+        let mut blank = input("B");
+        blank.system_prompt = "  \n".to_owned();
+        let blank = create(&store, blank).expect("a blank prompt is allowed");
+        assert_eq!(blank.system_prompt, "  \n");
+        assert!(!has_system_prompt(&blank));
+        assert!(has_system_prompt(
+            &create(&store, input("C")).expect("create")
+        ));
     }
 
     #[test]

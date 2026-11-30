@@ -352,10 +352,11 @@ pub(crate) async fn run<C: Caller + ?Sized>(
     let workspace = caller.authorize_workspace(state, input.workspace.as_deref())?;
     let mut turn = input.turn;
     // An agent that takes no system prompt at launch gets the preset's in
-    // its first message.
+    // its first message; a preset without one adds nothing to the task.
     if let Some(preset) = input
         .preset
         .as_ref()
+        .filter(|preset| agent_presets::has_system_prompt(preset))
         .filter(|_| !agent_presets::native_instructions(agent))
     {
         turn.text = agent_presets::first_message(preset, &turn.text);

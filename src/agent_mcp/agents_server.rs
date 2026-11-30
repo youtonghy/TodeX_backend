@@ -389,7 +389,7 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                     "type": "object",
                     "properties": {
                         "agent": { "type": "string", "description": "Agent id from agents_list, e.g. \"codex\" or \"claude-code\". Optional with a preset that fixes the agent." },
-                        "preset": { "type": "string", "description": "Name of an agent preset from agents_list: the agent runs with the preset's system prompt. An `@agent:<name>` mention in the user's message names a preset: pass its name here as is, without quotes. Fields the preset fixes (lockedAgent, lockedModel, lockedReasoningEffort) cannot be changed: omit them or pass the same value. Fields it leaves open are yours to choose." },
+                        "preset": { "type": "string", "description": "Name of an agent preset from agents_list: the agent runs with the preset's system prompt, when it sets one. An `@agent:<name>` mention in the user's message names a preset: pass its name here as is, without quotes. Fields the preset fixes (lockedAgent, lockedModel, lockedReasoningEffort) cannot be changed: omit them or pass the same value. Fields it leaves open are yours to choose." },
                         "text": { "type": "string", "description": "The task for the agent; include all context it needs." },
                         "model": { "type": "string", "description": "Model id from agents_list (default: the agent's default model)." },
                         "reasoningEffort": { "type": "string", "description": "One of the model's supportedReasoningEfforts." },
