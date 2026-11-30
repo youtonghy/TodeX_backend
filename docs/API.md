@@ -1096,6 +1096,7 @@ PUT /v2/kanban/tasks
       "workspaceId": "ws_1f45e78a20d5a33556417b12",
       "title": "Ship the release",
       "description": "Tag and publish",
+      "startDate": "2026-09-28",
       "dueDate": "2026-10-01",
       "status": "planned",
       "conversationId": "conv_abc",
@@ -1128,6 +1129,8 @@ PUT /v2/kanban/tasks
 ```
 
 `conversationIds` 是任务名下新建的对话（顺序即显示顺序），`conversationId` 镜像第一项供只认单字段的旧客户端使用；推送时字段缺失表示客户端不认识它，后端保留已存的列表，显式的空数组才表示清空。`sortOrder` 缺失时同样保留原值。
+
+`startDate` 与 `dueDate` 组成任务的日期范围（均为 `YYYY-MM-DD`，`dueDate` 为终点）。推送时字段缺失表示客户端不认识它，后端保留已存值；显式的 `""` 表示清除。没有 `dueDate`、或 `startDate` 不早于 `dueDate` 时，后端丢弃 `startDate`，因此只认 `dueDate` 的旧客户端改动截止日期不会留下倒置的范围；格式不合法时返回 400。
 
 `parentId` 指向同一 owner 下的父任务（子任务行，后端不做级联或存在性校验，每个子任务独立拥有状态、定时和对话）；`priority` 取 `none`、`low`、`medium`、`high`、`urgent`，`none` 表示显式清除。两个字段缺失时保留已存值（旧客户端）。
 

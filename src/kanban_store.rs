@@ -47,6 +47,13 @@ pub struct KanbanTaskRecord {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
+    /// First day of the task's date range (`YYYY-MM-DD`), ending on
+    /// `dueDate`. Absent means a client predating it, which keeps the stored
+    /// value; an explicit `""` clears it. Dropped when there is no `dueDate`
+    /// or it does not fall before it, so an older client moving the due date
+    /// cannot leave an inverted range behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
@@ -209,10 +216,13 @@ impl KanbanTaskStore {
             match by_id.get(&key) {
                 Some(existing) if existing.updated_at > task.updated_at => {}
                 Some(existing) => {
-                    let merged = merge_incoming(existing, task);
+                    let mut merged = merge_incoming(existing, task);
+                    settle_start_date(&mut merged);
                     by_id.insert(key, merged);
                 }
                 None => {
+                    let mut task = task;
+                    settle_start_date(&mut task);
                     by_id.insert(key, task);
                 }
             }
@@ -354,7 +364,7 @@ pub(crate) fn cap_conversation_ids(ids: &mut Vec<String>) -> usize {
 
 /// Merges a client write that won on `updatedAt` into the stored record.
 /// Fields an older client does not know (absent conversation list, sort
-/// order, parent, priority, schedule) keep their stored value, and scheduler-owned schedule
+/// order, parent, priority, start date, schedule) keep their stored value, and scheduler-owned schedule
 /// state is never rolled back by a client copy made before the run.
 fn merge_incoming(existing: &KanbanTaskRecord, mut task: KanbanTaskRecord) -> KanbanTaskRecord {
     if task.conversation_ids.is_none() {
@@ -376,6 +386,9 @@ fn merge_incoming(existing: &KanbanTaskRecord, mut task: KanbanTaskRecord) -> Ka
     }
     if task.priority.is_none() {
         task.priority = existing.priority.clone();
+    }
+    if task.start_date.is_none() {
+        task.start_date = existing.start_date.clone();
     }
     match (&existing.schedule, &task.schedule) {
         (Some(stored), None) => task.schedule = Some(stored.clone()),
@@ -515,6 +528,16 @@ fn normalize_tasks(
                 ));
             }
         }
+        // `""` survives here as the explicit clear; `settle_start_date`
+        // resolves it once the stored value has been merged in.
+        task.start_date = task.start_date.map(|value| value.trim().to_owned());
+        if let Some(start_date) = task.start_date.as_deref().filter(|value| !value.is_empty()) {
+            if !is_valid_due_date(start_date) {
+                return Err(AppError::InvalidRequest(
+                    "kanban task startDate must be YYYY-MM-DD".to_owned(),
+                ));
+            }
+        }
         task.conversation_id = task
             .conversation_id
             .map(|value| value.trim().to_owned())
@@ -627,6 +650,19 @@ fn normalize_schedule(schedule: &mut KanbanTaskSchedule) -> Result<(), AppError>
     Ok(())
 }
 
+/// Keeps a start date only as the first day of a range that ends on a later
+/// due date; `""` (cleared), a missing due date or an inverted range drop it.
+fn settle_start_date(task: &mut KanbanTaskRecord) {
+    let keep = match (&task.start_date, &task.due_date) {
+        // Both are validated `YYYY-MM-DD`, so text order is date order.
+        (Some(start), Some(due)) => !start.is_empty() && start < due,
+        _ => false,
+    };
+    if !keep {
+        task.start_date = None;
+    }
+}
+
 fn is_valid_due_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 10
@@ -680,6 +716,7 @@ mod tests {
             title: title.to_owned(),
             description: None,
             due_date: None,
+            start_date: None,
             status: "planned".to_owned(),
             conversation_id: None,
             conversation_ids: None,
@@ -890,6 +927,63 @@ mod tests {
         let snapshot = store.merge_owned("local", vec![cleared]).await.unwrap();
         assert_eq!(snapshot.tasks[0].conversation_ids, Some(Vec::new()));
         assert_eq!(snapshot.tasks[0].conversation_id, None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn kanban_store_keeps_start_date_older_clients_omit() {
+        let root = make_temp_dir("todex-kanban-start-date");
+        let start_of = |snapshot: &KanbanTaskSnapshot, id: &str| {
+            snapshot
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .and_then(|task| task.start_date.clone())
+        };
+        let store = KanbanTaskStore::new(root.clone()).await.unwrap();
+        let mut ranged = task("task-1", "t", 10);
+        ranged.due_date = Some("2026-10-05".to_owned());
+        ranged.start_date = Some(" 2026-10-01 ".to_owned());
+        let snapshot = store.merge_owned("local", vec![ranged]).await.unwrap();
+        assert_eq!(start_of(&snapshot, "task-1").as_deref(), Some("2026-10-01"));
+
+        // An older client omits the field: the stored start stays.
+        let mut legacy = task("task-1", "t2", 11);
+        legacy.due_date = Some("2026-10-06".to_owned());
+        let snapshot = store.merge_owned("local", vec![legacy]).await.unwrap();
+        assert_eq!(start_of(&snapshot, "task-1").as_deref(), Some("2026-10-01"));
+
+        // Moving the due date to or before the start drops the start.
+        let mut inverted = task("task-1", "t3", 12);
+        inverted.due_date = Some("2026-10-01".to_owned());
+        let snapshot = store.merge_owned("local", vec![inverted]).await.unwrap();
+        assert_eq!(start_of(&snapshot, "task-1"), None);
+
+        // An explicit "" clears it; a missing due date never keeps one.
+        let mut again = task("task-1", "t4", 13);
+        again.due_date = Some("2026-10-09".to_owned());
+        again.start_date = Some("2026-10-02".to_owned());
+        store.merge_owned("local", vec![again]).await.unwrap();
+        let mut cleared = task("task-1", "t5", 14);
+        cleared.due_date = Some("2026-10-09".to_owned());
+        cleared.start_date = Some(String::new());
+        let snapshot = store.merge_owned("local", vec![cleared]).await.unwrap();
+        assert_eq!(start_of(&snapshot, "task-1"), None);
+        let mut no_due = task("task-2", "t", 10);
+        no_due.start_date = Some("2026-10-02".to_owned());
+        let snapshot = store.merge_owned("local", vec![no_due]).await.unwrap();
+        assert_eq!(start_of(&snapshot, "task-2"), None);
+
+        let mut bad = task("task-3", "t", 10);
+        bad.due_date = Some("2026-10-09".to_owned());
+        bad.start_date = Some("10/02/2026".to_owned());
+        assert!(store.merge_owned("local", vec![bad]).await.is_err());
+
+        let reloaded = KanbanTaskStore::new(root.clone()).await.unwrap();
+        assert_eq!(
+            start_of(&reloaded.snapshot_owned("local").await, "task-1"),
+            None
+        );
         let _ = fs::remove_dir_all(root);
     }
 

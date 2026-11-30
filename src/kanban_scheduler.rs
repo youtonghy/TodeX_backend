@@ -455,6 +455,7 @@ pub(crate) mod tests {
             title: "task".to_owned(),
             description: None,
             due_date: None,
+            start_date: None,
             status: "planned".to_owned(),
             conversation_id: None,
             conversation_ids: None,
