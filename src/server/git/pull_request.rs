@@ -8,7 +8,7 @@ use crate::server::protocol::{
 use serde_json::Value;
 use std::collections::HashMap;
 
-fn invalid(message: &str) -> AppError {
+pub(super) fn invalid(message: &str) -> AppError {
     AppError::InvalidRequest(message.to_owned())
 }
 
@@ -32,7 +32,7 @@ fn repository_parts(value: &str) -> Result<(String, String)> {
     Ok((host.to_ascii_lowercase(), format!("{owner}/{name}")))
 }
 
-fn remote_repository(value: &str) -> Result<(String, String)> {
+pub(super) fn remote_repository(value: &str) -> Result<(String, String)> {
     let value = value.trim().trim_end_matches('/').trim_end_matches(".git");
     let value = if let Some(value) = value.strip_prefix("https://") {
         value.to_owned()
@@ -48,12 +48,12 @@ fn remote_repository(value: &str) -> Result<(String, String)> {
     repository_parts(&value)
 }
 
-async fn git_text(cwd: &Path, args: &[&str]) -> Result<String> {
+pub(super) async fn git_text(cwd: &Path, args: &[&str]) -> Result<String> {
     let output = run_checked(cwd, &git_args(args), "Inspect PR branch").await?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-async fn gh(cwd: &Path, args: &[String]) -> Result<Value> {
+pub(super) async fn gh(cwd: &Path, args: &[String]) -> Result<Value> {
     let mut command = Command::new("gh");
     command.env_clear();
     // Only carry credentials and runtime settings intended for GitHub CLI.
@@ -96,7 +96,7 @@ async fn gh(cwd: &Path, args: &[String]) -> Result<Value> {
     serde_json::from_slice(&result.stdout).map_err(|_| invalid("GitHub returned invalid PR data"))
 }
 
-fn api_args(host: &str, endpoint: &str, method: &str) -> Vec<String> {
+pub(super) fn api_args(host: &str, endpoint: &str, method: &str) -> Vec<String> {
     git_args(&["api", "--hostname", host, "--method", method, endpoint])
 }
 
@@ -240,7 +240,7 @@ where
 
 /// Resolve the current branch's pushed upstream to its GitHub repository.
 /// Returns (host, owner/repo, upstream head branch name).
-async fn upstream_repository(cwd: &Path) -> Result<(String, String, String)> {
+pub(super) async fn upstream_repository(cwd: &Path) -> Result<(String, String, String)> {
     let branch = git_text(cwd, &["symbolic-ref", "--quiet", "HEAD"]).await?;
     if branch.is_empty() {
         return Err(invalid("Current checkout is not on a branch"));
@@ -328,7 +328,7 @@ where
     .await
 }
 
-fn text_field<'a>(value: &'a Value, pointer: &str) -> &'a str {
+pub(super) fn text_field<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value.pointer(pointer).and_then(Value::as_str).unwrap_or("")
 }
 
@@ -499,7 +499,7 @@ where
     detail(&mut execute, &lookup).await.map(Some)
 }
 
-fn graphql(host: &str, query: &str, variables: &[(&str, String)]) -> Vec<String> {
+pub(super) fn graphql(host: &str, query: &str, variables: &[(&str, String)]) -> Vec<String> {
     let mut args = git_args(&[
         "api",
         "--hostname",
@@ -514,7 +514,7 @@ fn graphql(host: &str, query: &str, variables: &[(&str, String)]) -> Vec<String>
     args
 }
 
-fn check_graphql(value: &Value) -> Result<()> {
+pub(super) fn check_graphql(value: &Value) -> Result<()> {
     if let Some(errors) = value.get("errors").and_then(Value::as_array) {
         if let Some(error) = errors.first() {
             let message = error

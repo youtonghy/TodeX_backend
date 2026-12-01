@@ -353,6 +353,108 @@ pub struct GitPullRequestChecks {
     pub pending: u64,
 }
 
+/// Query for the GitHub list pages (`/v2/git/pull-requests`, `/issues`, `/runs`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubListQuery {
+    pub workspace_path: String,
+    /// `open` (default), `closed` or `all`; ignored by `/runs`.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// `/runs` only: limit to one branch.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// `/runs` only: limit to one head commit.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Opaque `nextCursor` from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubListResponse<T> {
+    pub repository_path: String,
+    pub initialized: bool,
+    /// `host/owner/repo`, empty when not a repository.
+    pub repository: String,
+    /// Current local branch, empty when detached or not a repository.
+    pub branch: String,
+    pub items: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubLabel {
+    pub name: String,
+    /// Six hex digits without `#`.
+    pub color: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPullRequestItem {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// `open`, `closed` or `merged`.
+    pub state: String,
+    pub draft: bool,
+    pub author: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub updated_at: String,
+    pub comments: u64,
+    pub labels: Vec<GitHubLabel>,
+    /// `approved`, `changes_requested` or `review_required`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<String>,
+    /// Head commit check rollup: `success`, `failure`, `pending`, `error` or `expected`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubIssueItem {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// `open` or `closed`.
+    pub state: String,
+    /// `completed`, `not_planned`, `reopened` or `duplicate`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+    pub author: String,
+    pub updated_at: String,
+    pub comments: u64,
+    pub labels: Vec<GitHubLabel>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRunItem {
+    pub id: u64,
+    pub run_number: u64,
+    pub workflow: String,
+    pub title: String,
+    pub event: String,
+    pub branch: String,
+    pub head_sha: String,
+    /// GitHub run status (`queued`, `in_progress`, `completed`, …).
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    pub url: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ClientMessage {
     pub id: String,

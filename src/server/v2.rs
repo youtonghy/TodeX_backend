@@ -400,6 +400,9 @@ fn authenticated_routes() -> Router<AppState> {
         .route("/v2/git/run", post(git_run))
         .route("/v2/git/workspace", get(git_workspace))
         .route("/v2/git/pull-request", get(git_pull_request))
+        .route("/v2/git/pull-requests", get(git_pull_requests))
+        .route("/v2/git/issues", get(git_issues))
+        .route("/v2/git/runs", get(git_runs))
         .route("/v2/git/status", get(git_status))
         .route("/v2/git/log", get(git_log))
         .route("/v2/git/diff", get(git_diff))
@@ -1303,6 +1306,48 @@ pub(super) async fn git_diff(
         None => git::diff::repository(&roots, &workspace).await,
     }
     .map(Json)
+}
+
+pub(super) async fn git_pull_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<super::protocol::GitHubListQuery>,
+) -> Result<
+    Json<super::protocol::GitHubListResponse<super::protocol::GitHubPullRequestItem>>,
+    AppError,
+> {
+    require_auth(&state, &headers)?;
+    let roots = state.config.workspace_access_roots();
+    let workspace = validate_workspace_directory_text(&roots, &query.workspace_path)?;
+    git::github::pull_requests(&roots, &workspace, &query)
+        .await
+        .map(Json)
+}
+
+pub(super) async fn git_issues(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<super::protocol::GitHubListQuery>,
+) -> Result<Json<super::protocol::GitHubListResponse<super::protocol::GitHubIssueItem>>, AppError> {
+    require_auth(&state, &headers)?;
+    let roots = state.config.workspace_access_roots();
+    let workspace = validate_workspace_directory_text(&roots, &query.workspace_path)?;
+    git::github::issues(&roots, &workspace, &query)
+        .await
+        .map(Json)
+}
+
+pub(super) async fn git_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<super::protocol::GitHubListQuery>,
+) -> Result<Json<super::protocol::GitHubListResponse<super::protocol::GitHubRunItem>>, AppError> {
+    require_auth(&state, &headers)?;
+    let roots = state.config.workspace_access_roots();
+    let workspace = validate_workspace_directory_text(&roots, &query.workspace_path)?;
+    git::github::runs(&roots, &workspace, &query)
+        .await
+        .map(Json)
 }
 
 pub(super) async fn git_pull_request(

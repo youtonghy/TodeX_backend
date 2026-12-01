@@ -1393,7 +1393,42 @@ GET /v2/git/pull-request?workspacePath=/home/user/projects/demo
 
 `workspacePath` 的要求与快照相同；不是仓库时返回 `initialized: false`、`branch: ""`、`pullRequest: null`，分离 HEAD 时 `branch` 为空字符串、`pullRequest` 为 `null`。否则服务端解析当前分支的上游（必须是某个远端的 `refs/heads/*` 分支），远端 URL 须为 `https://<host>/<owner>/<repo>`、`ssh://git@<host>/<owner>/<repo>` 或 `git@<host>:<owner>/<repo>` 形式（可带 `.git`）；没有上游、上游不是分支或 URL 不是这些形式时返回 `400 INVALID_REQUEST`。查询通过 daemon 主机上的 GitHub CLI（`gh api --hostname <host>`，只继承 `PATH`、`HOME`、`GH_CONFIG_DIR`、`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`、代理与证书等白名单环境变量，`GH_PROMPT_DISABLED=1`）进行，`gh` 失败返回 `500 GIT_PROCESS_ERROR`。服务端在 `head=<owner>:<上游分支>` 最近的 30 个 PR（任意状态）中优先取打开的，否则取最新的一个；没有时 `pullRequest` 为 `null`。字段：`title` 最多 512 bytes；`state` 为 `open`、`closed` 或 `merged`；`mergeable` 为 `mergeable`、`unmergeable` 或 `unknown`（GitHub 仍在计算）；`mergeState` 原样透传 GitHub 的 `mergeable_state`（如 `clean`、`blocked`、`behind`、`dirty`、`unstable`、`unknown`）；`autoMergeMethod`（`merge` / `squash` / `rebase`）只在已开启自动合并时出现；`reviews` 只统计每位评审者最新一次已提交的评审；`checks` 合计 head 提交的 check run（未完成计 `pending`，结论为 `success` / `neutral` / `skipped` / `stale` 计 `passing`，其余结论计 `failing`）与 commit status（`success` / `pending` / 其余分别计入 `passing` / `pending` / `failing`）。
 
-快照与 PR 摘要都是只读接口，与扫描共享 2 个并发名额（排队超过 2 秒返回 `409 CONFLICT`），单次请求超过 30 秒返回 `GIT_COMMAND_TIMED_OUT`，并执行与状态摘要相同的仓库元数据检查。
+仓库级 GitHub 列表（Pull Request、Issue 与 Actions 运行记录），供客户端 Git 面板的 PR / Issue / CI 页使用：
+
+```http
+GET /v2/git/pull-requests?workspacePath=/home/user/projects/demo&state=open
+GET /v2/git/issues?workspacePath=/home/user/projects/demo&state=closed&cursor=Y3Vyc29y…
+GET /v2/git/runs?workspacePath=/home/user/projects/demo&branch=main&cursor=2
+```
+
+```json
+{
+  "repositoryPath": "/home/user/projects/demo",
+  "initialized": true,
+  "repository": "github.com/owner/demo",
+  "branch": "feature",
+  "items": [
+    {
+      "number": 12, "title": "Add feature", "url": "https://github.com/owner/demo/pull/12",
+      "state": "open", "draft": false, "author": "octo", "headRef": "feature", "baseRef": "main",
+      "updatedAt": "2026-12-01T08:00:00Z", "comments": 2,
+      "labels": [{ "name": "bug", "color": "d73a4a" }],
+      "reviewDecision": "approved", "checks": "success"
+    }
+  ],
+  "nextCursor": "Y3Vyc29y…"
+}
+```
+
+三个接口共用查询参数与外层结构：`workspacePath` 的要求与快照相同，不是仓库时返回 `initialized: false`、空的 `repository` / `branch` / `items`。`branch` 是当前本地分支（分离 HEAD 时为空字符串）。仓库按当前分支上游所在的远端解析，当前分支没有上游（或处于分离 HEAD）时退而使用 `origin`；两者都没有或远端 URL 不是 PR 摘要所述的 GitHub 形式时返回 `400 INVALID_REQUEST`。每页 20 条，按更新时间倒序；`nextCursor` 只在还有下一页时出现，原样作为下一次请求的 `cursor`。条目中的 `url` 只在指向本仓库（`https://<host>/<owner>/<repo>/…`）时保留，否则为空字符串；`title` 最多 512 bytes，其他文本字段最多 128 bytes；`labels` 最多 5 个，`color` 为 6 位小写十六进制（无效时为空字符串）。查询方式、环境变量白名单、`gh` 失败的错误码与 PR 摘要相同，GraphQL 返回的错误以 `500 GIT_PROCESS_ERROR` 透出首条 message。
+
+- `/v2/git/pull-requests`：`state` 为 `open`（缺省）、`closed`（含已合并）或 `all`。条目字段 `number`、`title`、`url`、`state`（`open` / `closed` / `merged`）、`draft`、`author`、`headRef`、`baseRef`、`updatedAt`、`comments`、`labels`，以及可选的 `reviewDecision`（`approved` / `changes_requested` / `review_required`）与 `checks`（head 提交的检查汇总：`success` / `failure` / `pending` / `error` / `expected`）。
+- `/v2/git/issues`：`state` 为 `open`（缺省）、`closed` 或 `all`，不含 Pull Request。条目字段 `number`、`title`、`url`、`state`（`open` / `closed`）、可选的 `stateReason`（`completed` / `not_planned` / `reopened` / `duplicate`）、`author`、`updatedAt`、`comments`、`labels`。
+- `/v2/git/runs`：GitHub Actions 运行记录，忽略 `state`；可选 `branch`（最多 255 bytes，不能以 `-` 开头、不含空白或控制字符）与 `headSha`（7–64 位十六进制）筛选。`cursor` 为页码（1–50，GitHub 只允许翻到第 1,000 条）。条目字段 `id`、`runNumber`、`workflow`、`title`、`event`、`branch`、`headSha`、`status`（GitHub 原值，如 `queued` / `in_progress` / `completed`）、可选的 `conclusion`（如 `success` / `failure` / `cancelled` / `skipped`）、`url`、`createdAt`、`updatedAt`、可选的 `startedAt`。
+
+`state`、`cursor`、`branch` 或 `headSha` 不合法时返回 `400 INVALID_REQUEST`。这三个接口只读，与快照共享并发名额和超时。
+
+快照、PR 摘要与上面的 GitHub 列表都是只读接口，与扫描共享 2 个并发名额（排队超过 2 秒返回 `409 CONFLICT`），单次请求超过 30 秒返回 `GIT_COMMAND_TIMED_OUT`，并执行与状态摘要相同的仓库元数据检查。
 
 分支、worktree 与 PR 的变更只能通过固定动作执行：
 
