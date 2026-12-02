@@ -65,6 +65,9 @@ impl QuotaStore {
                 Some(existing.get().clone())
             }
             slot => {
+                if let dashmap::mapref::entry::Entry::Occupied(previous) = &slot {
+                    keep_unreported_windows(&mut entry, previous.get(), sampled_at);
+                }
                 slot.insert(entry.clone());
                 Some(entry)
             }
@@ -114,6 +117,47 @@ fn exhausted_until(payload: &Value) -> Option<Timestamp> {
         None if payload.get("isUsingOverage").and_then(Value::as_bool) == Some(true) => None,
         None => full_window_reset,
     }
+}
+
+/// A rejection names only the window that ran out (Claude reports no usage
+/// with it), so it keeps the previous snapshot's other windows that have not
+/// reset yet. Other snapshots report every window and replace the old ones.
+fn keep_unreported_windows(entry: &mut Value, previous: &Value, now_ms: u64) {
+    if entry.get("status").and_then(Value::as_str) != Some("rejected") {
+        return;
+    }
+    let Some(windows) = entry.get_mut("windows").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let reported: Vec<String> = windows
+        .iter()
+        .filter_map(|window| window.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let still_open = |window: &Value| {
+        window
+            .get("resetsAt")
+            .and_then(reset_instant)
+            .is_some_and(|reset| u64::try_from(reset.as_millisecond()).is_ok_and(|ms| ms > now_ms))
+    };
+    let kept = previous
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|window| {
+            window
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !reported.iter().any(|seen| seen == id))
+                && still_open(window)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if kept.is_empty() {
+        return;
+    }
+    windows.extend(kept);
+    windows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
 }
 
 /// Providers report epoch seconds; accept milliseconds as well.
@@ -199,6 +243,45 @@ mod tests {
         // A later snapshot with room left clears the turn's entry.
         store.record(&snapshot("turn-b", "allowed", 10.0));
         assert_eq!(store.take_turn_exhaustion("turn-b"), None);
+    }
+
+    #[test]
+    fn a_rejection_keeps_the_other_windows_that_have_not_reset() {
+        let store = QuotaStore::default();
+        let now_s = now_ms() / 1000;
+        store.record(&json!({
+            "provider": "claude-code",
+            "status": "allowed",
+            "windows": [
+                { "id": "five_hour", "usedPercent": 97.0, "resetsAt": now_s + 600 },
+                { "id": "seven_day", "usedPercent": 41.0, "resetsAt": now_s + 86_400 },
+                { "id": "seven_day_opus", "usedPercent": 5.0, "resetsAt": now_s - 60 },
+            ],
+        }));
+        let rejected = json!({
+            "provider": "claude-code",
+            "status": "rejected",
+            "windows": [{ "id": "five_hour", "usedPercent": 100.0, "resetsAt": now_s + 600 }],
+        });
+        let stored = store.record(&rejected).unwrap();
+        let windows = stored["windows"].as_array().unwrap();
+        // The rejected window is replaced, the open 7-day one kept, the
+        // already reset one dropped.
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["id"], "five_hour");
+        assert_eq!(windows[0]["usedPercent"], 100.0);
+        assert_eq!(windows[1]["id"], "seven_day");
+        assert_eq!(windows[1]["usedPercent"], 41.0);
+
+        // A full snapshot replaces the windows outright.
+        let stored = store
+            .record(&json!({
+                "provider": "claude-code",
+                "status": "allowed",
+                "windows": [{ "id": "five_hour", "usedPercent": 1.0, "resetsAt": now_s + 18_000 }],
+            }))
+            .unwrap();
+        assert_eq!(stored["windows"].as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -1343,9 +1343,10 @@ mod tests {
 
     use super::{
         claude_cli_models, claude_command_catalog, claude_discovery_url, claude_frame_limit_reset,
-        claude_model_aliases, claude_model_family, claude_permission_details,
-        claude_question_details, claude_question_response, claude_quota_event, claude_result_error,
-        claude_transcript_loadable, claude_user_content, handle_stream_event, usage_limit_reset,
+        claude_frame_limit_window, claude_model_aliases, claude_model_family,
+        claude_permission_details, claude_question_details, claude_question_response,
+        claude_quota_event, claude_result_error, claude_transcript_loadable, claude_user_content,
+        handle_stream_event, limit_text_window, rejected_quota_payload, usage_limit_reset,
         BackgroundTasks, ClaudeSubagents, ClaudeToolCalls,
     };
     use crate::conversation::{
@@ -2859,6 +2860,42 @@ done
             "rate_limit_info": { "status": "allowed", "resetsAt": 1791279000, "rateLimitType": "five_hour" }
         });
         assert!(claude_frame_limit_reset(&claude_quota_event(&allowed).unwrap()).is_none());
+        assert_eq!(
+            claude_frame_limit_window(&frame).as_deref(),
+            Some("five_hour")
+        );
+    }
+
+    #[test]
+    fn a_rejection_reports_its_window_as_full() {
+        // A bare rejected event carries no utilization: its window is full.
+        let quota = claude_quota_event(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "status": "rejected", "resetsAt": 1791279000, "rateLimitType": "seven_day" }
+        }))
+        .unwrap();
+        assert_eq!(quota["windows"][0]["id"], "seven_day");
+        assert_eq!(quota["windows"][0]["usedPercent"], 100.0);
+        assert_eq!(
+            claude_frame_limit_window(&quota).as_deref(),
+            Some("seven_day")
+        );
+
+        let payload =
+            rejected_quota_payload(Timestamp::from_second(1791279000).unwrap(), "five_hour");
+        assert_eq!(payload["status"], "rejected");
+        assert_eq!(payload["windows"][0]["id"], "five_hour");
+        assert_eq!(payload["windows"][0]["usedPercent"], 100.0);
+        assert_eq!(payload["windows"][0]["resetsAt"], 1791279000);
+
+        assert_eq!(
+            limit_text_window("You've hit your session limit · resets 1:50am"),
+            "five_hour"
+        );
+        assert_eq!(
+            limit_text_window("You've hit your weekly limit · resets Mon 9am"),
+            "seven_day"
+        );
     }
 }
 
@@ -3373,6 +3410,8 @@ async fn read_claude_turn(
     // Epoch from a rejected `rate_limit_event` or `quotaLimits`. Preferred
     // over the wall clock in the error text, which Claude rounds.
     let mut rejected_reset: Option<Timestamp> = None;
+    // The plan window (`rateLimitType`) that rejection named.
+    let mut rejected_window: Option<String> = None;
     // Text of an API-error assistant frame, used when the following `result`
     // has no usable message of its own.
     let mut limit_text: Option<String> = None;
@@ -3595,7 +3634,10 @@ async fn read_claude_turn(
                     // Re-emit at the end of the turn so a later non-exhausted
                     // snapshot cannot clear the wait before `after_turn`.
                     if let Some(until) = rejected_reset.or(parsed) {
-                        sink.emit("quota.updated", rejected_quota_payload(until))
+                        let window = rejected_window.clone().unwrap_or_else(|| {
+                            limit_text_window(limit_text.as_deref().unwrap_or(&detail)).to_owned()
+                        });
+                        sink.emit("quota.updated", rejected_quota_payload(until, &window))
                             .await?;
                     }
                     return Err(AppError::ProviderUnavailable(
@@ -3669,6 +3711,7 @@ async fn read_claude_turn(
                 }
                 if let Some(until) = claude_frame_limit_reset(&message) {
                     rejected_reset = Some(until);
+                    rejected_window = claude_frame_limit_window(&message);
                 }
                 if claude_frame_is_api_error(&message) {
                     if let Some(text) = claude_assistant_text(&message) {
@@ -3965,6 +4008,7 @@ async fn read_claude_turn(
                 if let Some(quota) = claude_quota_event(&message) {
                     if let Some(until) = claude_frame_limit_reset(&quota) {
                         rejected_reset = Some(until);
+                        rejected_window = claude_frame_limit_window(&quota);
                     }
                     sink.emit("quota.updated", quota).await?;
                 }
@@ -4044,9 +4088,12 @@ async fn read_claude_turn(
 /// Normalizes a Claude Code `rate_limit_event` into the shared account-quota
 /// payload. `unifiedWindows` carries the 5-hour and 7-day subscription windows
 /// (`utilization` is a 0–1 fraction); a bare event still reports its top-level
-/// `rateLimitType`/`resetsAt` as a single window without a percentage.
+/// `rateLimitType`/`resetsAt` as a single window without a percentage. On a
+/// rejection, the window it names is full even when no utilization came with it.
 fn claude_quota_event(message: &Value) -> Option<Value> {
     let info = message.get("rate_limit_info")?.as_object()?;
+    let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+    let limit_type = info.get("rateLimitType").and_then(Value::as_str);
     let mut windows = Vec::new();
     if let Some(unified) = info.get("unifiedWindows").and_then(Value::as_object) {
         let mut ordered: Vec<(&String, &Value)> = unified.iter().collect();
@@ -4063,8 +4110,15 @@ fn claude_quota_event(message: &Value) -> Option<Value> {
         }
     }
     if windows.is_empty() {
-        if let Some(window_type) = info.get("rateLimitType").and_then(Value::as_str) {
+        if let Some(window_type) = limit_type {
             windows.push(json!({ "id": window_type, "resetsAt": info.get("resetsAt") }));
+        }
+    }
+    if rejected {
+        for window in &mut windows {
+            if window["usedPercent"].is_null() && window["id"].as_str() == limit_type {
+                window["usedPercent"] = json!(100.0);
+            }
         }
     }
     Some(json!({
@@ -4077,15 +4131,27 @@ fn claude_quota_event(message: &Value) -> Option<Value> {
     }))
 }
 
-fn rejected_quota_payload(until: Timestamp) -> Value {
+/// Quota snapshot of a turn the plan limit rejected: `window` is full until
+/// `until`. The store keeps the other windows of the previous snapshot.
+fn rejected_quota_payload(until: Timestamp, window: &str) -> Value {
     let resets_at = until.as_second();
     json!({
         "provider": "claude-code",
         "scope": "account",
         "status": "rejected",
-        "windows": [{ "id": "session", "resetsAt": resets_at }],
-        "raw": { "resetsAt": resets_at },
+        "windows": [{ "id": window, "usedPercent": 100.0, "resetsAt": resets_at }],
+        "raw": { "resetsAt": resets_at, "rateLimitType": window },
     })
+}
+
+/// Plan window a rejection message names when no `rateLimitType` came with
+/// it: "weekly limit" is the 7-day window, anything else the 5-hour session.
+fn limit_text_window(text: &str) -> &'static str {
+    if text.to_ascii_lowercase().contains("weekly") {
+        "seven_day"
+    } else {
+        "five_hour"
+    }
 }
 
 fn claude_frame_is_api_error(message: &Value) -> bool {
@@ -4098,11 +4164,7 @@ fn claude_frame_is_api_error(message: &Value) -> bool {
 /// this on the assistant frame as `quotaLimits` (the stream-json serializer
 /// usually drops it) and on `rate_limit_event` / the normalized quota payload.
 fn claude_frame_limit_reset(message: &Value) -> Option<Timestamp> {
-    let nested = message
-        .get("quotaLimits")
-        .or_else(|| message.get("quota_limits"))
-        .or_else(|| message.get("rate_limit_info"));
-    let source = nested.unwrap_or(message);
+    let source = claude_limit_source(message);
     let status = source.get("status").and_then(Value::as_str);
     // An explicit `allowed` snapshot is not exhaustion. A frame with no
     // status still counts when the assistant message itself is the 429.
@@ -4116,6 +4178,26 @@ fn claude_frame_limit_reset(message: &Value) -> Option<Timestamp> {
         .or_else(|| source.pointer("/raw/resetsAt"))
         .or_else(|| message.pointer("/raw/resetsAt"));
     epoch_to_utc(raw?)
+}
+
+/// The quota object of a frame: nested on assistant frames and
+/// `rate_limit_event`, the frame itself on a normalized quota payload.
+fn claude_limit_source(message: &Value) -> &Value {
+    message
+        .get("quotaLimits")
+        .or_else(|| message.get("quota_limits"))
+        .or_else(|| message.get("rate_limit_info"))
+        .unwrap_or(message)
+}
+
+/// `rateLimitType` of a frame's quota object, the plan window it reports on.
+fn claude_frame_limit_window(message: &Value) -> Option<String> {
+    let source = claude_limit_source(message);
+    source
+        .get("rateLimitType")
+        .or_else(|| source.pointer("/raw/rateLimitType"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn claude_assistant_text(message: &Value) -> Option<String> {
