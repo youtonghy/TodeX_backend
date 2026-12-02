@@ -38,8 +38,8 @@ use super::{
 };
 use crate::{
     agent_calls::{
-        self, AgentToolCaller, CallResult, ChildPermission, RunInput, StartRefusal, TurnInput,
-        LIMITS,
+        self, AgentToolCaller, CallResult, ChildPermission, RunInput, StartRefusal, StoppedBy,
+        TurnInput, LIMITS,
     },
     agent_presets::{self, AgentPreset, AgentPresetStore},
     app_state::AppState,
@@ -56,6 +56,9 @@ const MAX_TITLE_CHARS: usize = 200;
 /// How long a call whose parent turn was stopped while it started waits for
 /// its cancelled child turn to end.
 const STOPPED_CALL_WAIT: Duration = Duration::from_secs(30);
+/// How long `agent_turn` with `interrupt` waits for the running turn it
+/// stopped to end.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Permission modes from least to most permissive. `accept-edits` (Claude
 /// Code only) lets file edits through without asking and asks for the rest,
 /// so it sits between `ask` and `auto`.
@@ -108,6 +111,8 @@ struct TurnArgs {
     reasoning_effort: Option<String>,
     #[serde(default)]
     wait_secs: Option<u64>,
+    #[serde(default)]
+    interrupt: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +149,9 @@ struct TurnCall {
     model: Option<String>,
     reasoning_effort: Option<String>,
     wait: Duration,
+    /// Stop the child's running turn first instead of failing with
+    /// CONFLICT.
+    interrupt: bool,
 }
 
 enum AgentsCall {
@@ -259,15 +267,22 @@ fn prepare_run(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
 fn prepare_turn(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
     let args: TurnArgs = parse("agent_turn", arguments)?;
     validate_text(&args.text)?;
-    let input = json!({
+    let mut input = json!({
         "conversationId": args.conversation_id,
         "model": args.model,
         "reasoningEffort": args.reasoning_effort,
         "text": approval_text(&args.text),
     });
+    if args.interrupt {
+        input["interrupt"] = json!(true);
+    }
     Ok(Prepared {
         escapes_sandbox: false,
-        summary: "continue an agent call".to_owned(),
+        summary: if args.interrupt {
+            "interrupt and redirect an agent call".to_owned()
+        } else {
+            "continue an agent call".to_owned()
+        },
         input,
         call: AgentsCall::Turn(TurnCall {
             conversation_id: args.conversation_id,
@@ -275,6 +290,7 @@ fn prepare_turn(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
             model: non_empty(args.model),
             reasoning_effort: non_empty(args.reasoning_effort),
             wait: wait_of(args.wait_secs),
+            interrupt: args.interrupt,
         }),
     })
 }
@@ -416,8 +432,10 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                 "Send a follow-up to a conversation you started with agent_run and wait for the \
                  answer. Same result, permission mode and approval handling as agent_run. Fails \
                  with CONFLICT while that conversation is still running or starting a turn (use \
-                 agent_wait first). A conversation started from a preset keeps the model and \
-                 effort the preset fixes (PRESET_LOCKED otherwise). Unavailable in Plan mode.",
+                 agent_wait first), unless interrupt is true: then its running turn is stopped \
+                 first, which is how to correct an agent heading the wrong way. A conversation \
+                 started from a preset keeps the model and effort the preset fixes \
+                 (PRESET_LOCKED otherwise). Unavailable in Plan mode.",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -425,6 +443,7 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                         "text": { "type": "string", "description": "The follow-up message." },
                         "model": { "type": "string", "description": "Model id from agents_list." },
                         "reasoningEffort": { "type": "string", "description": "One of the model's supportedReasoningEfforts." },
+                        "interrupt": { "type": "boolean", "description": "Stop the conversation's running turn and send this message instead of failing with CONFLICT (default false). Use it to correct the agent mid-task; the stopped turn's result reports status cancelled." },
                         "waitSecs": wait_secs,
                     },
                     "required": ["conversationId", "text"],
@@ -799,26 +818,68 @@ impl AgentsTools {
         self.state
             .agent_calls
             .reserve(parent_id, child_id)
-            .map_err(|refusal| match refusal {
-                StartRefusal::Limit => format!(
-                    "AGENT_CALL_LIMIT: at most {} agent calls of this conversation run at once; \
-                     wait for one with agent_wait or stop one with agent_cancel",
-                    LIMITS.max_concurrent_calls
-                ),
-                StartRefusal::Busy(turn_id) => {
-                    let child_id = child_id.unwrap_or_default();
-                    let running = match turn_id {
-                        Some(turn_id) => format!("is still running turn {turn_id}"),
-                        None => "is starting a turn for another call".to_owned(),
-                    };
-                    format!(
-                        "CONFLICT: conversation {child_id} {running}; wait for it with \
-                         agent_wait or stop it with agent_cancel"
-                    )
-                }
-            })
+            .map_err(|refusal| refusal_message(child_id, refusal))
     }
 
+    /// Stops the child's running turn (if any) and claims the child once it
+    /// is free; still CONFLICT when another call is starting a turn of it
+    /// or the turn does not stop within [`INTERRUPT_TIMEOUT`].
+    async fn interrupt(
+        &self,
+        caller: &AgentToolCaller,
+        child_id: &str,
+    ) -> Result<agent_calls::Reservation, String> {
+        let calls = &self.state.agent_calls;
+        let deadline = tokio::time::Instant::now() + INTERRUPT_TIMEOUT;
+        let mut cancelled = None::<String>;
+        loop {
+            match calls.reserve(&caller.parent.id, Some(child_id)) {
+                Err(StartRefusal::Busy(Some(turn_id)))
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    // Once cancelled, the turn is settling until its end
+                    // is seen and the child released.
+                    if cancelled.as_deref() != Some(turn_id.as_str()) {
+                        calls.note_stop(child_id, Some(&turn_id), StoppedBy::Caller);
+                        agent_calls::cancel(&self.state, caller, child_id, Some(&turn_id))
+                            .await
+                            .map_err(failure)?;
+                        cancelled = Some(turn_id);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => {
+                    return result.map_err(|refusal| refusal_message(Some(child_id), refusal))
+                }
+            }
+        }
+    }
+}
+
+/// What a refused call start tells the agent.
+fn refusal_message(child_id: Option<&str>, refusal: StartRefusal) -> String {
+    match refusal {
+        StartRefusal::Limit => format!(
+            "AGENT_CALL_LIMIT: at most {} agent calls of this conversation run at once; \
+                     wait for one with agent_wait or stop one with agent_cancel",
+            LIMITS.max_concurrent_calls
+        ),
+        StartRefusal::Busy(turn_id) => {
+            let child_id = child_id.unwrap_or_default();
+            let running = match turn_id {
+                Some(turn_id) => format!("is still running turn {turn_id}"),
+                None => "is starting a turn for another call".to_owned(),
+            };
+            format!(
+                "CONFLICT: conversation {child_id} {running}; wait for it with \
+                         agent_wait, stop it with agent_cancel, or redirect it with \
+                         agent_turn and interrupt: true"
+            )
+        }
+    }
+}
+
+impl AgentsTools {
     /// The result of a started call: waited for up to `wait`, or, when the
     /// parent's turn was stopped while the call started (its child turn is
     /// cancelled then), until that cancellation settles.
@@ -993,7 +1054,11 @@ impl AgentsTools {
         let child = self.child(&caller, &call.conversation_id).await?;
         // Claims the child until the turn is tracked: a second agent_turn
         // of it meanwhile gets CONFLICT.
-        let reservation = self.reserve(&caller.parent.id, Some(&child.id))?;
+        let reservation = if call.interrupt {
+            self.interrupt(&caller, &child.id).await?
+        } else {
+            self.reserve(&caller.parent.id, Some(&child.id))?
+        };
         let turn = self.turn_input(
             &caller,
             child.provider,
@@ -1037,12 +1102,17 @@ impl AgentsTools {
         let running = self.state.conversations.active_turn_id(&child.id);
         let target = turn_id.map(ToOwned::to_owned).or(running.clone());
         let cancelled = match &target {
-            Some(target) if running.as_deref() == Some(target.as_str()) => matches!(
-                agent_calls::cancel(&self.state, &caller, &child.id, Some(target))
-                    .await
-                    .map_err(failure)?,
-                CancelOutcome::Signalled
-            ),
+            Some(target) if running.as_deref() == Some(target.as_str()) => {
+                self.state
+                    .agent_calls
+                    .note_stop(&child.id, Some(target), StoppedBy::Caller);
+                matches!(
+                    agent_calls::cancel(&self.state, &caller, &child.id, Some(target))
+                        .await
+                        .map_err(failure)?,
+                    CancelOutcome::Signalled
+                )
+            }
             _ => false,
         };
         Ok(json!({
@@ -1658,8 +1728,12 @@ mod tests {
         )
         .await);
         assert_eq!(waited["status"], "cancelled", "{waited}");
+        // Stopped by the calling agent itself: nothing to tell it.
+        assert_eq!(waited["stoppedBy"], "caller", "{waited}");
+        assert!(waited.get("note").is_none(), "{waited}");
         let events = wait_for_events(state, &harness.parent, "agent.call.cancelled", 1).await;
         assert_eq!(events.last().unwrap().1["status"], "cancelled");
+        assert_eq!(events.last().unwrap().1["stoppedBy"], "caller");
         // Nothing left to stop.
         let again = ok(&call(
             &client,
@@ -1668,6 +1742,82 @@ mod tests {
         )
         .await);
         assert_eq!(again["cancelled"], false);
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_the_user_stops_tells_the_caller_not_to_retry() {
+        let harness = harness().await;
+        let state = &harness.state;
+        let client = connect(state, &harness.parent).await;
+        let run = ok(&call(
+            &client,
+            "agent_run",
+            json!({ "agent": "antigravity", "text": "HANG", "waitSecs": 1 }),
+        )
+        .await);
+        assert_eq!(run["status"], "running", "{run}");
+        let child_id = run["conversationId"].as_str().unwrap().to_owned();
+        // The user's stop button cancels the child's conversation directly.
+        let owner = state.conversations.get(&child_id).await.unwrap().owner_id;
+        state
+            .conversations
+            .cancel_owned(&owner, &child_id, None)
+            .await
+            .unwrap();
+        let waited = ok(&call(
+            &client,
+            "agent_wait",
+            json!({ "conversationId": child_id, "waitSecs": 60 }),
+        )
+        .await);
+        assert_eq!(waited["status"], "cancelled", "{waited}");
+        assert_eq!(waited["stoppedBy"], "user", "{waited}");
+        assert!(
+            waited["note"].as_str().unwrap().contains("user stopped"),
+            "{waited}"
+        );
+        let events = wait_for_events(state, &harness.parent, "agent.call.cancelled", 1).await;
+        assert_eq!(events.last().unwrap().1["stoppedBy"], "user");
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_interrupting_turn_stops_the_running_one_and_redirects_the_child() {
+        let harness = harness().await;
+        let state = &harness.state;
+        let client = connect(state, &harness.parent).await;
+        let run = ok(&call(
+            &client,
+            "agent_run",
+            json!({ "agent": "antigravity", "text": "HANG", "waitSecs": 1 }),
+        )
+        .await);
+        assert_eq!(run["status"], "running", "{run}");
+        let child_id = run["conversationId"].as_str().unwrap().to_owned();
+        let turn = ok(&call(
+            &client,
+            "agent_turn",
+            json!({ "conversationId": child_id, "text": "hello", "interrupt": true, "waitSecs": 60 }),
+        )
+        .await);
+        assert_eq!(turn["status"], "completed", "{turn}");
+        assert_ne!(turn["turnId"], run["turnId"]);
+        let events = wait_for_events(state, &harness.parent, "agent.call.cancelled", 1).await;
+        let (_, cancelled) = events
+            .iter()
+            .find(|(event_type, _)| event_type == "agent.call.cancelled")
+            .unwrap();
+        assert_eq!(cancelled["childTurnId"], run["turnId"]);
+        assert_eq!(cancelled["stoppedBy"], "caller");
+        // An idle child needs nothing stopped.
+        let again = ok(&call(
+            &client,
+            "agent_turn",
+            json!({ "conversationId": child_id, "text": "hello", "interrupt": true, "waitSecs": 60 }),
+        )
+        .await);
+        assert_eq!(again["status"], "completed", "{again}");
         client.cancel().await.unwrap();
     }
 
@@ -2003,7 +2153,8 @@ mod tests {
             .cancel_owned("local", &parent, None)
             .await
             .unwrap();
-        wait_for_events(state, &parent, "agent.call.cancelled", 1).await;
+        let events = wait_for_events(state, &parent, "agent.call.cancelled", 1).await;
+        assert_eq!(events.last().unwrap().1["stoppedBy"], "parent");
         for _ in 0..200 {
             if state.conversations.active_turn_id(&child_id).is_none() {
                 break;

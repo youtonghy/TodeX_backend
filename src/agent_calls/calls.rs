@@ -129,6 +129,23 @@ impl CallStatus {
     }
 }
 
+/// Who stopped a cancelled call: the user (in the child's conversation or
+/// with a client's stop button), the calling agent (`agent_cancel`, or
+/// `agent_turn` with `interrupt`), or the parent's own turn ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StoppedBy {
+    User,
+    Caller,
+    Parent,
+}
+
+/// What a call's result tells the calling agent about a call the user
+/// stopped, so it does not just run it again.
+pub(crate) const USER_STOPPED_NOTE: &str = "The user stopped this agent call. Do not run it \
+     again unchanged: end your turn and wait for the user's instructions, unless they \
+     already told you how to go on.";
+
 /// Why a call failed: `{ code?, message }`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct CallError {
@@ -170,17 +187,26 @@ pub(crate) struct CallResult {
     pub status: CallStatus,
     pub output: String,
     pub error: Option<CallError>,
+    /// Set when the call was cancelled.
+    pub stopped_by: Option<StoppedBy>,
 }
 
 impl CallResult {
     pub(crate) fn to_json(&self) -> Value {
-        json!({
+        let mut result = json!({
             "conversationId": self.conversation_id,
             "turnId": self.turn_id,
             "status": self.status.reported(),
             "output": self.output,
             "error": self.error,
-        })
+        });
+        if let Some(stopped_by) = self.stopped_by {
+            result["stoppedBy"] = json!(stopped_by);
+            if stopped_by == StoppedBy::User {
+                result["note"] = json!(USER_STOPPED_NOTE);
+            }
+        }
+        result
     }
 }
 
@@ -190,6 +216,9 @@ struct TurnState {
     output: String,
     truncated: bool,
     error: Option<CallError>,
+    /// Who asked the running turn to stop (the first to ask); once it
+    /// ended, who stopped it if it was cancelled.
+    stopped_by: Option<StoppedBy>,
 }
 
 impl TurnState {
@@ -505,6 +534,7 @@ impl AgentCalls {
             output: String::new(),
             truncated: false,
             error: None,
+            stopped_by: None,
         });
         let turn = Arc::new(CallTurn {
             turn_id: turn_id.clone(),
@@ -535,6 +565,9 @@ impl AgentCalls {
             })
         };
         drop(reservation);
+        if stopped {
+            self.inner.mark_stopped(&turn, StoppedBy::Parent);
+        }
         // A private conversation's calls leave no record on disk; a restart
         // forgets both conversations anyway.
         if !parent.ephemeral && !child.ephemeral {
@@ -622,7 +655,25 @@ impl AgentCalls {
             status: snapshot.status,
             output: snapshot.output,
             error: snapshot.error,
+            stopped_by: snapshot.stopped_by,
         })
+    }
+
+    /// Notes that `by` is about to stop the child's agent-call turn
+    /// (`turn_id`, else the running one), so its cancellation is reported
+    /// as theirs. Without a note, a cancelled call counts as stopped by
+    /// the user.
+    pub(crate) fn note_stop(&self, child_id: &str, turn_id: Option<&str>, by: StoppedBy) {
+        let turn = {
+            let state = self.inner.lock();
+            state
+                .children
+                .get(child_id)
+                .and_then(|child| child.turn.clone())
+        };
+        if let Some(turn) = turn.filter(|turn| turn_id.is_none_or(|id| id == turn.turn_id)) {
+            self.inner.mark_stopped(&turn, by);
+        }
     }
 }
 
@@ -726,9 +777,14 @@ impl Inner {
         // Taken with the status change, so the event reports exactly what
         // waiters see once the turn ended.
         let mut output = String::new();
+        let mut stopped_by = None;
         turn.state.send_modify(|state| {
             state.status = status;
             state.error = error.clone();
+            // A stop nobody announced came from the user.
+            state.stopped_by = (status == CallStatus::Cancelled)
+                .then(|| state.stopped_by.unwrap_or(StoppedBy::User));
+            stopped_by = state.stopped_by;
             output = bounded(&state.output, MAX_EVENT_OUTPUT_BYTES);
         });
         // Stopped by a daemon shutdown: left listed, so the next start
@@ -754,6 +810,9 @@ impl Inner {
         };
         if status == CallStatus::Completed || !output.is_empty() {
             payload["output"] = json!(output);
+        }
+        if let Some(stopped_by) = stopped_by {
+            payload["stoppedBy"] = json!(stopped_by);
         }
         if let (Some(error), CallStatus::Failed | CallStatus::Interrupted) = (&error, status) {
             payload["error"] = json!(error);
@@ -844,6 +903,16 @@ impl Inner {
         ends_turn(event, Some(&turn.turn_id))
     }
 
+    /// Records who stops a running turn, unless someone already did.
+    fn mark_stopped(&self, turn: &CallTurn, by: StoppedBy) {
+        turn.state.send_if_modified(|state| {
+            if state.status.is_running() && state.stopped_by.is_none() {
+                state.stopped_by = Some(by);
+            }
+            false
+        });
+    }
+
     /// Moves a running turn to `status`; whether it changed.
     fn set_running_status(&self, turn: &CallTurn, status: CallStatus) -> bool {
         turn.state.send_if_modified(|state| {
@@ -927,9 +996,10 @@ impl Inner {
                 .filter(|(_, child)| child.parent_id == parent_id)
                 .filter_map(|(id, child)| {
                     let turn = child.turn.as_ref()?;
-                    turn.status()
-                        .is_running()
-                        .then(|| (id.clone(), child.owner_id.clone(), turn.turn_id.clone()))
+                    turn.status().is_running().then(|| {
+                        self.mark_stopped(turn, StoppedBy::Parent);
+                        (id.clone(), child.owner_id.clone(), turn.turn_id.clone())
+                    })
                 })
                 .collect::<Vec<_>>()
         };
@@ -1088,6 +1158,7 @@ mod tests {
             output: String::new(),
             truncated: false,
             error: None,
+            stopped_by: None,
         };
         state.push_output(&"é".repeat(MAX_OUTPUT_BYTES));
         assert!(state.truncated);
@@ -1105,6 +1176,7 @@ mod tests {
             output: "PONG".to_owned(),
             truncated: false,
             error: None,
+            stopped_by: None,
         });
         let turn = Arc::new(CallTurn {
             turn_id: "turn".to_owned(),
