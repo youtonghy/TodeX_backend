@@ -3675,7 +3675,49 @@ fn pi_completed_message_events(
         }
         events.push(("message.completed", payload));
     }
+    if let Some(notice) = pi_output_limit_notice(message) {
+        events.push(("provider.event", notice));
+    }
     events
+}
+
+/// The warning clients show when a reply stopped at the model's output token
+/// limit (`stopReason` `length`). Pi ends the turn there without saying so,
+/// often mid-thought, so the turn would otherwise look like it just stopped.
+fn pi_output_limit_notice(message: &Value) -> Option<Value> {
+    let message = message.get("message")?;
+    if message.get("role").and_then(Value::as_str) != Some("assistant")
+        || message.get("stopReason").and_then(Value::as_str) != Some("length")
+    {
+        return None;
+    }
+    let limit = message
+        .pointer("/usage/output")
+        .and_then(Value::as_u64)
+        .map(|tokens| format!(" ({tokens} tokens)"))
+        .unwrap_or_default();
+    let model = [message.get("provider"), message.get("model")]
+        .into_iter()
+        .map(|part| part.and_then(Value::as_str).unwrap_or(""))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let model = if model.is_empty() {
+        "this model".to_owned()
+    } else {
+        model
+    };
+    Some(json!({
+        "provider": "pi",
+        "providerMethod": "provider_warning",
+        "metadata": {
+            "kind": "warning",
+            "reason": format!(
+                "The reply hit the model's output limit{limit} and was cut off. Raise maxTokens for {model} in the Pi provider settings, or lower the reasoning effort."
+            ),
+        },
+        "nativeMethod": "message_end",
+    }))
 }
 
 fn pi_message_id(message: &Value) -> Option<String> {
@@ -3744,6 +3786,21 @@ mod tests {
         assert_eq!(events[1].1["block"]["supersedes"], json!(streamed));
         let events = pi_completed_message_events(&tool_message, "turn-local", 3, &[]);
         assert!(events[1].1["block"].get("supersedes").is_none());
+        assert!(events.iter().all(|(kind, _)| *kind != "provider.event"));
+    }
+
+    #[test]
+    fn a_reply_cut_off_at_the_output_limit_adds_a_warning() {
+        let message = json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "length", "provider": "retoo", "model": "auto", "content": [{ "type": "thinking", "thinking": "…" }], "usage": { "input": 822, "output": 16384 } } });
+        let events = pi_completed_message_events(&message, "turn-local", 1, &[]);
+        let (kind, notice) = events.last().unwrap();
+        assert_eq!(*kind, "provider.event");
+        assert_eq!(notice["providerMethod"], "provider_warning");
+        let reason = notice["metadata"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("(16384 tokens)") && reason.contains("retoo/auto"),
+            "{reason}"
+        );
     }
 
     #[test]
