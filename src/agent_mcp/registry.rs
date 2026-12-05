@@ -58,9 +58,28 @@ pub(super) fn mcp_route<H>(state: &AppState, route: &str, handler: H) -> Router<
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
 {
+    mcp_route_with(
+        state,
+        route,
+        handler,
+        Arc::new(LocalSessionManager::default()),
+    )
+}
+
+/// [`mcp_route`] with its own session manager (tests shorten the idle
+/// timeout and drop sessions).
+pub(super) fn mcp_route_with<H>(
+    state: &AppState,
+    route: &str,
+    handler: H,
+    sessions: Arc<LocalSessionManager>,
+) -> Router<AppState>
+where
+    H: ServerHandler + Clone + Send + Sync + 'static,
+{
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
-        Arc::new(LocalSessionManager::default()),
+        sessions,
         StreamableHttpServerConfig::default(),
     );
     Router::new()

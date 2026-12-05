@@ -14,7 +14,10 @@
 //! refuses them. The global agent scope from `agent-calling.json` bounds
 //! which agents and models may be called.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::Router;
 use rmcp::{
@@ -65,11 +68,14 @@ const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
 const MODE_ORDER: [&str; 4] = ["ask", "accept-edits", "auto", "full-access"];
 
 pub(super) fn routes(state: &AppState) -> Router<AppState> {
-    let tools = AgentsTools {
+    registry::mcp_route(state, ROUTE, tools(state))
+}
+
+fn tools(state: &AppState) -> AgentsTools {
+    AgentsTools {
         state: state.clone(),
         registry: Arc::new(registry_of_tools()),
-    };
-    registry::mcp_route(state, ROUTE, tools)
+    }
 }
 
 #[derive(Clone)]
@@ -980,6 +986,9 @@ impl AgentsTools {
     }
 
     async fn run_call(&self, invocation: &Invocation<'_>, call: RunCall) -> Result<Value, String> {
+        // Starting the child counts against `waitSecs`, so the call answers
+        // before the provider's tool timeout.
+        let began = Instant::now();
         let caller = self.caller(invocation).await?;
         let (preset, agent, model, reasoning_effort) = match &call.preset {
             Some(name) => {
@@ -1041,7 +1050,8 @@ impl AgentsTools {
                 Some(&title),
             )
             .await;
-        self.result_of(invocation, &child_id, &turn_id, stopped, call.wait)
+        let wait = call.wait.saturating_sub(began.elapsed());
+        self.result_of(invocation, &child_id, &turn_id, stopped, wait)
             .await
     }
 
@@ -1050,6 +1060,8 @@ impl AgentsTools {
         invocation: &Invocation<'_>,
         call: TurnCall,
     ) -> Result<Value, String> {
+        // As in `run_call`: interrupting and starting count against the wait.
+        let began = Instant::now();
         let caller = self.caller(invocation).await?;
         let child = self.child(&caller, &call.conversation_id).await?;
         // Claims the child until the turn is tracked: a second agent_turn
@@ -1075,7 +1087,8 @@ impl AgentsTools {
             .agent_calls
             .track(reservation, &caller.parent, started, &call.text, None)
             .await;
-        self.result_of(invocation, &child.id, &turn_id, stopped, call.wait)
+        let wait = call.wait.saturating_sub(began.elapsed());
+        self.result_of(invocation, &child.id, &turn_id, stopped, wait)
             .await
     }
 
@@ -1222,10 +1235,25 @@ mod tests {
     /// An MCP client of `conversation_id`'s token through the stdio bridge,
     /// against the real router on a loopback port.
     async fn connect(state: &AppState, conversation_id: &str) -> Client {
+        connect_to(
+            state,
+            conversation_id,
+            crate::server::loopback_test_router(state.clone()),
+            rmcp::model::ClientConfig::default(),
+        )
+        .await
+    }
+
+    /// [`connect`] to `app`, initializing with `client_config`.
+    async fn connect_to(
+        state: &AppState,
+        conversation_id: &str,
+        app: axum::Router,
+        client_config: rmcp::model::ClientConfig,
+    ) -> Client {
         use rmcp::ServiceExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = crate::server::loopback_test_router(state.clone());
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -1242,10 +1270,7 @@ mod tests {
             let _ = super::super::bridge::proxy(&url, &token, bridge_read, bridge_write).await;
         });
         let (read, write) = tokio::io::split(client_side);
-        rmcp::model::ClientConfig::default()
-            .serve((read, write))
-            .await
-            .unwrap()
+        client_config.serve((read, write)).await.unwrap()
     }
 
     async fn call(client: &Client, name: &'static str, arguments: Value) -> CallToolResult {
@@ -1670,6 +1695,95 @@ mod tests {
         assert_eq!(waited["output"], "Hi there");
         wait_for_events(state, &harness.parent, "agent.call.completed", 1).await;
         assert!(!harness.root.join("data/agent-calls.json").exists());
+        client.cancel().await.unwrap();
+    }
+
+    /// The agents route on its own session manager, with sessions idle for
+    /// `keep_alive` closed, and a client of the parent on a session-based
+    /// protocol version, as the agent CLIs use.
+    async fn connect_with_sessions(
+        harness: &Harness,
+        keep_alive: Duration,
+    ) -> (
+        Client,
+        Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+    ) {
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        let state = &harness.state;
+        let mut sessions = LocalSessionManager::default();
+        sessions.session_config.keep_alive = Some(keep_alive);
+        let sessions = Arc::new(sessions);
+        let app = registry::mcp_route_with(state, ROUTE, tools(state), sessions.clone())
+            .with_state(state.clone())
+            .layer(axum::extract::connect_info::MockConnectInfo(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+            ));
+        let client_config = rmcp::model::ClientConfig::default()
+            .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25);
+        let client = connect_to(state, &harness.parent, app, client_config).await;
+        (client, sessions)
+    }
+
+    /// A call that keeps its session busy longer than the idle timeout:
+    /// the session stays up and the answer reaches the client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_outlasting_the_session_idle_timeout_still_answers() {
+        let harness = harness().await;
+        let (client, _sessions) = connect_with_sessions(&harness, Duration::from_secs(1)).await;
+        let run = tokio::time::timeout(
+            Duration::from_secs(30),
+            call(
+                &client,
+                "agent_run",
+                json!({ "agent": "antigravity", "text": "SLOW 3", "waitSecs": 60 }),
+            ),
+        )
+        .await
+        .expect("the call outlasting the idle timeout never answered");
+        let run = ok(&run);
+        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(run["output"], "Hi there");
+        // The idle session still closes, and the bridge starts a new one.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let listed = client.list_tools(None).await.unwrap();
+        assert!(!listed.tools.is_empty());
+        client.cancel().await.unwrap();
+    }
+
+    /// A call whose session the daemon drops while it waits gets an error
+    /// instead of waiting for the provider's tool timeout; the called agent
+    /// keeps running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_whose_session_is_dropped_gets_an_error() {
+        use rmcp::transport::streamable_http_server::session::SessionManager;
+        let harness = harness().await;
+        let (client, sessions) = connect_with_sessions(&harness, Duration::from_secs(300)).await;
+        let pending = tokio::spawn({
+            let client = client.peer().clone();
+            async move {
+                let Value::Object(arguments) =
+                    json!({ "agent": "antigravity", "text": "SLOW 3", "waitSecs": 60 })
+                else {
+                    unreachable!()
+                };
+                client
+                    .call_tool(CallToolRequestParams::new("agent_run").with_arguments(arguments))
+                    .await
+            }
+        });
+        wait_for_events(&harness.state, &harness.parent, "agent.call.started", 1).await;
+        let ids: Vec<_> = sessions.sessions.read().await.keys().cloned().collect();
+        for id in ids {
+            sessions.close_session(&id).await.unwrap();
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(20), pending)
+            .await
+            .expect("the call whose session was dropped never answered")
+            .unwrap();
+        let error = outcome.expect_err("a dropped session cannot deliver the result");
+        assert!(error.to_string().contains("closed"), "{error}");
+        // The child finishes on its own, and its result reaches the parent.
+        wait_for_events(&harness.state, &harness.parent, "agent.call.completed", 1).await;
         client.cancel().await.unwrap();
     }
 

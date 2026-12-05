@@ -1724,7 +1724,7 @@ Computer Use 由 daemon 在**自己所在的主机**上执行（`src/computer`�
 
 “Agent 调用”的 MCP 入口：在 TodeX 中运行的 Agent 调用另一个 TodeX Agent（例如 Claude Code 把一项子任务交给 Codex）。与外部 API（CLI 入口，见 [外部 API（API Key）](#外部-apiapi-key)）共用同一调用层和 `agent-calling.json` 中的全局范围（允许的 Agent 与模型）。
 
-- 注入：`agent-calling.json` 的 `mcp.enabled` 为 `true` 且全局范围至少允许一个 Agent（即 `GET /v2/agent-calling` 的 `mcp.injected`）时，与 `todex_ssh` 一样注入名为 `todex_agents` 的服务器（端点 `/internal/agent-mcp/agents`，同样的回环 + 会话令牌守卫；Claude Code 的 `--allowedTools` 带 `mcp__todex_agents`；Pi 经同一扩展加载）。Provider 的单次工具超时为 1500 秒（ask 模式审批最多 300 秒 + 最长等待 1200 秒）。以下会话不注入：API key 会话（与其他 TodeX MCP 服务器相同）以及 Agent 调用产生的子会话（只允许一层调用）；它们即使拿到令牌调用，也返回 `UNAUTHORIZED`。关闭开关后，已注入的服务器在每次调用时检查设置并返回 `AGENT_CALLING_DISABLED`。
+- 注入：`agent-calling.json` 的 `mcp.enabled` 为 `true` 且全局范围至少允许一个 Agent（即 `GET /v2/agent-calling` 的 `mcp.injected`）时，与 `todex_ssh` 一样注入名为 `todex_agents` 的服务器（端点 `/internal/agent-mcp/agents`，同样的回环 + 会话令牌守卫；Claude Code 的 `--allowedTools` 带 `mcp__todex_agents`；Pi 经同一扩展加载）。Provider 的单次工具超时为 1560 秒（ask 模式审批最多 300 秒 + 最长等待 1200 秒 + 60 秒余量）；启动子会话的耗时计入 `waitSecs`，所以 daemon 总在 Provider 放弃之前答复。等待期间 MCP 会话不会因空闲被回收；会话若中途丢失，在途调用会收到传输错误而不是一直等到 Provider 超时，子会话照常运行，可用 `agent_wait` 取结果。以下会话不注入：API key 会话（与其他 TodeX MCP 服务器相同）以及 Agent 调用产生的子会话（只允许一层调用）；它们即使拿到令牌调用，也返回 `UNAUTHORIZED`。关闭开关后，已注入的服务器在每次调用时检查设置并返回 `AGENT_CALLING_DISABLED`。
 - 工具（字段与 `/api/v1` 对应）：
 
 | 工具 | 对应 `/api/v1` | 输入 | 有副作用 |

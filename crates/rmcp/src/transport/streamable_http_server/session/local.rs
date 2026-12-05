@@ -485,6 +485,12 @@ impl LocalSessionWorker {
             self.unregister_resource(&resource);
         }
     }
+    /// Whether a client request is still waiting for its response.
+    fn answering_requests(&self) -> bool {
+        self.resource_router
+            .keys()
+            .any(|key| matches!(key, ResourceKey::McpRequestId(_)))
+    }
     fn evict_expired_channels(&mut self) {
         let ttl = self.session_config.completed_cache_ttl;
         self.tx_router
@@ -1106,7 +1112,14 @@ impl Worker for LocalSessionWorker {
         let keep_alive = self.session_config.keep_alive.unwrap_or(Duration::MAX);
         loop {
             self.evict_expired_channels();
-            let keep_alive_timeout = tokio::time::sleep(keep_alive);
+            // TodeX patch: a session still owing a response is not idle, however
+            // long the handler takes; the timer runs again once it answers.
+            let idle_limit = if self.answering_requests() {
+                Duration::MAX
+            } else {
+                keep_alive
+            };
+            let keep_alive_timeout = tokio::time::sleep(idle_limit);
             let event = tokio::select! {
                 event = self.event_rx.recv() => {
                     if let Some(event) = event {

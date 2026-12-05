@@ -606,6 +606,9 @@ impl<C: StreamableHttpClient> SseStreamReconnect for StreamableHttpClientReconne
             StreamableHttpError::ServerDoesNotSupportSse
             | StreamableHttpError::AuthRequired(_)
             | StreamableHttpError::InsufficientScope(_) => ReconnectErrorDisposition::Terminate,
+            // TodeX patch: a session the server dropped never comes back;
+            // ending the stream answers its pending request with an error.
+            StreamableHttpError::SessionExpired => ReconnectErrorDisposition::Terminate,
             _ => ReconnectErrorDisposition::Retry,
         }
     }

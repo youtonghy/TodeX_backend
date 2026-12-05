@@ -97,10 +97,11 @@ pub(crate) const ALL_SERVERS: [(&str, &str, u64); 3] = [
     ),
     (AGENTS_SERVER, AGENTS_ROUTE, AGENTS_TOOL_TIMEOUT_SECONDS),
 ];
-/// An agent call may wait for an approval (ask mode) and then for the
-/// called agent's turn for up to the longest wait.
+/// An agent call may wait for an approval (ask mode) and then, starting the
+/// called agent included, for up to the longest wait; the margin covers the
+/// handler and the bridge, so the daemon answers before the provider gives up.
 const AGENTS_TOOL_TIMEOUT_SECONDS: u64 =
-    authorizer::CONFIRM_TIMEOUT.as_secs() + crate::agent_calls::LIMITS.max_wait_secs;
+    authorizer::CONFIRM_TIMEOUT.as_secs() + crate::agent_calls::LIMITS.max_wait_secs + 60;
 /// JSON array of TodeX MCP bridge servers passed to `todex-pi-mcp.mjs` in the
 /// `pi` process environment (deleted from `process.env` at extension startup).
 pub(crate) const PI_SERVERS_ENV: &str = "TODEX_AGENT_MCP_PI_SERVERS";
@@ -672,7 +673,7 @@ pub(crate) mod tests {
         assert_eq!(launch.servers.len(), 1);
         let server = &launch.servers[0];
         assert_eq!(server.name, AGENTS_SERVER);
-        assert_eq!(server.tool_timeout_seconds, 1500);
+        assert_eq!(server.tool_timeout_seconds, 1560);
         assert_eq!(
             server.env[0].1,
             "http://127.0.0.1:7345/internal/agent-mcp/agents"
