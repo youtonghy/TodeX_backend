@@ -24,7 +24,9 @@ use crate::provider::types::{ProviderModelDescriptor, ProviderSnapshot};
 use crate::provider::{CancelOutcome, ConversationPrompt, PermissionDecision, PromptSkillRef};
 
 pub(crate) use caller::{AgentToolCaller, ApiKeyCaller, Caller};
-pub(crate) use calls::{AgentCalls, CallResult, Reservation, StartRefusal, StoppedBy};
+pub(crate) use calls::{
+    AgentCalls, CallResult, CallStatus, Reservation, StartRefusal, StoppedBy, TurnSnapshot,
+};
 #[cfg(all(test, unix))]
 pub(crate) use events::tap_projection;
 pub(crate) use events::{assistant_text, ends_turn, EventPump, TurnEvents};

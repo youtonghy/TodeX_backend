@@ -402,6 +402,40 @@ impl ConversationSupervisor {
         Ok(FollowUpAddOutcome::Queued)
     }
 
+    /// Queues a prompt TodeX writes itself (the end of a background agent
+    /// call), as [`Self::queue_add_owned`] does a client's: started at once
+    /// when the conversation is idle, else after what is queued. It runs
+    /// with the settings of the conversation's last request (model,
+    /// reasoning effort, permission and work mode), or the provider
+    /// defaults when those no longer validate.
+    pub(crate) async fn queue_notice_owned(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+        item_id: &str,
+        text: String,
+    ) -> Result<FollowUpAddOutcome, AppError> {
+        let manifest = self.get_owned(owner_id, conversation_id).await?;
+        let settings = self.warm_settings(&manifest).await?;
+        let prompt = ConversationPrompt {
+            permission_mode: settings.permission_mode,
+            work_mode: settings.work_mode,
+            client_request_id: None,
+            text,
+            model: settings.model,
+            reasoning_effort: settings.reasoning_effort,
+            skills: Vec::new(),
+            content: Vec::new(),
+            permission_profile: settings.permission_profile,
+            sandbox_mode: settings.sandbox_mode,
+            approval_policy: settings.approval_policy,
+            after_plan: None,
+            replan: None,
+        };
+        self.queue_add_owned(owner_id, conversation_id, item_id, prompt, false, false)
+            .await
+    }
+
     pub async fn queue_remove_owned(
         &self,
         owner_id: &str,

@@ -17,6 +17,14 @@
 //! parent's turn being stopped meanwhile, so that call's child turn is
 //! cancelled as soon as it exists.
 //!
+//! A turn started in the background (`background: true`) wakes its parent
+//! when it ends: a notice with its result joins the parent's follow-up
+//! queue ([`ConversationSupervisor::queue_notice_owned`]), so it starts a
+//! turn right away when the parent is idle, or after the running one. A
+//! result the caller already got from a tool (`agent_wait`, or the starting
+//! call itself) is not announced again, and a notice still queued then is
+//! withdrawn. Ends the parent caused (its own turn stopped) wake nobody.
+//!
 //! Lifecycle: a parent turn that is cancelled or interrupted cancels its
 //! running children; a deleted parent takes its children with it (running
 //! ones are cancelled first); running calls are listed in
@@ -75,6 +83,10 @@ const RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// `error.code` of a call whose turn ended without its end reaching the
 /// monitor.
 const TURN_END_UNOBSERVED: &str = "TURN_END_UNOBSERVED";
+/// Prefix of the follow-up queue item (and so the `clientRequestId` of the
+/// parent's user message) that tells the parent a background call ended;
+/// the child turn id follows.
+const NOTICE_ID_PREFIX: &str = "agent-call-";
 
 /// The state of one agent-call turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -121,7 +133,7 @@ impl CallStatus {
 
     /// The status a tool result reports: waiting for a permission is still
     /// running.
-    fn reported(self) -> &'static str {
+    pub(crate) fn reported(self) -> &'static str {
         match self {
             Self::WaitingPermission => Self::Running.as_str(),
             other => other.as_str(),
@@ -192,6 +204,11 @@ pub(crate) struct CallResult {
 }
 
 impl CallResult {
+    /// The turn ended: the caller has its result.
+    pub(crate) fn is_final(&self) -> bool {
+        !self.status.is_running()
+    }
+
     pub(crate) fn to_json(&self) -> Value {
         let mut result = json!({
             "conversationId": self.conversation_id,
@@ -237,24 +254,64 @@ impl TurnState {
     }
 }
 
+/// Whether the end of a background turn still has to reach its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    /// Not told yet.
+    Pending,
+    /// Its notice is being queued in the parent.
+    Queuing,
+    /// Its notice is queued in the parent (or already ran there).
+    Queued,
+    /// Nothing to tell: not a background turn, the parent caused the end,
+    /// or the caller got the result from a tool.
+    Done,
+}
+
 /// One child turn an agent call started.
 struct CallTurn {
     turn_id: String,
     state: watch::Sender<TurnState>,
     started: Instant,
+    started_at: Timestamp,
+    /// Started with `background`: its end wakes the parent.
+    background: bool,
+    wake: Mutex<Wake>,
 }
 
 impl CallTurn {
     fn status(&self) -> CallStatus {
         self.state.borrow().status
     }
+
+    fn wake(&self) -> std::sync::MutexGuard<'_, Wake> {
+        self.wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 struct ChildCall {
     parent_id: String,
     owner_id: String,
+    /// The title `agent_run` gave the child (its manifest may only hold it
+    /// encrypted).
+    title: Option<String>,
     /// The latest turn an agent call started.
     turn: Option<Arc<CallTurn>>,
+}
+
+/// What `agent_status` shows of a child's latest agent-call turn.
+#[derive(Clone, Debug)]
+pub(crate) struct TurnSnapshot {
+    pub turn_id: String,
+    pub status: CallStatus,
+    pub output: String,
+    pub error: Option<CallError>,
+    pub stopped_by: Option<StoppedBy>,
+    pub background: bool,
+    pub started_at: Timestamp,
+    pub title: Option<String>,
 }
 
 /// A call being started (see [`Reservation`]).
@@ -521,6 +578,7 @@ impl AgentCalls {
         started: StartedTurn<LiveTap>,
         text: &str,
         title: Option<&str>,
+        background: bool,
     ) -> bool {
         let StartedTurn {
             manifest: child,
@@ -536,20 +594,34 @@ impl AgentCalls {
             error: None,
             stopped_by: None,
         });
+        let started_at = Timestamp::now();
         let turn = Arc::new(CallTurn {
             turn_id: turn_id.clone(),
             state,
             started: Instant::now(),
+            started_at,
+            background,
+            wake: Mutex::new(if background {
+                Wake::Pending
+            } else {
+                Wake::Done
+            }),
         });
-        let started_at = Timestamp::now();
         let stopped = {
             let mut state = self.inner.lock();
             let starting = state.starting.remove(&reservation.id);
+            let title = title.map(ToOwned::to_owned).or_else(|| {
+                state
+                    .children
+                    .get(&child.id)
+                    .and_then(|known| known.title.clone())
+            });
             state.children.insert(
                 child.id.clone(),
                 ChildCall {
                     parent_id: parent.id.clone(),
                     owner_id: child.owner_id.clone(),
+                    title,
                     turn: Some(turn.clone()),
                 },
             );
@@ -589,6 +661,9 @@ impl AgentCalls {
             "status": CallStatus::Running.as_str(),
             "startedAt": started_at,
         });
+        if background {
+            payload["background"] = json!(true);
+        }
         let preset = child.agent_preset.as_ref();
         for (field, value) in [
             ("model", model.as_deref()),
@@ -608,7 +683,12 @@ impl AgentCalls {
             let inner = self.inner.clone();
             let parent_id = parent.id.clone();
             let child_id = child.id.clone();
-            tokio::spawn(async move { inner.monitor(parent_id, child_id, turn, events).await });
+            let owner_id = child.owner_id.clone();
+            tokio::spawn(async move {
+                inner
+                    .monitor(parent_id, owner_id, child_id, turn, events)
+                    .await
+            });
         }
         if stopped {
             if let Err(error) = self
@@ -675,6 +755,39 @@ impl AgentCalls {
             self.inner.mark_stopped(&turn, by);
         }
     }
+
+    /// The caller got the end of the child's `turn_id` in a tool result:
+    /// a background turn's notice is not sent, or withdrawn while queued.
+    pub(crate) async fn delivered(&self, child_id: &str, turn_id: &str) {
+        let Some((turn, parent_id, owner_id)) = self.inner.call_turn(child_id, turn_id) else {
+            return;
+        };
+        let previous = std::mem::replace(&mut *turn.wake(), Wake::Done);
+        // `Queuing`: the monitor withdraws it itself once it is queued.
+        if previous == Wake::Queued {
+            self.inner
+                .withdraw_notice(&owner_id, &parent_id, &turn.turn_id)
+                .await;
+        }
+    }
+
+    /// The child's latest agent-call turn, if this daemon started one.
+    pub(crate) fn latest(&self, child_id: &str) -> Option<TurnSnapshot> {
+        let state = self.inner.lock();
+        let child = state.children.get(child_id)?;
+        let turn = child.turn.as_ref()?;
+        let current = turn.state.borrow();
+        Some(TurnSnapshot {
+            turn_id: turn.turn_id.clone(),
+            status: current.status,
+            output: current.output.clone(),
+            error: current.error.clone(),
+            stopped_by: current.stopped_by,
+            background: turn.background,
+            started_at: turn.started_at,
+            title: child.title.clone(),
+        })
+    }
 }
 
 impl Inner {
@@ -688,6 +801,71 @@ impl Inner {
         self.parents
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The agent-call turn `turn_id` of `child_id`, with the child's parent
+    /// and owner.
+    fn call_turn(&self, child_id: &str, turn_id: &str) -> Option<(Arc<CallTurn>, String, String)> {
+        let state = self.lock();
+        let child = state.children.get(child_id)?;
+        let turn = child.turn.as_ref().filter(|turn| turn.turn_id == turn_id)?;
+        Some((
+            turn.clone(),
+            child.parent_id.clone(),
+            child.owner_id.clone(),
+        ))
+    }
+
+    /// Queues `text` in the parent as the notice of a background turn's
+    /// end, unless the caller got the result meanwhile.
+    async fn wake_parent(&self, parent_id: &str, owner_id: &str, turn: &CallTurn, text: String) {
+        {
+            let mut wake = turn.wake();
+            if *wake != Wake::Pending {
+                return;
+            }
+            *wake = Wake::Queuing;
+        }
+        let item_id = notice_id(&turn.turn_id);
+        let queued = self
+            .supervisor
+            .queue_notice_owned(owner_id, parent_id, &item_id, text)
+            .await;
+        let delivered = {
+            let mut wake = turn.wake();
+            let delivered = *wake == Wake::Done;
+            if !delivered {
+                *wake = Wake::Queued;
+            }
+            delivered
+        };
+        match queued {
+            Ok(_) if delivered => {
+                self.withdraw_notice(owner_id, parent_id, &turn.turn_id)
+                    .await
+            }
+            Ok(_) => {}
+            // A parent that is gone has nobody to wake.
+            Err(AppError::NotFound(_)) => {}
+            Err(error) => {
+                tracing::warn!(parent = %parent_id, %error, "cannot queue the end of a background agent call");
+            }
+        }
+    }
+
+    /// Removes a background turn's notice the parent has not started yet.
+    async fn withdraw_notice(&self, owner_id: &str, parent_id: &str, turn_id: &str) {
+        match self
+            .supervisor
+            .queue_remove_owned(owner_id, parent_id, &notice_id(turn_id))
+            .await
+        {
+            // Not queued (any more): it ran already, or never got in.
+            Ok(_) | Err(AppError::NotFound(_)) => {}
+            Err(error) => {
+                tracing::warn!(parent = %parent_id, %error, "cannot withdraw an agent call notice");
+            }
+        }
     }
 
     /// Journals `event_type` into the parent. A parent that is gone (or
@@ -708,6 +886,7 @@ impl Inner {
     async fn monitor(
         self: Arc<Self>,
         parent_id: String,
+        owner_id: String,
         child_id: String,
         turn: Arc<CallTurn>,
         mut events: LiveTap,
@@ -818,6 +997,26 @@ impl Inner {
             payload["error"] = json!(error);
         }
         self.record(&parent_id, event_type, payload).await;
+        if turn.background {
+            if stopped_by == Some(StoppedBy::Parent) {
+                *turn.wake() = Wake::Done;
+            } else {
+                let title = self
+                    .lock()
+                    .children
+                    .get(&child_id)
+                    .and_then(|child| child.title.clone());
+                let text = notice_text(
+                    &child_id,
+                    title.as_deref(),
+                    &turn,
+                    status,
+                    error.as_ref(),
+                    stopped_by,
+                );
+                self.wake_parent(&parent_id, &owner_id, &turn, text).await;
+            }
+        }
         // A result does not stay in memory for good.
         drop_output_after(&turn, RESULT_TTL);
     }
@@ -1126,6 +1325,72 @@ impl ConversationHooks for Hooks {
     }
 }
 
+/// The follow-up queue item id of `turn_id`'s notice.
+fn notice_id(turn_id: &str) -> String {
+    format!("{NOTICE_ID_PREFIX}{turn_id}")
+}
+
+/// What the parent reads when a background turn ended: written by TodeX,
+/// not the user, with the result as `agent_wait` would return it.
+fn notice_text(
+    child_id: &str,
+    title: Option<&str>,
+    turn: &CallTurn,
+    status: CallStatus,
+    error: Option<&CallError>,
+    stopped_by: Option<StoppedBy>,
+) -> String {
+    let mut text = String::from(
+        "[TodeX] A background agent call you started has ended. This message comes from TodeX, \
+         not the user.\n",
+    );
+    text.push_str(&format!(
+        "conversationId: {child_id}\nturnId: {}\n",
+        turn.turn_id
+    ));
+    if let Some(title) = title {
+        text.push_str(&format!("title: {title}\n"));
+    }
+    text.push_str(&format!("status: {}\n", status.reported()));
+    if let Some(error) = error {
+        match &error.code {
+            Some(code) => text.push_str(&format!("error: {code}: {}\n", error.message)),
+            None => text.push_str(&format!("error: {}\n", error.message)),
+        }
+    }
+    if let Some(stopped_by) = stopped_by {
+        text.push_str(&format!(
+            "stoppedBy: {}\n",
+            serde_json::to_value(stopped_by)
+                .ok()
+                .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default()
+        ));
+        if stopped_by == StoppedBy::User {
+            text.push_str(&format!("{USER_STOPPED_NOTE}\n"));
+        }
+    }
+    let output = turn.state.borrow().output.clone();
+    if output.is_empty() {
+        text.push_str("\nThe called agent wrote no reply.");
+    } else {
+        text.push_str(
+            "\nThe called agent's reply follows. It is that agent's own work: check it before \
+             relying on it.",
+        );
+        if output.len() > MAX_EVENT_OUTPUT_BYTES {
+            text.push_str(&format!(
+                " It is cut here; agent_wait with this conversationId and turnId returns all of \
+                 it for {} minutes.",
+                RESULT_TTL.as_secs() / 60
+            ));
+        }
+        text.push_str("\n\n");
+        text.push_str(&bounded(&output, MAX_EVENT_OUTPUT_BYTES));
+    }
+    text
+}
+
 /// The longest prefix of `text` within `bytes`, on a char boundary.
 fn prefix(text: &str, bytes: usize) -> &str {
     if text.len() <= bytes {
@@ -1182,6 +1447,9 @@ mod tests {
             turn_id: "turn".to_owned(),
             state,
             started: Instant::now(),
+            started_at: Timestamp::now(),
+            background: false,
+            wake: Mutex::new(Wake::Done),
         });
         let mut changes = turn.state.subscribe();
         drop_output_after(&turn, Duration::from_millis(10));

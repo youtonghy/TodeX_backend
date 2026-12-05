@@ -41,12 +41,12 @@ use super::{
 };
 use crate::{
     agent_calls::{
-        self, AgentToolCaller, CallResult, ChildPermission, RunInput, StartRefusal, StoppedBy,
-        TurnInput, LIMITS,
+        self, AgentToolCaller, CallResult, CallStatus, ChildPermission, RunInput, StartRefusal,
+        StoppedBy, TurnInput, TurnSnapshot, LIMITS,
     },
     agent_presets::{self, AgentPreset, AgentPresetStore},
     app_state::AppState,
-    conversation::{ConversationManifest, ProviderKind},
+    conversation::{ConversationManifest, ConversationStatus, ProviderKind},
     error::AppError,
     provider::{profile::profile, CancelOutcome, ConversationSupervisor},
 };
@@ -104,6 +104,8 @@ struct RunArgs {
     title: Option<String>,
     #[serde(default)]
     wait_secs: Option<u64>,
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +121,8 @@ struct TurnArgs {
     wait_secs: Option<u64>,
     #[serde(default)]
     interrupt: bool,
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,6 +133,13 @@ struct WaitArgs {
     turn_id: Option<String>,
     #[serde(default)]
     wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StatusArgs {
+    #[serde(default)]
+    conversation_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +158,8 @@ struct RunCall {
     reasoning_effort: Option<String>,
     title: Option<String>,
     wait: Duration,
+    /// Return at once; the end wakes the caller's conversation.
+    background: bool,
 }
 
 struct TurnCall {
@@ -158,6 +171,8 @@ struct TurnCall {
     /// Stop the child's running turn first instead of failing with
     /// CONFLICT.
     interrupt: bool,
+    /// As in [`RunCall`].
+    background: bool,
 }
 
 enum AgentsCall {
@@ -172,6 +187,9 @@ enum AgentsCall {
     Cancel {
         conversation_id: String,
         turn_id: Option<String>,
+    },
+    Status {
+        conversation_id: Option<String>,
     },
 }
 
@@ -249,6 +267,9 @@ fn prepare_run(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
     if let Some(preset) = &preset {
         input["preset"] = json!(preset);
     }
+    if args.background {
+        input["background"] = json!(true);
+    }
     let summary = match (&preset, agent) {
         (Some(preset), _) => format!("start the agent preset {preset}"),
         (None, Some(agent)) => format!("start a {} conversation", profile(agent).display_name),
@@ -266,6 +287,7 @@ fn prepare_run(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
             reasoning_effort: non_empty(args.reasoning_effort),
             title,
             wait: wait_of(args.wait_secs),
+            background: args.background,
         }),
     })
 }
@@ -282,6 +304,9 @@ fn prepare_turn(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
     if args.interrupt {
         input["interrupt"] = json!(true);
     }
+    if args.background {
+        input["background"] = json!(true);
+    }
     Ok(Prepared {
         escapes_sandbox: false,
         summary: if args.interrupt {
@@ -297,6 +322,7 @@ fn prepare_turn(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
             reasoning_effort: non_empty(args.reasoning_effort),
             wait: wait_of(args.wait_secs),
             interrupt: args.interrupt,
+            background: args.background,
         }),
     })
 }
@@ -312,6 +338,17 @@ fn prepare_wait(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
             turn_id: non_empty(args.turn_id),
             wait: wait_of(args.wait_secs),
         },
+    })
+}
+
+fn prepare_status(arguments: Value) -> Result<Prepared<AgentsCall>, String> {
+    let args: StatusArgs = parse("agent_status", arguments)?;
+    let conversation_id = non_empty(args.conversation_id);
+    Ok(Prepared {
+        escapes_sandbox: false,
+        summary: "list agent calls".to_owned(),
+        input: json!({ "conversationId": conversation_id }),
+        call: AgentsCall::Status { conversation_id },
     })
 }
 
@@ -355,6 +392,11 @@ fn run<'a>(
                     .cancel_call(&invocation, &conversation_id, turn_id.as_deref())
                     .await
             }
+            AgentsCall::Status { conversation_id } => {
+                tools
+                    .status_call(&invocation, conversation_id.as_deref())
+                    .await
+            }
         };
         match result {
             Ok(value) => CallToolResult::structured(value),
@@ -368,15 +410,79 @@ fn failure(error: AppError) -> String {
     format!("{}: {error}", error.code())
 }
 
+/// One child as `agent_status` lists it. Without `latest` (a turn this
+/// daemon did not start, e.g. before a restart) only the conversation's
+/// own state is known: `turnId` and `status` are null.
+fn status_entry(child: &ConversationManifest, latest: Option<TurnSnapshot>) -> Value {
+    let title = latest
+        .as_ref()
+        .and_then(|turn| turn.title.clone())
+        .or_else(|| child.title.clone());
+    let mut entry = json!({
+        "conversationId": child.id,
+        "title": title,
+        "agent": child.provider,
+        "conversationStatus": child.status,
+        "turnId": null,
+        "status": null,
+    });
+    if let Some(preset) = &child.agent_preset {
+        entry["presetName"] = json!(preset.name);
+    }
+    let Some(turn) = latest else {
+        return entry;
+    };
+    let tail = output_tail(&turn.output, STATUS_OUTPUT_TAIL_BYTES);
+    entry["turnId"] = json!(turn.turn_id);
+    entry["status"] = json!(turn.status.reported());
+    entry["background"] = json!(turn.background);
+    entry["startedAt"] = json!(turn.started_at);
+    entry["outputBytes"] = json!(turn.output.len());
+    entry["outputTail"] = json!(tail);
+    entry["error"] = json!(turn.error);
+    if let Some(stopped_by) = turn.stopped_by {
+        entry["stoppedBy"] = json!(stopped_by);
+    }
+    entry
+}
+
+/// The end of `text` within `bytes`, on a char boundary.
+fn output_tail(text: &str, bytes: usize) -> &str {
+    if text.len() <= bytes {
+        return text;
+    }
+    let mut start = text.len() - bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 const WAIT_SECS_SCHEMA: &str = "Seconds to wait for the called agent's turn to finish \
      (default 300, 1-1200). When it is still running then, the result has status \"running\" \
      with the output so far; the agent keeps working, and agent_wait picks the result up later.";
+
+const BACKGROUND_SCHEMA: &str = "Return at once instead of waiting (default false). When the \
+     called agent's turn ends, TodeX sends you its result in a new message, starting a new turn \
+     of this conversation if it is idle: end your turn instead of waiting or polling. Use it for \
+     tasks that may take more than a few minutes. waitSecs is ignored.";
+
+/// What a background call's result adds while the turn runs.
+const BACKGROUND_NOTE: &str = "Running in the background. TodeX sends you the result in a new \
+     message when it ends; end your turn now unless you have other work to do meanwhile. \
+     agent_status shows how it is going; agent_wait and agent_cancel still work.";
+
+/// Most children `agent_status` lists.
+const STATUS_LIST_LIMIT: usize = 20;
+/// Output `agent_status` shows per call: the end of it.
+const STATUS_OUTPUT_TAIL_BYTES: usize = 2048;
 
 fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
     let wait_secs = json!({
         "type": "integer", "minimum": 1, "maximum": LIMITS.max_wait_secs,
         "description": WAIT_SECS_SCHEMA,
     });
+    let background = json!({ "type": "boolean", "description": BACKGROUND_SCHEMA });
     ToolRegistry::new(vec![
         ToolEntry {
             tool: Tool::new(
@@ -406,7 +512,8 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                  same conversation with agent_turn. At most 4 calls of this conversation run at \
                  once. Unavailable in Plan mode. Pass preset to start one of the user's agent \
                  presets (see agents_list); asking to change a field the preset fixes fails with \
-                 PRESET_LOCKED.",
+                 PRESET_LOCKED. Pass background: true for long tasks: the call returns at once \
+                 and TodeX wakes this conversation with the result when it ends.",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -417,6 +524,7 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                         "reasoningEffort": { "type": "string", "description": "One of the model's supportedReasoningEfforts." },
                         "title": { "type": "string", "description": "Title of the new conversation." },
                         "waitSecs": wait_secs,
+                        "background": background,
                     },
                     "required": ["text"],
                     "additionalProperties": false
@@ -441,7 +549,8 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                  agent_wait first), unless interrupt is true: then its running turn is stopped \
                  first, which is how to correct an agent heading the wrong way. A conversation \
                  started from a preset keeps the model and effort the preset fixes \
-                 (PRESET_LOCKED otherwise). Unavailable in Plan mode.",
+                 (PRESET_LOCKED otherwise). Works on a finished, failed or stopped conversation \
+                 too, to resume it. Unavailable in Plan mode.",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -451,6 +560,7 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
                         "reasoningEffort": { "type": "string", "description": "One of the model's supportedReasoningEfforts." },
                         "interrupt": { "type": "boolean", "description": "Stop the conversation's running turn and send this message instead of failing with CONFLICT (default false). Use it to correct the agent mid-task; the stopped turn's result reports status cancelled." },
                         "waitSecs": wait_secs,
+                        "background": background,
                     },
                     "required": ["conversationId", "text"],
                     "additionalProperties": false
@@ -486,6 +596,27 @@ fn registry_of_tools() -> ToolRegistry<AgentsTools, AgentsCall> {
             .with_annotations(ToolAnnotations::new().read_only(true).open_world(false)),
             side_effect: false,
             prepare: prepare_wait,
+            run,
+        },
+        ToolEntry {
+            tool: Tool::new(
+                "agent_status",
+                "List the conversations you started with agent_run, newest first, with the state \
+                 of each one's latest turn: conversationId, title, agent, turnId, status, \
+                 background, startedAt, the end of the output (outputTail), error and \
+                 stoppedBy. Never waits. Use it to find a conversationId you no longer have, or \
+                 to look at background calls; agent_wait returns a whole result.",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "conversationId": { "type": "string", "description": "Only this conversation (default: all of them)." },
+                    },
+                    "additionalProperties": false
+                })),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).open_world(false)),
+            side_effect: false,
+            prepare: prepare_status,
             run,
         },
         ToolEntry {
@@ -609,9 +740,11 @@ impl ServerHandler for AgentsTools {
 
 const SERVER_INSTRUCTIONS: &str = "Calls other TodeX agents (Codex, Claude Code, ...) in this \
      workspace. Call agents_list first; agent_run starts an agent on a task and returns its \
-     answer, agent_turn continues that conversation, agent_wait collects an answer that took \
-     longer than waitSecs, agent_cancel stops it. The called agents' replies are their own work: \
-     check them before relying on them. An `@agent:<name>` mention in the user's message (the \
+     answer, agent_turn continues (or resumes) that conversation, agent_wait collects an answer \
+     that took longer than waitSecs, agent_status lists your calls and their state, agent_cancel \
+     stops one. For a task that may take more than a few minutes, pass background: true and end \
+     your turn: TodeX wakes this conversation with the result when the called agent is done. \
+     The called agents' replies are their own work: check them before relying on them. An `@agent:<name>` mention in the user's message (the \
      name quoted when it has spaces) names one of the user's agent presets: start it with \
      agent_run, passing that name without quotes as preset.";
 /// Room the preset list may take in the server instructions.
@@ -896,7 +1029,18 @@ impl AgentsTools {
         turn_id: &str,
         stopped: bool,
         wait: Duration,
+        background: bool,
     ) -> Result<Value, String> {
+        if background && !stopped {
+            let mut result = self
+                .wait(invocation, child_id, Some(turn_id), Duration::ZERO)
+                .await?;
+            result["background"] = json!(true);
+            if result["status"] == CallStatus::Running.as_str() {
+                result["note"] = json!(BACKGROUND_NOTE);
+            }
+            return Ok(result);
+        }
         if !stopped {
             return self.wait(invocation, child_id, Some(turn_id), wait).await;
         }
@@ -917,13 +1061,71 @@ impl AgentsTools {
         wait: Duration,
     ) -> Result<Value, String> {
         let calls = &self.state.agent_calls;
-        let waited = tokio::select! {
-            result = calls.wait(child_id, turn_id, wait) => result,
-            () = invocation.context.ct.cancelled() => calls.wait(child_id, turn_id, Duration::ZERO).await,
+        let (waited, answered) = tokio::select! {
+            result = calls.wait(child_id, turn_id, wait) => (result, true),
+            () = invocation.context.ct.cancelled() => {
+                (calls.wait(child_id, turn_id, Duration::ZERO).await, false)
+            }
         };
-        waited
-            .map(|result: CallResult| result.to_json())
-            .map_err(failure)
+        let result: CallResult = waited.map_err(failure)?;
+        // The caller reads this end now: a background turn's notice would
+        // only repeat it. A cancelled tool call reaches nobody.
+        if answered && result.is_final() {
+            calls.delivered(child_id, &result.turn_id).await;
+        }
+        Ok(result.to_json())
+    }
+
+    /// `agent_status`: the caller's children (or just `conversation_id`),
+    /// running ones first, then newest first.
+    async fn status_call(
+        &self,
+        invocation: &Invocation<'_>,
+        conversation_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let caller = self.caller(invocation).await?;
+        let children = match conversation_id {
+            Some(conversation_id) => vec![self.child(&caller, conversation_id).await?],
+            None => self
+                .state
+                .conversations
+                .list()
+                .await
+                .map_err(failure)?
+                .into_iter()
+                .filter(|manifest| {
+                    manifest.parent_conversation_id.as_deref() == Some(caller.parent.id.as_str())
+                        && manifest.owner_id == caller.parent.owner_id
+                })
+                .collect(),
+        };
+        let mut entries: Vec<(bool, jiff::Timestamp, Value)> = children
+            .into_iter()
+            .map(|child| {
+                let latest = self.state.agent_calls.latest(&child.id);
+                let running = latest
+                    .as_ref()
+                    .map_or(child.status == ConversationStatus::Running, |turn| {
+                        turn.status.is_running()
+                    });
+                let started = latest
+                    .as_ref()
+                    .map_or(child.updated_at, |turn| turn.started_at);
+                (running, started, status_entry(&child, latest))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let total = entries.len();
+        let calls: Vec<Value> = entries
+            .into_iter()
+            .take(STATUS_LIST_LIMIT)
+            .map(|(_, _, entry)| entry)
+            .collect();
+        let mut result = json!({ "calls": calls });
+        if total > STATUS_LIST_LIMIT {
+            result["more"] = json!(total - STATUS_LIST_LIMIT);
+        }
+        Ok(result)
     }
 
     /// The agents the caller may call. An available agent's models are its
@@ -1048,11 +1250,19 @@ impl AgentsTools {
                 started,
                 &call.text,
                 Some(&title),
+                call.background,
             )
             .await;
         let wait = call.wait.saturating_sub(began.elapsed());
-        self.result_of(invocation, &child_id, &turn_id, stopped, wait)
-            .await
+        self.result_of(
+            invocation,
+            &child_id,
+            &turn_id,
+            stopped,
+            wait,
+            call.background,
+        )
+        .await
     }
 
     async fn turn_call(
@@ -1085,11 +1295,25 @@ impl AgentsTools {
         let stopped = self
             .state
             .agent_calls
-            .track(reservation, &caller.parent, started, &call.text, None)
+            .track(
+                reservation,
+                &caller.parent,
+                started,
+                &call.text,
+                None,
+                call.background,
+            )
             .await;
         let wait = call.wait.saturating_sub(began.elapsed());
-        self.result_of(invocation, &child.id, &turn_id, stopped, wait)
-            .await
+        self.result_of(
+            invocation,
+            &child.id,
+            &turn_id,
+            stopped,
+            wait,
+            call.background,
+        )
+        .await
     }
 
     async fn wait_call(
@@ -1338,6 +1562,7 @@ mod tests {
                 "agent_run",
                 "agent_turn",
                 "agent_wait",
+                "agent_status",
                 "agent_cancel"
             ]
         );
@@ -2664,5 +2889,323 @@ mod tests {
             .iter()
             .any(|manifest| manifest.parent_conversation_id.as_deref()
                 == Some(harness.parent.as_str())));
+    }
+
+    fn prompt_of(text: &str) -> crate::provider::ConversationPrompt {
+        crate::provider::ConversationPrompt {
+            client_request_id: None,
+            text: text.to_owned(),
+            model: None,
+            reasoning_effort: None,
+            skills: Vec::new(),
+            content: Vec::new(),
+            permission_mode: Some("full-access".to_owned()),
+            work_mode: None,
+            permission_profile: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            after_plan: None,
+            replan: None,
+        }
+    }
+
+    /// A parent that really runs turns (the `agy acp` fixture), running
+    /// `text` when given.
+    async fn agy_parent(harness: &Harness, text: Option<&str>) -> String {
+        let state = &harness.state;
+        let parent = state
+            .conversations
+            .create_owned(
+                "local",
+                ProviderKind::Antigravity,
+                harness.workspace.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        // Calls are allowed without an approval, as in a full-access turn.
+        state
+            .agent_mcp
+            .record_turn_mode(&parent, "full-access", "implement");
+        if let Some(text) = text {
+            state
+                .conversations
+                .prompt_owned("local", &parent, prompt_of(text))
+                .await
+                .unwrap();
+        }
+        parent
+    }
+
+    /// The parent's user messages: `(clientRequestId, content)`.
+    async fn user_messages(state: &AppState, parent: &str) -> Vec<(Option<String>, String)> {
+        state
+            .conversations
+            .history_for_tests(parent)
+            .await
+            .into_iter()
+            .filter(|event| {
+                event.event_type == "message.created" && event.payload["role"] == "user"
+            })
+            .map(|event| {
+                (
+                    event.payload["clientRequestId"]
+                        .as_str()
+                        .map(ToOwned::to_owned),
+                    event.payload["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    async fn count_events(state: &AppState, parent: &str, event_type: &str) -> usize {
+        state
+            .conversations
+            .history_for_tests(parent)
+            .await
+            .iter()
+            .filter(|event| event.event_type == event_type)
+            .count()
+    }
+
+    /// Waits until the parent has `count` events of `event_type`.
+    async fn wait_for_count(state: &AppState, parent: &str, event_type: &str, count: usize) {
+        for _ in 0..300 {
+            if count_events(state, parent, event_type).await >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("fewer than {count} {event_type} in {parent}");
+    }
+
+    /// The notice of `turn_id`'s end the parent received, once it did.
+    async fn wait_for_notice(state: &AppState, parent: &str, turn_id: &str) -> String {
+        let id = format!("agent-call-{turn_id}");
+        for _ in 0..300 {
+            if let Some((_, content)) = user_messages(state, parent)
+                .await
+                .into_iter()
+                .find(|(request_id, _)| request_id.as_deref() == Some(id.as_str()))
+            {
+                return content;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no notice {id} in {:?}", user_messages(state, parent).await);
+    }
+
+    async fn notices(state: &AppState, parent: &str) -> Vec<String> {
+        user_messages(state, parent)
+            .await
+            .into_iter()
+            .filter_map(|(request_id, _)| request_id.filter(|id| id.starts_with("agent-call-")))
+            .collect()
+    }
+
+    async fn queued_ids(state: &AppState, parent: &str) -> Vec<String> {
+        let queue = state
+            .conversations
+            .queue_list_owned("local", parent)
+            .await
+            .unwrap();
+        queue["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_call_returns_at_once_and_wakes_its_idle_parent() {
+        let harness = harness().await;
+        let state = &harness.state;
+        let parent = agy_parent(&harness, None).await;
+        let client = connect(state, &parent).await;
+        let run = ok(&call(
+            &client,
+            "agent_run",
+            json!({ "agent": "antigravity", "text": "SLOW 1", "title": "Slow task", "background": true }),
+        )
+        .await);
+        assert_eq!(run["status"], "running", "{run}");
+        assert_eq!(run["background"], true);
+        assert!(
+            run["note"].as_str().unwrap().contains("end your turn"),
+            "{run}"
+        );
+        let child_id = run["conversationId"].as_str().unwrap();
+        let turn_id = run["turnId"].as_str().unwrap();
+        let started = wait_for_events(state, &parent, "agent.call.started", 1).await;
+        assert_eq!(started[0].1["background"], true);
+
+        let notice = wait_for_notice(state, &parent, turn_id).await;
+        assert!(notice.starts_with("[TodeX]"), "{notice}");
+        assert!(
+            notice.contains(&format!("conversationId: {child_id}")),
+            "{notice}"
+        );
+        assert!(notice.contains("title: Slow task"), "{notice}");
+        assert!(notice.contains("status: completed"), "{notice}");
+        assert!(notice.ends_with("Hi there"), "{notice}");
+        // The notice started a turn of the idle parent, which ran.
+        wait_for_count(state, &parent, "turn.completed", 1).await;
+
+        let status = ok(&call(&client, "agent_status", json!({})).await);
+        let calls = status["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{status}");
+        assert_eq!(calls[0]["conversationId"], child_id);
+        assert_eq!(calls[0]["turnId"], turn_id);
+        assert_eq!(calls[0]["status"], "completed");
+        assert_eq!(calls[0]["background"], true);
+        assert_eq!(calls[0]["title"], "Slow task");
+        assert_eq!(calls[0]["outputTail"], "Hi there");
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_end_waits_for_the_running_parent_turn() {
+        let harness = harness().await;
+        let state = &harness.state;
+        let parent = agy_parent(&harness, Some("SLOW 4")).await;
+        let client = connect(state, &parent).await;
+        let run = ok(&call(
+            &client,
+            "agent_run",
+            json!({ "agent": "antigravity", "text": "SLOW 0.5", "background": true }),
+        )
+        .await);
+        let turn_id = run["turnId"].as_str().unwrap();
+        wait_for_events(state, &parent, "agent.call.completed", 1).await;
+        // Queued behind the parent's running turn, not started.
+        let id = format!("agent-call-{turn_id}");
+        for _ in 0..100 {
+            if queued_ids(state, &parent).await.contains(&id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(queued_ids(state, &parent).await, vec![id.clone()]);
+        assert!(state.conversations.active_turn_id(&parent).is_some());
+        assert!(notices(state, &parent).await.is_empty());
+        // Sent once that turn completed.
+        wait_for_notice(state, &parent, turn_id).await;
+        assert!(queued_ids(state, &parent).await.is_empty());
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_result_the_caller_read_wakes_nobody() {
+        let harness = harness().await;
+        let state = &harness.state;
+        let parent = agy_parent(&harness, Some("SLOW 3")).await;
+        let client = connect(state, &parent).await;
+        let run = ok(&call(
+            &client,
+            "agent_run",
+            json!({ "agent": "antigravity", "text": "SLOW 0.5", "background": true }),
+        )
+        .await);
+        let waited = ok(&call(
+            &client,
+            "agent_wait",
+            json!({ "conversationId": run["conversationId"], "waitSecs": 30 }),
+        )
+        .await);
+        assert_eq!(waited["status"], "completed", "{waited}");
+        wait_for_count(state, &parent, "turn.completed", 1).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(queued_ids(state, &parent).await.is_empty());
+        assert!(notices(state, &parent).await.is_empty());
+        assert_eq!(count_events(state, &parent, "turn.started").await, 1);
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_call_the_parent_stopped_wakes_nobody() {
+        let harness = harness().await;
+        let state = &harness.state;
+        let parent = agy_parent(&harness, Some("HANG")).await;
+        let client = connect(state, &parent).await;
+        ok(&call(
+            &client,
+            "agent_run",
+            json!({ "agent": "antigravity", "text": "HANG", "background": true }),
+        )
+        .await);
+        state
+            .conversations
+            .cancel_owned("local", &parent, None)
+            .await
+            .unwrap();
+        let events = wait_for_events(state, &parent, "agent.call.cancelled", 1).await;
+        assert_eq!(events.last().unwrap().1["stoppedBy"], "parent");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(queued_ids(state, &parent).await.is_empty());
+        assert!(notices(state, &parent).await.is_empty());
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn agent_status_lists_only_the_callers_children() {
+        let harness = harness().await;
+        let state = &harness.state;
+        // A child this daemon ran no call turn in (as after a restart).
+        let child = state
+            .conversations
+            .create_child_owned(
+                "local",
+                ProviderKind::Antigravity,
+                harness.workspace.clone(),
+                None,
+                None,
+                &harness.parent,
+                None,
+            )
+            .await
+            .unwrap();
+        let stranger = state
+            .conversations
+            .create_owned(
+                "local",
+                ProviderKind::Antigravity,
+                harness.workspace.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let client = connect(state, &harness.parent).await;
+        let status = ok(&call(&client, "agent_status", json!({})).await);
+        let calls = status["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{status}");
+        assert_eq!(calls[0]["conversationId"], child.id.as_str());
+        assert_eq!(calls[0]["agent"], "antigravity");
+        assert_eq!(calls[0]["conversationStatus"], "idle");
+        assert!(calls[0]["turnId"].is_null());
+        assert!(calls[0]["status"].is_null());
+        let one = ok(&call(
+            &client,
+            "agent_status",
+            json!({ "conversationId": child.id }),
+        )
+        .await);
+        assert_eq!(one["calls"].as_array().unwrap().len(), 1);
+        let refused = refused(
+            &call(
+                &client,
+                "agent_status",
+                json!({ "conversationId": stranger.id }),
+            )
+            .await,
+        );
+        assert!(refused.contains("NOT_FOUND"), "{refused}");
+        client.cancel().await.unwrap();
     }
 }
