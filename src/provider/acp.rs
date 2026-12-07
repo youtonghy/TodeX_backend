@@ -25,6 +25,7 @@ use crate::config::{AcpProfileConfig, AgentConfig};
 use crate::conversation::ProviderKind;
 use crate::error::AppError;
 
+use super::antigravity::questions::QuestionForm;
 use super::discovery::DiscoveryCache;
 use super::process::{executable_available, provider_exit_error, CommandSpec, JsonLineProcess};
 use super::profile::{
@@ -2878,6 +2879,9 @@ async fn handle_form_elicitation(
     if params.get("mode").and_then(Value::as_str) != Some("form") {
         return send_result(process, request_id, json!({ "action": "decline" })).await;
     }
+    if let Some(form) = QuestionForm::parse(&params) {
+        return handle_question_form(process, request_id, form, sink, cancel).await;
+    }
     let Some(choices) = approval_choices(&params) else {
         return handle_mcp_elicit(
             process,
@@ -2897,6 +2901,43 @@ async fn handle_form_elicitation(
     };
     send_result(process, request_id, result).await?;
     decided.map(|_| ())
+}
+
+/// agy's questions, asked as the shared `user_input` request.
+async fn handle_question_form(
+    process: &mut (impl AcpWriter + ?Sized),
+    request_id: &Value,
+    form: QuestionForm,
+    sink: &DriverEventSink,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), AppError> {
+    let decision = match sink
+        .request_permission(
+            request_id_text(request_id),
+            "user_input",
+            "Antigravity needs input",
+            form.details(),
+            json!([
+                { "optionId": "answer", "name": "Answer", "kind": "answer" },
+                { "optionId": "reject_once", "name": "Skip", "kind": "reject_once" }
+            ]),
+            cancel,
+        )
+        .await
+    {
+        Ok(decision) => decision,
+        Err(error) => {
+            send_result(process, request_id, json!({ "action": "cancel" })).await?;
+            return Err(error);
+        }
+    };
+    let result = match (&decision.outcome, &decision.data) {
+        (PermissionOutcome::Answer, Some(data)) => {
+            json!({ "action": "accept", "content": form.content(data) })
+        }
+        _ => json!({ "action": "decline" }),
+    };
+    send_result(process, request_id, result).await
 }
 
 /// Grok's prompt ledger includes cached input, while individual response usage excludes it.

@@ -22,6 +22,8 @@ to agy-requests.jsonl, both next to itself.
     EARLY_PERMISSION  ends the prompt while its permission is still unanswered
     BACKGROUND_PERMISSION  ends the prompt, then asks permission during background work
     BACKGROUND_HANG  ends the prompt but keeps native activity until cancelled
+    QUESTIONS       an ask_question form (recorded from agy 1.5.25), or the
+                    questions as text when the client offers no forms
     TODEX_MCP       a todex_ssh MCP call that asks permission first
     IMAGE           replies with the number of image blocks
     anything else   thought, "Hi there", one run_command call, usage
@@ -66,6 +68,7 @@ state = {"model": "gemini-3.8-flash", "thought": "medium", "mode": "default"}
 session = "agy-session-1"
 active = None
 permission = None
+forms = False
 background_work = False
 early_permission = False
 idle_queries = 0
@@ -232,6 +235,29 @@ def prompt(request_id, params):
             early_permission = True
             finish()
         return
+    if text == "QUESTIONS":
+        if not forms:
+            update("agent_message_chunk", content={"type": "text", "text": "Which color?"})
+            finish()
+            return
+        properties = {}
+        for key, title, multiple, labels in (
+                ("q1", "Which color?", False, ("Red", "Blue")),
+                ("q2", "Which fruits?", True, ("Apple", "Pear", "Fig")),
+                ("q3", "When?", False, ("Now", "Later"))):
+            choices = [{"const": str(index), "title": label}
+                       for index, label in enumerate(labels, 1)]
+            properties[key] = (
+                {"type": "array", "title": title, "items": {"anyOf": choices}} if multiple
+                else {"type": "string", "title": title, "oneOf": choices})
+            properties[key + "_other"] = {
+                "type": "string", "title": "Other",
+                "description": "Optional free-form answer to: " + title}
+        write({"jsonrpc": "2.0", "id": "question-1", "method": "elicitation/create", "params": {
+            "sessionId": session, "toolCallId": "call-question", "mode": "form",
+            "message": "The agent has 3 questions.",
+            "requestedSchema": {"type": "object", "properties": properties}}})
+        return
     if text == "TODEX_MCP":
         raw = {"toolSummary": "List hosts"}
         tool_call("tool_call", "call-mcp", "mcp_todex_ssh_ssh_list_hosts", raw, "in_progress")
@@ -262,6 +288,7 @@ for line in sys.stdin:
         journal.write(json.dumps({**request, "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
     method, params, request_id = request.get("method"), request.get("params", {}), request.get("id")
     if method == "initialize":
+        forms = "form" in params.get("clientCapabilities", {}).get("elicitation", {})
         capabilities = {"resume": {}, "close": {}, "load": {}, "list": {}, "additionalDirectories": {}}
         result(request_id, {
             "protocolVersion": 1,
@@ -318,6 +345,8 @@ for line in sys.stdin:
     elif method is not None:
         write({"jsonrpc": "2.0", "id": request_id,
                "error": {"code": -32601, "message": f"Method not found: {method}"}})
+    elif request_id == "question-1":
+        finish()
     elif request_id == 99 and permission is not None:
         call_id, name, raw = permission
         if early_permission:

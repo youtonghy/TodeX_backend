@@ -18,6 +18,8 @@
 //!   approved in every mode: those servers gate their tools by the turn's
 //!   mode themselves. Without agy's Auto (an account preview) an `auto` turn
 //!   runs as `ask` and says so (`auto_mode_unavailable`).
+//! - agy's `ask_question` arrives as a form elicitation and becomes a
+//!   `user_input` request in every mode; see [`questions`].
 //! - agy streams a failed turn's error (quota, sign-in) as message text and
 //!   ends it like a normal one, without usage; see [`agy_turn_error`].
 //!
@@ -28,6 +30,7 @@
 
 mod integration;
 pub(super) mod native_idle;
+pub(super) mod questions;
 
 pub(crate) use integration::{config_dir as integration_dir, remove as remove_integration};
 
@@ -124,6 +127,8 @@ pub(super) const ACP_QUIRKS: AcpQuirks = AcpQuirks {
     mode_updates: true,
     effort_config: "thought_level",
     session_mode: Some(antigravity_session_mode),
+    // Without it agy prints its questions as text and ends the turn.
+    form_elicitation: true,
     ..PLAIN_ACP
 };
 
@@ -1296,6 +1301,86 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
                     .await
                     .expect("the turn ends");
             assert!(result.unwrap().cancelled);
+            fixture.finish().await;
+        }
+
+        #[tokio::test]
+        async fn questions_are_asked_as_user_input_and_answers_fill_agys_form() {
+            let fixture = Fixture::new().await;
+            let answers = json!({ "answers": {
+                "q1": { "answers": ["Blue"] },
+                "q2": { "answers": ["Apple", "Fig", "Kiwi"] },
+                "q3": { "answers": ["Whenever"] },
+            }});
+            let cases = [
+                (
+                    "turn-1",
+                    PermissionOutcome::Answer,
+                    Some(answers),
+                    json!({ "action": "accept", "content": {
+                        "q1": "2", "q2": ["1", "3"], "q2_other": "Kiwi", "q3_other": "Whenever",
+                    }}),
+                ),
+                (
+                    "turn-2",
+                    PermissionOutcome::RejectOnce,
+                    None,
+                    json!({ "action": "decline" }),
+                ),
+            ];
+            for (turn_id, outcome, data, expected) in cases {
+                // Even full access leaves questions to the user.
+                let turn = fixture.run(turn_id, "QUESTIONS", "full-access", "implement");
+                let answer = async {
+                    let event = loop {
+                        let asked = fixture.events().await.into_iter().find(|(kind, event)| {
+                            kind == "permission.requested" && event["turnId"] == turn_id
+                        });
+                        if let Some((_, event)) = asked {
+                            break event;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    };
+                    assert_eq!(event["kind"], "user_input");
+                    assert_eq!(
+                        event["details"]["questions"][1],
+                        json!({
+                            "id": "q2",
+                            "question": "Which fruits?",
+                            "options": [{ "label": "Apple" }, { "label": "Pear" }, { "label": "Fig" }],
+                            "multiSelect": true,
+                            "isOther": true,
+                        })
+                    );
+                    assert_eq!(event["details"]["questions"][0]["multiSelect"], false);
+                    fixture
+                        .permissions
+                        .resolve(
+                            &fixture.manifest.id,
+                            event["permissionId"].as_str().unwrap(),
+                            "device",
+                            PermissionDecision {
+                                outcome,
+                                option_id: None,
+                                data,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                    tokio::join!(turn, answer)
+                })
+                .await
+                .expect("the turn ends");
+                assert_eq!(result.unwrap().stop_reason, "end_turn");
+                let reply = fixture
+                    .requests()
+                    .into_iter()
+                    .rfind(|request| request["id"] == "question-1")
+                    .expect("agy gets an answer");
+                assert_eq!(reply["result"], expected);
+            }
             fixture.finish().await;
         }
 
