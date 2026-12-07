@@ -25,6 +25,9 @@ use crate::config::{AcpProfileConfig, AgentConfig};
 use crate::conversation::ProviderKind;
 use crate::error::AppError;
 
+mod permission_details;
+
+use self::permission_details::permission_details;
 use super::antigravity::questions::QuestionForm;
 use super::discovery::DiscoveryCache;
 use super::process::{executable_available, provider_exit_error, CommandSpec, JsonLineProcess};
@@ -770,6 +773,12 @@ impl AcpConnectionState {
         std::mem::take(&mut self.clean_cancel)
     }
 
+    /// The streamed call a `session/request_permission` is about, if known.
+    fn requested_tool(&self, message: &Value) -> Option<&Value> {
+        let id = message.pointer("/params/toolCall/toolCallId")?.as_str()?;
+        self.tools.get(id)
+    }
+
     fn tool_flush_deadline(&self) -> Option<tokio::time::Instant> {
         self.tool_pending
             .keys()
@@ -1154,11 +1163,18 @@ async fn run_acp_turn_steps(
             let sink = sink.clone();
             let mut cancel = cancel.clone();
             let auto_approve = auto_approve.for_request(provider, &message);
+            let known_tool = connection.requested_tool(&message).cloned();
             client_requests.spawn(async move {
                 let mut writer = BufferedAcpWriter::default();
-                let result =
-                    handle_client_request(&mut writer, &message, &sink, &mut cancel, auto_approve)
-                        .await;
+                let result = handle_client_request(
+                    &mut writer,
+                    &message,
+                    &sink,
+                    &mut cancel,
+                    auto_approve,
+                    known_tool.as_ref(),
+                )
+                .await;
                 (writer.responses, result)
             });
             continue;
@@ -2363,7 +2379,9 @@ pub(super) async fn handle_acp_message(
     }
     if is_client_request(&message) {
         let auto_approve = auto_approve.for_request(provider, &message);
-        return handle_client_request(process, &message, sink, cancel, auto_approve).await;
+        let known_tool = connection.requested_tool(&message);
+        return handle_client_request(process, &message, sink, cancel, auto_approve, known_tool)
+            .await;
     }
     // Updates arrive at streaming rates: move the params out instead of
     // cloning them.
@@ -2691,6 +2709,7 @@ async fn handle_client_request(
     sink: &DriverEventSink,
     cancel: &mut watch::Receiver<bool>,
     auto_approve: AutoApprove,
+    known_tool: Option<&Value>,
 ) -> Result<(), AppError> {
     let method = message
         .get("method")
@@ -2737,7 +2756,9 @@ async fn handle_client_request(
             serde_json::from_value(params.clone()).map_err(|error| {
                 AppError::InvalidRequest(format!("invalid ACP permission request: {error}"))
             })?;
-        let decided = decide_permission(&request, &request_id, sink, cancel, auto_approve).await;
+        let details = permission_details(&serde_json::to_value(&request.tool_call)?, known_tool);
+        let decided =
+            decide_permission(&request, details, &request_id, sink, cancel, auto_approve).await;
         let outcome = match &decided {
             Ok(Some(option_id)) => RequestPermissionOutcome::Selected(
                 SelectedPermissionOutcome::new(option_id.clone()),
@@ -2759,6 +2780,7 @@ async fn handle_client_request(
 /// the tool; a user-initiated cancel is an error that ends the turn.
 async fn decide_permission(
     request: &RequestPermissionRequest,
+    details: Value,
     request_id: &Value,
     sink: &DriverEventSink,
     cancel: &mut watch::Receiver<bool>,
@@ -2774,6 +2796,7 @@ async fn decide_permission(
             emit_auto_permission(
                 sink,
                 request,
+                details,
                 request_id_text(request_id),
                 outcome,
                 selected.option_id.0.as_ref(),
@@ -2788,7 +2811,7 @@ async fn decide_permission(
             request_id_text(request_id),
             "tool",
             "Allow ACP tool call?",
-            serde_json::to_value(&request.tool_call)?,
+            details,
             serde_json::to_value(&request.options)?,
             cancel,
         )
@@ -2805,6 +2828,7 @@ async fn decide_permission(
 /// `value` whose choices include `Deny` and an `Approve…` label.
 const ELICITATION_APPROVE_ONCE: [&str; 2] = ["Approve", "Approve Once"];
 const ELICITATION_DENY: &str = "Deny";
+const ELICITATION_TOOL_PREFIX: &str = "Allow tool: ";
 const ELICITATION_SESSION_SUFFIX: &str = " for this session";
 
 fn approval_choices(params: &Value) -> Option<Vec<String>> {
@@ -2837,6 +2861,15 @@ fn elicitation_permission_request(
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // `Allow tool: write`, then what the call does.
+    let named = message
+        .strip_prefix(ELICITATION_TOOL_PREFIX)
+        .map(|rest| rest.split_once('\n').unwrap_or((rest, "")));
+    let title = named.map_or_else(
+        || message.lines().next().unwrap_or("Allow tool call?"),
+        |(tool, _)| tool,
+    );
+    let text = named.map_or(message, |(_, text)| text);
     let options: Vec<Value> = choices
         .iter()
         .filter_map(|label| {
@@ -2856,8 +2889,9 @@ fn elicitation_permission_request(
         "sessionId": params.get("sessionId").cloned().unwrap_or(json!("")),
         "toolCall": {
             "toolCallId": format!("elicitation-{}", request_id_text(request_id)),
-            "title": message.lines().next().unwrap_or("Allow tool call?"),
-            "content": [{ "type": "content", "content": { "type": "text", "text": message } }],
+            "title": title,
+            "name": named.map(|(tool, _)| tool),
+            "content": [{ "type": "content", "content": { "type": "text", "text": text } }],
         },
         "options": options,
     }))
@@ -2894,7 +2928,9 @@ async fn handle_form_elicitation(
         .await;
     };
     let request = elicitation_permission_request(&params, request_id, &choices)?;
-    let decided = decide_permission(&request, request_id, sink, cancel, auto_approve).await;
+    let details = permission_details(&serde_json::to_value(&request.tool_call)?, None);
+    let decided =
+        decide_permission(&request, details, request_id, sink, cancel, auto_approve).await;
     let result = match &decided {
         Ok(Some(label)) => json!({ "action": "accept", "content": { "value": label } }),
         _ => json!({ "action": "cancel" }),
@@ -4072,6 +4108,7 @@ fn auto_select_permission_option(
 async fn emit_auto_permission(
     sink: &DriverEventSink,
     request: &RequestPermissionRequest,
+    details: Value,
     provider_request_id: String,
     outcome: &str,
     option_id: &str,
@@ -4084,7 +4121,7 @@ async fn emit_auto_permission(
             "providerRequestId": provider_request_id,
             "kind": "tool",
             "title": "Allow ACP tool call?",
-            "details": serde_json::to_value(&request.tool_call)?,
+            "details": details,
             "options": serde_json::to_value(&request.options)?,
             "autoApproved": true,
         }),

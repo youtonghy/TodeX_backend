@@ -995,7 +995,8 @@ mod tests {
             .events()
             .await
             .iter()
-            .any(|event| event.event_type == "permission.requested"));
+            .any(|event| event.event_type == "permission.requested"
+                && event.payload["details"]["command"] == "echo hello > note.txt"));
         cancel.send(true).unwrap();
         assert!(task.await.unwrap().unwrap().cancelled);
         fixture.finish().await;
@@ -1157,6 +1158,11 @@ mod tests {
             .into_iter()
             .find(|event| event.event_type == "permission.requested")
             .expect("approval brokered");
+        assert_eq!(requested.payload["details"]["tool_name"], "write");
+        assert_eq!(
+            requested.payload["details"]["inputPreview"],
+            "Path: w.txt\nContent:\nhi"
+        );
         let kinds: Vec<_> = requested.payload["options"]
             .as_array()
             .unwrap()
