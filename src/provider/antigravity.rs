@@ -11,6 +11,10 @@
 //!   variant id (`gemini-3.8-flash-low`, the TodeX model plus its effort);
 //!   agy sets `thought_level` from it, and restores neither model nor mode on
 //!   `session/resume`, so both are restated every turn.
+//! - agy's Orchestrator models have no effort over ACP (checked with 1.5.26):
+//!   `thought_level` is rejected for them, and the planner and executor
+//!   choices under `orchestrator` in agy's settings (`--settings` included)
+//!   only apply outside `agy acp`. The catalog offers no effort for them.
 //! - Permission modes map onto agy's session modes: `plan` and `auto` are
 //!   agy's own, `ask` and `full-access` run `default`, where agy asks through
 //!   `session/request_permission`; TodeX answers `full-access` itself and
@@ -192,7 +196,7 @@ fn reported_wait(error: &str) -> Option<SignedDuration> {
 
 /// Effort suffixes `agy models` appends to one model's variants
 /// (`gemini-3.8-flash-high`), lowest first.
-const EFFORT_SUFFIXES: [&str; 3] = ["low", "medium", "high"];
+const EFFORT_SUFFIXES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a turn waits for the model catalog to pick a variant before
 /// passing the selected model id unchanged.
@@ -746,6 +750,51 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
                     Some("gpt".to_owned()),
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn extra_high_is_an_effort_and_orchestrators_have_none() {
+        let models = parse_models(
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n\
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
+        );
+        let names: Vec<_> = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.display_name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("gemini-4-neon", "Gemini 4 Neon"),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+                ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ]
+        );
+        let neon = &models[0].supported_reasoning_efforts;
+        assert_eq!(neon, &["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            models[0].default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            variant_id("gemini-4-neon", Some(neon), Some("xhigh")),
+            "gemini-4-neon-xhigh"
+        );
+        // An effort left over from another model must not reach agy.
+        let orchestrator = &models[1].supported_reasoning_efforts;
+        assert!(orchestrator.is_empty());
+        assert_eq!(
+            variant_id(
+                "gemini-pro-orchestrator-neon",
+                Some(orchestrator),
+                Some("xhigh")
+            ),
+            "gemini-pro-orchestrator-neon"
         );
     }
 
