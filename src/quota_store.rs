@@ -90,8 +90,9 @@ impl QuotaStore {
 /// window at 100 % with `allowed` / `allowed_warning` still serves requests,
 /// for example from extra usage. Without a status (Codex), some window must be
 /// at 100 % and the account must not be drawing on overage. The latest reset
-/// among the full windows decides; a rejection without one falls back to the
-/// top-level `resetsAt`. `None` when nothing is exhausted or no reset time is
+/// among the full windows decides, unless a rejection names its own reset in
+/// the top-level `resetsAt` (Antigravity, whose model groups have separate
+/// windows); a rejection without either falls back to `raw.resetsAt`. `None` when nothing is exhausted or no reset time is
 /// known.
 fn exhausted_until(payload: &Value) -> Option<Timestamp> {
     let windows = payload
@@ -110,9 +111,11 @@ fn exhausted_until(payload: &Value) -> Option<Timestamp> {
         .filter_map(|window| reset_instant(window.get("resetsAt")?))
         .max();
     match payload.get("status").and_then(Value::as_str) {
-        Some("rejected") => {
-            full_window_reset.or_else(|| payload.pointer("/raw/resetsAt").and_then(reset_instant))
-        }
+        Some("rejected") => payload
+            .get("resetsAt")
+            .and_then(reset_instant)
+            .or(full_window_reset)
+            .or_else(|| payload.pointer("/raw/resetsAt").and_then(reset_instant)),
         Some(_) => None,
         None if payload.get("isUsingOverage").and_then(Value::as_bool) == Some(true) => None,
         None => full_window_reset,
@@ -300,6 +303,15 @@ mod tests {
         });
         assert_eq!(
             exhausted_until(&bare_rejection),
+            Timestamp::new(1791279000, 0).ok()
+        );
+        // Another model group's full window does not outlast the named reset.
+        assert_eq!(
+            exhausted_until(&json!({
+                "status": "rejected",
+                "resetsAt": 1791279000,
+                "windows": [{ "id": "3p-weekly", "usedPercent": 100.0, "resetsAt": 1792694011 }],
+            })),
             Timestamp::new(1791279000, 0).ok()
         );
         assert_eq!(

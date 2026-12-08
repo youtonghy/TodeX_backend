@@ -35,7 +35,7 @@ pub(super) mod questions;
 pub(crate) use integration::{config_dir as integration_dir, remove as remove_integration};
 
 use async_trait::async_trait;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -157,13 +157,37 @@ fn todex_mcp_permission(params: &Value) -> bool {
 }
 
 /// agy ends a failed turn (quota, sign-in) as `end_turn` without usage, its
-/// error streamed as message text behind a warning sign.
+/// error streamed as message text behind a warning sign. A turn that fails
+/// midway has streamed other text before it. Should the response carry the
+/// usage of the calls made until then, only agy's own quota message counts.
 fn agy_turn_error(result: &Value, text: &str) -> Option<String> {
-    if result.get("usage").is_some() {
+    let text = text.trim();
+    let error = match text.strip_prefix(ERROR_SIGN) {
+        Some(error) => error,
+        None => text.rsplit_once(&format!("\n{ERROR_SIGN}"))?.1,
+    };
+    let error = error.trim_start_matches('\u{fe0f}').trim();
+    if error.is_empty() || (result.get("usage").is_some() && !is_quota_message(error)) {
         return None;
     }
-    let error = text.trim().strip_prefix('\u{26a0}')?.trim();
-    (!error.is_empty()).then(|| error.to_owned())
+    Some(error.to_owned())
+}
+
+const ERROR_SIGN: char = '\u{26a0}';
+
+/// agy's one-line "Individual quota reached. … Resets in 35m7s."
+fn is_quota_message(error: &str) -> bool {
+    !error.contains('\n') && error.contains("quota reached") && reported_wait(error).is_some()
+}
+
+/// The wait a quota message names ("Resets in 35m7s.").
+fn reported_wait(error: &str) -> Option<SignedDuration> {
+    let (_, wait) = error.rsplit_once("Resets in ")?;
+    wait.split_whitespace()
+        .next()?
+        .trim_end_matches('.')
+        .parse()
+        .ok()
 }
 
 /// Effort suffixes `agy models` appends to one model's variants
@@ -415,19 +439,23 @@ async fn fail_turn(
     sink: &DriverEventSink,
 ) -> AppError {
     if is_quota_error(detail) {
-        match fetch_usage(&driver.binary, &driver.env_allowlist).await {
-            Ok(usage) => {
-                if let Some(until) = exhausted_until(&usage, model) {
-                    if let Err(error) = sink
-                        .emit("quota.updated", rejected_quota(&usage, until))
-                        .await
-                    {
-                        return error;
-                    }
-                }
-            }
+        let reported =
+            reported_wait(detail).and_then(|wait| Timestamp::now().checked_add(wait).ok());
+        let usage = match fetch_usage(&driver.binary, &driver.env_allowlist).await {
+            Ok(usage) => usage,
             Err(error) => {
-                tracing::warn!(%error, "could not read Antigravity quota after a limit error")
+                tracing::warn!(%error, "could not read Antigravity quota after a limit error");
+                Value::Null
+            }
+        };
+        // `/usage` may lag behind the rejection; the message names only one
+        // of several exhausted windows.
+        if let Some(until) = exhausted_until(&usage, model).max(reported) {
+            if let Err(error) = sink
+                .emit("quota.updated", rejected_quota(&usage, until))
+                .await
+            {
+                return error;
             }
         }
     }
@@ -608,6 +636,8 @@ pub(crate) fn quota_payload(usage: &Value) -> Value {
 fn rejected_quota(usage: &Value, until: Timestamp) -> Value {
     let mut payload = quota_payload(usage);
     payload["status"] = json!("rejected");
+    // Other model groups may be exhausted for longer.
+    payload["resetsAt"] = json!(until.as_second());
     payload["raw"] = json!({ "resetsAt": until.as_second(), "usage": usage });
     payload
 }
@@ -783,13 +813,36 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         );
         // A real answer reports usage, even one that mentions a warning sign.
         assert_eq!(
-            agy_turn_error(&json!({"stopReason": "end_turn", "usage": {}}), text),
+            agy_turn_error(
+                &json!({"stopReason": "end_turn", "usage": {}}),
+                "\u{26a0} Back up first."
+            ),
             None
         );
         assert_eq!(
             agy_turn_error(&json!({"stopReason": "end_turn"}), "Hi"),
             None
         );
+    }
+
+    #[test]
+    fn a_quota_error_after_other_text_fails_the_turn() {
+        let error = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 35m7s.";
+        let text = format!("Now the tests.\n\u{26a0} {error}\n");
+        for result in [json!({}), json!({"usage": {}})] {
+            assert_eq!(agy_turn_error(&result, &text).as_deref(), Some(error));
+        }
+        let warning = "Done.\n\u{26a0} The quota reached its maximum.";
+        assert_eq!(agy_turn_error(&json!({"usage": {}}), warning), None);
+        assert_eq!(
+            reported_wait(error),
+            Some(SignedDuration::from_secs(35 * 60 + 7))
+        );
+        assert_eq!(
+            reported_wait("Resets in 153h18m26s."),
+            Some(SignedDuration::from_secs(153 * 3600 + 18 * 60 + 26))
+        );
+        assert_eq!(reported_wait("Your AI credits balance is too low."), None);
     }
 
     #[test]
@@ -1522,6 +1575,33 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
                 .expect("quota.updated");
             assert_eq!(quota["status"], "rejected");
             fixture.finish().await;
+        }
+
+        /// The limit is hit after text and tool calls, and `/usage` does not
+        /// show it yet: the message's own reset time counts.
+        #[tokio::test]
+        async fn a_quota_error_midway_records_the_reset_it_names() {
+            for prompt in ["QUOTA_MIDWAY", "QUOTA_MIDWAY_USAGE"] {
+                let fixture = Fixture::new().await;
+                let before = Timestamp::now().as_second();
+                let error = fixture
+                    .run("turn-1", prompt, "ask", "implement")
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("Individual quota reached"), "{error}");
+                let quota = fixture
+                    .events()
+                    .await
+                    .into_iter()
+                    .find(|(kind, _)| kind == "quota.updated")
+                    .map(|(_, payload)| payload)
+                    .expect("quota.updated");
+                assert_eq!(quota["status"], "rejected");
+                let wait = quota["resetsAt"].as_i64().unwrap() - before;
+                assert!((2107..2107 + 60).contains(&wait), "{wait}");
+                fixture.finish().await;
+            }
         }
 
         #[tokio::test]

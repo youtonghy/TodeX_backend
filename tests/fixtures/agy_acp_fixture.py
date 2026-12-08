@@ -18,6 +18,8 @@ to agy-requests.jsonl, both next to itself.
     SLOW <seconds>  like anything else, after waiting that long
     FAIL <message>  a JSON-RPC error
     QUOTA           agy's quota error as message text
+    QUOTA_MIDWAY    the same after long text and a tool call;
+                    QUOTA_MIDWAY_USAGE also reports usage
     PERMISSION      a write_file call that asks permission first
     EARLY_PERMISSION  ends the prompt while its permission is still unanswered
     BACKGROUND_PERMISSION  ends the prompt, then asks permission during background work
@@ -222,6 +224,17 @@ def prompt(request_id, params):
                "\n⚠ Individual quota reached. Please upgrade your subscription to "
                "increase your limits. Resets in 1h.\n"})
         finish(usage=False)
+        return
+    if text in ("QUOTA_MIDWAY", "QUOTA_MIDWAY_USAGE"):
+        raw = {"CommandLine": "echo hi"}
+        update("agent_message_chunk", content={"type": "text", "text": "Working on it. " * 400})
+        tool_call("tool_call", "call-quota", "run_command", raw, "in_progress")
+        tool_call("tool_call_update", "call-quota", "run_command", raw, "completed")
+        update("agent_message_chunk", content={"type": "text", "text": "进展顺利。" * 400})
+        update("agent_message_chunk", content={"type": "text", "text":
+               "\n⚠ Individual quota reached. Please upgrade your subscription to "
+               "increase your limits. Resets in 35m7s.\n"})
+        finish(usage=text == "QUOTA_MIDWAY_USAGE")
         return
     if text in ("PERMISSION", "EARLY_PERMISSION", "BACKGROUND_PERMISSION"):
         raw = {"Content": "hi", "Path": os.path.join(os.getcwd(), "hello.txt")}

@@ -172,7 +172,7 @@ pub(super) struct AcpQuirks {
     pub auto_mode_fallback: Option<&'static str>,
     /// A prompt response the agent reports as a normal end of turn although
     /// the turn failed (its error streamed as message text): the error, from
-    /// the response and the turn's message text.
+    /// the response and the end of the turn's message text.
     pub turn_error: Option<fn(&Value, &str) -> Option<String>>,
     /// Reattach with `session/resume` (no history replay) when advertised.
     pub prefer_resume: bool,
@@ -730,13 +730,22 @@ pub(super) struct AcpConnectionState {
     /// Set when the last turn's cancel completed cleanly; see
     /// [`AcpConnectionState::take_clean_cancel`].
     clean_cancel: bool,
-    /// The running turn's agent message text (up to [`TURN_TEXT_LIMIT`]),
-    /// for `quirks.turn_error`.
+    /// The running turn's agent message text since its last tool call, at
+    /// most the last [`TURN_TEXT_LIMIT`] bytes, for `quirks.turn_error`.
     turn_text: String,
 }
 
 /// How much of a turn's message text `quirks.turn_error` sees.
 const TURN_TEXT_LIMIT: usize = 4096;
+
+/// Appends to a turn's message text, dropping its start beyond
+/// [`TURN_TEXT_LIMIT`]: an error that ends the turn comes last.
+fn push_turn_text(turn_text: &mut String, text: &str) {
+    turn_text.push_str(text);
+    let excess = turn_text.len().saturating_sub(TURN_TEXT_LIMIT);
+    let start = turn_text.ceil_char_boundary(excess);
+    turn_text.drain(..start);
+}
 
 /// Minimum spacing between in-progress snapshots of one tool call. Streaming
 /// shell output otherwise journals the whole accumulated output per line.
@@ -2637,14 +2646,13 @@ pub(super) async fn handle_acp_message(
                 payload["subagentId"] = json!(agent_id);
             }
         }
-        if event_type == "message.delta" && connection.turn_text.len() < TURN_TEXT_LIMIT {
-            if let Some(text) = payload.pointer("/content/text").and_then(Value::as_str) {
-                let room = TURN_TEXT_LIMIT - connection.turn_text.len();
-                let end = (0..=text.len().min(room))
-                    .rev()
-                    .find(|end| text.is_char_boundary(*end))
-                    .unwrap_or(0);
-                connection.turn_text.push_str(&text[..end]);
+        if quirks.turn_error.is_some() {
+            if event_type == "tool.started" {
+                connection.turn_text.clear();
+            } else if event_type == "message.delta" {
+                if let Some(text) = payload.pointer("/content/text").and_then(Value::as_str) {
+                    push_turn_text(&mut connection.turn_text, text);
+                }
             }
         }
         if matches!(event_type, "message.delta" | "thought.delta")
