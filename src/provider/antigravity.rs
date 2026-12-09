@@ -26,6 +26,11 @@
 //!   `user_input` request in every mode; see [`questions`].
 //! - agy streams a failed turn's error (quota, sign-in) as message text and
 //!   ends it like a normal one, without usage; see [`agy_turn_error`].
+//! - `invoke_subagent` returns at once; the subagent's own tool calls (and
+//!   their approvals) then stream in the parent session with a
+//!   `<subagent conversation id>:` `toolCallId` prefix, while its text,
+//!   thoughts and outcome do not (checked with 1.5.27). Those calls become
+//!   `subagent.*` runs that end with the turn.
 //!
 //! TodeX's MCP servers reach agy through `session/new`'s `mcpServers`.
 //! Earlier TodeX versions drove agy's print mode through a global hook and
@@ -133,6 +138,8 @@ pub(super) const ACP_QUIRKS: AcpQuirks = AcpQuirks {
     session_mode: Some(antigravity_session_mode),
     // Without it agy prints its questions as text and ends the turn.
     form_elicitation: true,
+    // A subagent's tool calls stream as `<subagent id>:call_…`.
+    child_tool_subagents: true,
     ..PLAIN_ACP
 };
 

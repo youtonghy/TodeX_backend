@@ -211,6 +211,10 @@ pub(super) struct AcpQuirks {
     /// omp's `task` tool reports its subagents in `rawOutput.details`; they
     /// become `subagent.*` events next to the tool card.
     pub task_subagents: bool,
+    /// A subagent's own tool calls arrive in the parent session with a
+    /// `<subagent conversation id>:` `toolCallId` prefix (agy); they are
+    /// grouped into `subagent.*` runs closed when the turn ends.
+    pub child_tool_subagents: bool,
 }
 
 /// Whether an auth method runs headless, and the sign-in hint otherwise.
@@ -259,6 +263,7 @@ pub(super) const PLAIN_ACP: AcpQuirks = AcpQuirks {
     steer_acknowledged: steer_queued,
     form_elicitation: false,
     task_subagents: false,
+    child_tool_subagents: false,
 };
 
 /// The `{"status":"queued"}` acknowledgement of Grok's `_x.ai/interject`.
@@ -727,6 +732,10 @@ pub(super) struct AcpConnectionState {
     /// snapshot emitted for it (`None` once it settled).
     task_calls: BTreeSet<String>,
     task_subagents: BTreeMap<String, Option<Value>>,
+    /// Subagents this turn whose tool calls carried their id as a
+    /// `toolCallId` prefix, with the number of tool calls seen; closed when
+    /// the turn ends (`quirks.child_tool_subagents`).
+    child_subagents: BTreeMap<String, u64>,
     /// Set when the last turn's cancel completed cleanly; see
     /// [`AcpConnectionState::take_clean_cancel`].
     clean_cancel: bool,
@@ -898,19 +907,97 @@ pub(super) async fn run_acp_turn_controlled(
     connection: &mut AcpConnectionState,
     controls: Option<&mut mpsc::Receiver<PendingProviderControl>>,
 ) -> Result<DriverTurnResult, AppError> {
+    let provider = context.manifest.provider;
     let result = run_acp_turn_steps(
         process, context, prompt, sink, cancel, options, connection, controls,
     )
     .await;
-    // Throttled tool progress belongs to this turn and must precede its end.
-    match connection.flush_tool_updates(true).await {
+    // Throttled tool progress belongs to this turn and must precede its end,
+    // and so do the ends of the subagents it ran.
+    let flushed = match connection.flush_tool_updates(true).await {
+        Ok(()) => close_child_subagents(sink, provider, &result, connection).await,
+        Err(error) => Err(error),
+    };
+    match flushed {
         Ok(()) => result,
         Err(error) if result.is_ok() => Err(error),
         Err(error) => {
-            tracing::error!(error = %error, "failed to persist ACP tool progress");
+            tracing::error!(error = %error, "failed to persist the end of ACP tool progress");
             result
         }
     }
+}
+
+/// The `toolCallId` prefix agy gives a subagent's own tool calls: the
+/// subagent's conversation id, as in `<uuid>:call_…` (agy 1.5.27). The root
+/// agent's calls (`call_…`) have none.
+fn child_subagent_of_tool(tool_id: &str) -> Option<&str> {
+    let (prefix, rest) = tool_id.split_once(':')?;
+    (prefix.len() == 36 && !rest.is_empty() && uuid::Uuid::try_parse(prefix).is_ok())
+        .then_some(prefix)
+}
+
+/// The `subagent.*` event a subagent's tool call adds: `subagent.started` the
+/// first time the subagent shows, `subagent.updated` for each later call.
+/// Updates of a known call add nothing.
+fn child_subagent_event(
+    provider: ProviderKind,
+    update_type: &str,
+    agent_id: &str,
+    tool: &Value,
+    connection: &mut AcpConnectionState,
+) -> Option<(&'static str, Value)> {
+    let event_type = match connection.child_subagents.get_mut(agent_id) {
+        None => {
+            connection.child_subagents.insert(agent_id.to_owned(), 1);
+            "subagent.started"
+        }
+        Some(count) if update_type == "tool_call" => {
+            *count += 1;
+            "subagent.updated"
+        }
+        Some(_) => return None,
+    };
+    let tool_count = connection.child_subagents[agent_id];
+    Some((
+        event_type,
+        json!({
+            "provider": provider.as_str(), "source": "provider", "scope": "message",
+            "subagentId": agent_id, "agentId": agent_id, "status": "running",
+            "usage": { "toolCount": tool_count },
+            "metadata": { "toolCount": tool_count, "lastTool": tool.get("title").or_else(|| tool.get("toolName")) },
+        }),
+    ))
+}
+
+/// Ends the turn's prefix-grouped subagents with the turn: agy ends a turn
+/// only once its subagents are idle, and reports no per-subagent outcome.
+async fn close_child_subagents(
+    sink: &DriverEventSink,
+    provider: ProviderKind,
+    result: &Result<DriverTurnResult, AppError>,
+    connection: &mut AcpConnectionState,
+) -> Result<(), AppError> {
+    if connection.child_subagents.is_empty() {
+        return Ok(());
+    }
+    let (event_type, status) = match result {
+        Ok(turn) if turn.cancelled => ("subagent.cancelled", "cancelled"),
+        Ok(_) => ("subagent.completed", "completed"),
+        Err(AppError::TurnCancelled) => ("subagent.cancelled", "cancelled"),
+        Err(_) => ("subagent.failed", "failed"),
+    };
+    for agent_id in std::mem::take(&mut connection.child_subagents).into_keys() {
+        sink.emit(
+            event_type,
+            json!({
+                "provider": provider.as_str(), "source": "provider", "scope": "message",
+                "subagentId": agent_id, "agentId": agent_id, "status": status,
+            }),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2546,6 +2633,20 @@ pub(super) async fn handle_acp_message(
                 if quirks.subagents {
                     if let Some(agent_id) = devin_subagent_context(&update) {
                         normalized["subagentId"] = json!(agent_id);
+                    }
+                }
+                if quirks.child_tool_subagents {
+                    if let Some(agent_id) = child_subagent_of_tool(tool_id) {
+                        normalized["subagentId"] = json!(agent_id);
+                        if let Some((event_type, payload)) = child_subagent_event(
+                            provider,
+                            update_type,
+                            agent_id,
+                            &normalized,
+                            connection,
+                        ) {
+                            sink.emit(event_type, payload).await?;
+                        }
                     }
                 }
                 if !tool_id.is_empty() {
@@ -4857,6 +4958,221 @@ mod tests {
         assert!(events[6].1.get("subagentId").is_none());
         assert!(connection.subagents.is_empty());
         process.terminate().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn child_subagent_prefix_is_a_hyphenated_uuid() {
+        let id = "c5d1c2ec-362e-40d1-a2a0-f713260b44b8";
+        assert_eq!(child_subagent_of_tool(&format!("{id}:call_77")), Some(id));
+        for tool_id in [
+            "call_16192488400278879223",
+            "c5d1c2ec362e40d1a2a0f713260b44b8:call_77",
+            "c5d1c2ec-362e-40d1-a2a0-f713260b44b8:",
+            "mcp:server:tool",
+            "",
+        ] {
+            assert_eq!(child_subagent_of_tool(tool_id), None, "{tool_id}");
+        }
+    }
+
+    /// Frames as agy 1.5.27 streams a subagent run: the root's
+    /// `invoke_subagent` returns at once, then the subagent's own calls
+    /// arrive prefixed with its conversation id.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_subagent_tool_calls_group_into_subagent_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "todex-acp-agy-subagent-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::conversation::ConversationStore::new(root.join("data"))
+            .await
+            .unwrap();
+        let manifest = store
+            .create(crate::conversation::ConversationManifest::new(
+                ProviderKind::Antigravity,
+                root.clone(),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        let sink = DriverEventSink::new(
+            store.clone(),
+            crate::conversation::ConversationEventHub::default(),
+            crate::provider::types::PermissionBroker::default(),
+            &manifest.id,
+        )
+        .with_turn_id("turn-1");
+        let mut process = JsonLineProcess::spawn(&CommandSpec::new("/bin/cat", &root))
+            .await
+            .unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut connection = AcpConnectionState::default();
+        let child = "c5d1c2ec-362e-40d1-a2a0-f713260b44b8";
+        let update = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":update}});
+        let command = |id: &str, status: &str, sequence: &str| {
+            update(
+                json!({"sessionUpdate": sequence, "toolCallId": id, "name": "run_command",
+                "status": status, "kind": "execute", "title": "echo hi",
+                "rawInput": {"CommandLine": "echo hi"}}),
+            )
+        };
+        for message in [
+            update(
+                json!({"sessionUpdate":"tool_call","toolCallId":"call_1","name":"invoke_subagent",
+                "status":"in_progress","kind":"other","title":"Run invoke_subagent",
+                "rawInput":{"Prompt":"echo","Role":"Command Runner","TypeName":"self"}}),
+            ),
+            update(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"call_1","name":"invoke_subagent",
+                "status":"completed","kind":"other","title":"Run invoke_subagent"}),
+            ),
+            command(&format!("{child}:call_2"), "pending", "tool_call"),
+            command(&format!("{child}:call_2"), "completed", "tool_call_update"),
+            command(&format!("{child}:call_3"), "pending", "tool_call"),
+            command("call_4", "pending", "tool_call"),
+        ] {
+            handle_acp_message(
+                &mut process,
+                message,
+                &sink,
+                &mut cancel,
+                ProviderKind::Antigravity,
+                true,
+                AutoApprove::Mediate,
+                &mut connection,
+            )
+            .await
+            .unwrap();
+        }
+        let turn = Ok(DriverTurnResult {
+            native_session_id: Some("s".to_owned()),
+            stop_reason: "end_turn".to_owned(),
+            cancelled: false,
+        });
+        close_child_subagents(&sink, ProviderKind::Antigravity, &turn, &mut connection)
+            .await
+            .unwrap();
+
+        let history = store.complete_history(&manifest.id).await.unwrap();
+        let events: Vec<_> = history
+            .iter()
+            .map(|event| (event.event_type.as_str(), event.payload.clone()))
+            .collect();
+        assert_eq!(
+            events.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            [
+                "tool.started",
+                "tool.updated",
+                "subagent.started",
+                "tool.started",
+                "tool.updated",
+                "subagent.updated",
+                "tool.started",
+                "tool.started",
+                "subagent.completed",
+            ]
+        );
+        assert!(events[0].1.get("subagentId").is_none());
+        assert_eq!(events[2].1["subagentId"], child);
+        assert_eq!(events[2].1["status"], "running");
+        assert_eq!(events[2].1["metadata"]["toolCount"], 1);
+        assert_eq!(events[3].1["subagentId"], child);
+        assert_eq!(events[4].1["subagentId"], child);
+        assert_eq!(events[5].1["metadata"]["toolCount"], 2);
+        assert_eq!(events[5].1["usage"]["toolCount"], 2);
+        assert_eq!(events[6].1["subagentId"], child);
+        assert!(events[7].1.get("subagentId").is_none());
+        assert_eq!(events[8].1["subagentId"], child);
+        assert_eq!(events[8].1["status"], "completed");
+        assert!(connection.child_subagents.is_empty());
+        process.terminate().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_subagents_end_with_the_turn_outcome() {
+        let root = std::env::temp_dir().join(format!(
+            "todex-acp-agy-subagent-end-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::conversation::ConversationStore::new(root.join("data"))
+            .await
+            .unwrap();
+        let manifest = store
+            .create(crate::conversation::ConversationManifest::new(
+                ProviderKind::Antigravity,
+                root.clone(),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        let sink = DriverEventSink::new(
+            store.clone(),
+            crate::conversation::ConversationEventHub::default(),
+            crate::provider::types::PermissionBroker::default(),
+            &manifest.id,
+        )
+        .with_turn_id("turn-1");
+        let mut connection = AcpConnectionState::default();
+        let ended = |cancelled| {
+            Ok(DriverTurnResult {
+                native_session_id: None,
+                stop_reason: "end_turn".to_owned(),
+                cancelled,
+            })
+        };
+        for (result, expected) in [
+            (ended(true), "cancelled"),
+            (Err(AppError::TurnCancelled), "cancelled"),
+            (
+                Err(AppError::ProviderUnavailable("quota".to_owned())),
+                "failed",
+            ),
+        ] {
+            connection.child_subagents.insert(expected.to_owned(), 1);
+            close_child_subagents(&sink, ProviderKind::Antigravity, &result, &mut connection)
+                .await
+                .unwrap();
+            assert!(connection.child_subagents.is_empty());
+        }
+        // Nothing open: the turn adds no subagent events.
+        close_child_subagents(
+            &sink,
+            ProviderKind::Antigravity,
+            &ended(false),
+            &mut connection,
+        )
+        .await
+        .unwrap();
+
+        let history = store.complete_history(&manifest.id).await.unwrap();
+        let ends: Vec<_> = history
+            .iter()
+            .map(|event| {
+                (
+                    event.event_type.as_str(),
+                    event.payload["status"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                ("subagent.cancelled", "cancelled".to_owned()),
+                ("subagent.cancelled", "cancelled".to_owned()),
+                ("subagent.failed", "failed".to_owned()),
+            ]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
