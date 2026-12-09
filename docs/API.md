@@ -323,8 +323,8 @@ HTTP 响应在请求携带 `Accept-Encoding: gzip` 且响应体不小于 1 KiB �
 ```json
 {
   "policy": { "enabled": false, "maxAgeDays": null, "maxTotalBytes": null },
-  "lastRun": { "at": "2026-10-11T08:00:00Z", "trigger": "auto", "deleted": 3, "freedBytes": 1024, "error": null },
-  "nextRunAt": "2026-10-11T09:00:00Z"
+  "lastRun": { "at": "2026-10-11T04:00:00Z", "trigger": "auto", "deleted": 3, "freedBytes": 1024, "error": null },
+  "nextRunAt": "2026-10-12T04:00:00Z"
 }
 ```
 
@@ -341,7 +341,7 @@ HTTP 响应在请求携带 `Accept-Encoding: gzip` 且响应体不小于 1 KiB �
 - 容量规则：执行年龄规则后，若该 tenant 剩余总占用仍大于 `maxTotalBytes`，按 `updatedAt` 从旧到新继续删除可删除的会话，直到总占用不大于 `maxTotalBytes`；活动会话计入总占用但不会被删除，因此总占用可能仍高于上限。
 - 每次删除都执行与单独删除相同的清理（Provider 会话以 `conversation_cleanup` 原因关闭、移除追加队列、撤销 MCP 授权、关闭 hub 通道）。
 
-后台任务随服务启动，首次在启动约 5 分钟后运行，此后每小时运行一次，对每个已启用策略的 tenant 执行上述清理并以 `trigger: "auto"` 记录 `lastRun`（失败写入 `lastRun.error` 并记入日志）。`PUT` 保存为启用的策略会唤醒后台任务尽快运行一次，但 `PUT` 响应不等待清理完成。服务停止时后台任务随之终止。该策略与配置项 `history_retention_days`（`--history-retention-days`，按天对全部 tenant 的每日保留清理）相互独立，可以同时生效。
+后台任务随服务启动，每天按服务端本地时间凌晨 04:00 执行一次（启动时直接排期到下一个凌晨 04:00，不在启动后立即运行；每分钟重读系统墙钟，若宿主机休眠越过计划时间则在唤醒后补跑一次并排期到次日 04:00），对每个已启用策略的 tenant 执行上述清理并以 `trigger: "auto"` 记录 `lastRun`（失败写入 `lastRun.error` 并记入日志）。`PUT` 保存为启用的策略会唤醒后台任务尽快运行一次，但 `PUT` 响应不等待清理完成，完成后下一次仍排期到下一个凌晨 04:00。服务停止时后台任务随之终止。该策略与配置项 `history_retention_days`（`--history-retention-days`，按天对全部 tenant 的每日保留清理）相互独立，可以同时生效。
 
 ### Agent 原生历史（`/v2/native-history/*`）
 

@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use jiff::Timestamp;
+use jiff::{tz::TimeZone, SignedDuration, Timestamp};
 
 use crate::time::TimestampExt;
 use serde::{Deserialize, Serialize};
@@ -29,10 +29,10 @@ use crate::{
 
 pub const HISTORY_CLEANUP_FILE: &str = "history-cleanup.json";
 const FILE_VERSION: u32 = 1;
-/// The first automatic pass runs this long after the daemon starts.
-const FIRST_PASS_DELAY: Duration = Duration::from_secs(5 * 60);
-/// Time between automatic passes.
-const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Local wall-clock hour for the daily automatic cleanup pass (04:00).
+const DAILY_PASS_HOUR: i8 = 4;
+/// Fallback delay if calendar arithmetic ever overflows at extreme dates.
+const FALLBACK_PASS_INTERVAL: SignedDuration = SignedDuration::from_hours(24);
 /// The scheduler re-reads the wall clock at least this often, so a pass
 /// stays on time across machine sleep (which pauses monotonic timers).
 const CLOCK_CHECK: Duration = Duration::from_secs(60);
@@ -369,12 +369,45 @@ pub async fn run_policy(
     outcome.map(|report| (report, run))
 }
 
-/// Starts the automatic pass: first [`FIRST_PASS_DELAY`] after start, then
-/// every [`PASS_INTERVAL`], and promptly after a policy is enabled.
+/// Next daily pass at [`DAILY_PASS_HOUR`]:00 in the backend's local time zone.
+fn next_daily_pass(now: Timestamp) -> Timestamp {
+    next_daily_pass_in_zone(now, &TimeZone::system())
+}
+
+fn next_daily_pass_in_zone(now: Timestamp, zone: &TimeZone) -> Timestamp {
+    next_daily_pass_at(now, zone, DAILY_PASS_HOUR)
+}
+
+fn next_daily_pass_at(now: Timestamp, zone: &TimeZone, hour: i8) -> Timestamp {
+    let today = now.to_zoned(zone.clone()).date();
+    if let Some(candidate) = daily_pass_on(today, zone, hour) {
+        if candidate > now {
+            return candidate;
+        }
+    }
+    if let Ok(tomorrow) = today.tomorrow() {
+        if let Some(candidate) = daily_pass_on(tomorrow, zone, hour) {
+            if candidate > now {
+                return candidate;
+            }
+        }
+    }
+    now.checked_add(FALLBACK_PASS_INTERVAL)
+        .unwrap_or(Timestamp::MAX)
+}
+
+fn daily_pass_on(date: jiff::civil::Date, zone: &TimeZone, hour: i8) -> Option<Timestamp> {
+    zone.to_ambiguous_timestamp(date.at(hour, 0, 0, 0))
+        .compatible()
+        .ok()
+}
+
+/// Starts the automatic pass: scheduled once daily at 04:00 in the backend's
+/// local time zone, and promptly after a policy is enabled.
 pub fn spawn(state: AppState) -> JoinHandle<()> {
     tokio::spawn(async move {
         let cleanup = state.history_cleanup.clone();
-        let mut due = Timestamp::now() + FIRST_PASS_DELAY;
+        let mut due = next_daily_pass(Timestamp::now());
         cleanup.set_next_pass(due);
         loop {
             let wait = Duration::try_from(due.duration_since(Timestamp::now()))
@@ -388,7 +421,7 @@ pub fn spawn(state: AppState) -> JoinHandle<()> {
                 continue;
             }
             run_enabled(&state).await;
-            due = Timestamp::now() + PASS_INTERVAL;
+            due = next_daily_pass(Timestamp::now());
             cleanup.set_next_pass(due);
         }
     })
@@ -565,5 +598,64 @@ mod tests {
         cleanup.set_next_pass(exact.parse().unwrap());
         assert_eq!(cleanup.view(&enabled)["nextRunAt"], json!(exact));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn daily_pass_schedules_next_local_4am_and_handles_dst() {
+        let shanghai = TimeZone::get("Asia/Shanghai").unwrap();
+        let ts = |value: &str| value.parse::<Timestamp>().unwrap();
+
+        // Before 04:00 local runs the same day.
+        assert_eq!(
+            next_daily_pass_in_zone(ts("2026-10-11T02:30:00+08:00"), &shanghai),
+            ts("2026-10-11T04:00:00+08:00")
+        );
+        // At exact 04:00:00 or after, advances to tomorrow so it never runs twice.
+        assert_eq!(
+            next_daily_pass_in_zone(ts("2026-10-11T04:00:00+08:00"), &shanghai),
+            ts("2026-10-12T04:00:00+08:00")
+        );
+        assert_eq!(
+            next_daily_pass_in_zone(ts("2026-10-11T04:00:01+08:00"), &shanghai),
+            ts("2026-10-12T04:00:00+08:00")
+        );
+        // Year rollover.
+        assert_eq!(
+            next_daily_pass_in_zone(ts("2026-12-31T05:00:00+08:00"), &shanghai),
+            ts("2027-01-01T04:00:00+08:00")
+        );
+
+        let ny = TimeZone::get("America/New_York").unwrap();
+        // Spring forward (2024-03-10 skips 02:00): 23 real hours between 04:00 passes.
+        let spring_now = ts("2024-03-09T04:00:00-05:00");
+        let spring_next = next_daily_pass_in_zone(spring_now, &ny);
+        assert_eq!(spring_next, ts("2024-03-10T04:00:00-04:00"));
+        assert_eq!(
+            spring_next.duration_since(spring_now),
+            SignedDuration::from_hours(23)
+        );
+        // Fall back (2024-11-03 repeats 01:00): 25 real hours between 04:00 passes.
+        let fall_now = ts("2024-11-02T04:00:00-04:00");
+        let fall_next = next_daily_pass_in_zone(fall_now, &ny);
+        assert_eq!(fall_next, ts("2024-11-03T04:00:00-05:00"));
+        assert_eq!(
+            fall_next.duration_since(fall_now),
+            SignedDuration::from_hours(25)
+        );
+        // DST gap directly on the scheduled hour uses the post-gap time.
+        assert_eq!(
+            next_daily_pass_at(ts("2024-03-10T01:30:00-05:00"), &ny, 2),
+            ts("2024-03-10T03:00:00-04:00")
+        );
+        // DST fold directly on the scheduled hour uses the first occurrence and
+        // does not fire again during the repeated hour.
+        assert_eq!(
+            next_daily_pass_at(ts("2024-11-03T00:30:00-04:00"), &ny, 1),
+            ts("2024-11-03T01:00:00-04:00")
+        );
+        assert_eq!(
+            next_daily_pass_at(ts("2024-11-03T01:00:01-04:00"), &ny, 1),
+            ts("2024-11-04T01:00:00-05:00")
+        );
     }
 }
