@@ -54,6 +54,7 @@ mod server_runner;
 mod shell_integration;
 mod ssh;
 mod terminal_mirror;
+mod transcription;
 mod transport_crypto;
 use crate::time::TimestampExt;
 

@@ -834,6 +834,30 @@ daemon 按文件修改时间重新加载 key，修改无需重启就会生效。
 - 系统提示词的送达方式：Claude Code 每次启动时带 `--append-system-prompt-file=<文件>`（文件为 `$DATA_DIR/agent-presets/prompt-<sha256>.md`，0600，提示词不出现在命令行上；不再被任何预设使用且超过 1 小时的文件在修改或删除预设时清理）；Codex 在 `thread/start` 与 `thread/resume` 带 `developerInstructions`；其他 Agent（ACP 系、Pi）没有启动时的系统提示词入口，提示词以 `<agent-preset name="…">…</agent-preset>` 块放在子会话第一条消息的任务之前，约束力弱于真正的系统提示词，上下文压缩后可能淡化。Claude Code 与 Codex 每次启动时从预设库读取当前文本，因此修改预设会在子会话下次启动进程时生效；预设被删除后，子会话不再带该提示词启动。提示词为空（或只有空白）时，上面几种方式都不发送任何内容，子会话只收到任务本身。
 - 修改预设会写一条审计事件 `agent_presets.audit`（`action`：`create`、`update`、`delete`；不含系统提示词）。
 
+### 语音输入转写
+
+客户端录一段语音，后端交给用户选择的语音服务转成文字。服务密钥保存在 `$DATA_DIR/transcription.json`（0600，原子替换，`version: 1`），不下发给客户端；录音只在内存中转发，不落盘、不写日志。
+
+`GET /v2/transcription/settings`（需要设备认证）与 `PUT /v2/transcription/settings`（需要设备签名，`enable_auth = false` 时拒绝）返回：
+
+```json
+{
+  "provider": "deepseek", "language": "",
+  "openai": { "apiKey": "", "baseUrl": "", "model": "" },
+  "gemini": { "apiKey": "", "baseUrl": "", "model": "" },
+  "deepseek": { "apiKey": "__TODEX_MASKED__", "baseUrl": "", "model": "" },
+  "ready": true, "maxDurationMs": 120000
+}
+```
+
+- `provider`：`openai`、`gemini`、`deepseek` 或 `null`（关闭）。`ready` 表示所选服务已有密钥；`maxDurationMs` 是所选服务单段录音的上限（DeepSeek 120 秒，其他 240 秒）。这两个字段只读，`PUT` 时不得携带；未知字段返回 400。
+- `PUT` 整体替换设置，省略的字段恢复默认。`apiKey` 写回掩码值表示保留已存密钥；同时修改 `baseUrl` 时必须重新输入密钥（否则 400），避免已存密钥被发往新地址。
+- `baseUrl`、`model` 为空时使用默认值：OpenAI `https://api.openai.com/v1` 与 `gpt-transcribe`（可指向兼容 `POST {baseUrl}/audio/transcriptions` 的其他服务），Gemini `https://generativelanguage.googleapis.com/v1beta` 与 `gemini-3.5-transcribe`（必须是转写模型），DeepSeek `https://api.deepseek.com/v1`（`POST {baseUrl}/tools/asr`，不使用 `model` 与 `language`）。
+- `language`：预期语言代码（如 `zh`），为空时自动检测。
+- 修改设置会写一条审计事件 `transcription.audit`（只含 `provider`）。
+
+`POST /v2/transcriptions`（需要设备认证）请求体为一段 16-bit PCM WAV 原始字节（单声道或双声道，≤ 8 MiB），返回 `{ "text", "provider", "durationMs" }`；没有听到语音时 `text` 可能为空。错误：未选择服务、缺少密钥或服务拒绝密钥返回 409 `CONFLICT`；音频不是 16-bit PCM WAV 或为空返回 400；超过大小或时长上限返回 413 `PAYLOAD_TOO_LARGE`；服务限流返回 429 `RATE_LIMITED`；服务不可用或超时（120 秒）返回 503 `PROVIDER_UNAVAILABLE`。
+
 ### 鉴权、隔离与 workspace 范围
 
 **鉴权：**
@@ -986,7 +1010,7 @@ ok
 GET /v2/version
 ```
 
-该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
+该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`、`transcription`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
 
 响应字段：
 
@@ -1009,6 +1033,7 @@ GET /v2/version
 | `meshHub` | boolean | 与 `mesh` 同时出现，值为 `true`：本后端支持中心节点（mesh-v1.md「Hub」）。旧后端没有该字段，客户端据此禁用中心节点设置 |
 | `readSync` | number | 会话带共享已读位置 `readSequence`、命令与事件 `conversation.read`（当前 `1`），见「已读位置」；旧后端没有该字段 |
 | `uploadReplace` | number | `PUT /v2/uploads` 支持 `replace=true` 原地替换上传内容（当前 `1`），见「上传 prompt 附件」；旧后端没有该字段 |
+| `transcription` | number | 支持语音输入转写（当前 `1`），见「语音输入转写」；旧后端没有该字段，客户端据此隐藏语音输入 |
 | `checkpoints` | number | 每个 turn 后拍工作区检查点，支持预览与 `conversation.rollback`（当前 `1`），见「工作区检查点」；关闭、非 Unix 主机或旧后端没有该字段 |
 
 ## 本机 IPC 与本地管理 API

@@ -30,6 +30,7 @@ mod remote;
 mod routes;
 mod sealed;
 mod ssh;
+mod transcription;
 #[cfg(test)]
 mod transport_v2_tests;
 mod uploads;

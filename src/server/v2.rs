@@ -444,6 +444,7 @@ fn authenticated_routes() -> Router<AppState> {
         .merge(super::pi_mcp::routes())
         .merge(super::cli_instructions::routes())
         .merge(super::agent_presets::routes())
+        .merge(super::transcription::routes())
         .merge(super::ssh::routes())
         .merge(super::agent_desktop::routes())
         .merge(super::remote::routes())
@@ -590,6 +591,7 @@ pub(super) async fn version(
             .checkpoints_available()
             .then_some(CHECKPOINTS_VERSION),
         upload_replace: UPLOAD_REPLACE_VERSION,
+        transcription: super::transcription::TRANSCRIPTION_VERSION,
     })
 }
 
@@ -4783,6 +4785,8 @@ pub(super) struct VersionResponse {
     /// `PUT /v2/uploads?replace=true` replaces an upload's content in place.
     #[serde(rename = "uploadReplace")]
     upload_replace: u8,
+    /// Voice input: `/v2/transcription/settings` and `/v2/transcriptions`.
+    transcription: u8,
 }
 
 #[derive(Debug, Serialize)]
@@ -14041,6 +14045,70 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _) = call(signed_request(&device, "DELETE", &uri, "")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn transcription_settings_hide_keys_and_need_a_signed_device() {
+        let root = std::env::temp_dir().join(format!("todex-v2-transcription-{}", Uuid::new_v4()));
+        let state = auth_test_state(&root).await;
+        let app = crate::server::loopback_test_router(state.clone());
+        let device = enroll(&root.join("data"));
+        let call = |request: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+        let settings = "/v2/transcription/settings";
+        for (method, uri) in [
+            ("GET", settings),
+            ("PUT", settings),
+            ("POST", "/v2/transcriptions"),
+        ] {
+            let (status, _) = call(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+        let (status, initial) = call(signed_request(&device, "GET", settings, "")).await;
+        assert_eq!(status, StatusCode::OK, "{initial}");
+        assert_eq!(initial["ready"], false);
+        assert_eq!(initial["provider"], Value::Null);
+        let (status, error) =
+            call(signed_request(&device, "POST", "/v2/transcriptions", "x")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+
+        let body = json!({ "provider": "deepseek", "deepseek": { "apiKey": "sk-private" } });
+        let (status, saved) =
+            call(signed_request(&device, "PUT", settings, &body.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["ready"], true);
+        assert_eq!(saved["maxDurationMs"], 120_000);
+        assert_eq!(saved["deepseek"]["apiKey"], "__TODEX_MASKED__");
+        let (status, _) = call(signed_request(
+            &device,
+            "PUT",
+            settings,
+            &json!({ "extra": 1 }).to_string(),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Not a WAV file: refused before anything is sent.
+        let (status, _) = call(signed_request(&device, "POST", "/v2/transcriptions", "x")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&root);
     }
 
