@@ -78,6 +78,16 @@ pub fn is_loopback_host(host: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Whether `ip` belongs to this machine: loopback, or the address of one of
+/// its interfaces. A connection from such an address was opened here, as by a
+/// client that reaches the daemon at the machine's own LAN address.
+pub(crate) fn is_own_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback()
+        || if_addrs::get_if_addrs()
+            .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.ip() == ip))
+}
+
 /// Local IPv4 address the OS would use for outbound traffic, if any.
 ///
 /// Connecting a UDP socket only selects a route; no packet is sent.

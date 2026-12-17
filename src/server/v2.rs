@@ -552,6 +552,7 @@ pub(super) async fn version(
     uri: Uri,
     headers: HeaderMap,
     forwarded: Option<axum::Extension<crate::listen_addrs::Forwarded>>,
+    extensions: axum::http::Extensions,
 ) -> Json<VersionResponse> {
     let trusted = if state.config.security.enable_auth {
         state
@@ -591,12 +592,17 @@ pub(super) async fn version(
             .checkpoints_available()
             .then_some(CHECKPOINTS_VERSION),
         upload_replace: UPLOAD_REPLACE_VERSION,
+        upload_link: super::uploads::caller_may_link(&headers, &extensions)
+            .then_some(UPLOAD_LINK_VERSION),
         transcription: super::transcription::TRANSCRIPTION_VERSION,
     })
 }
 
 /// `/v2/version` `uploadReplace`: `PUT /v2/uploads?replace=true`.
 const UPLOAD_REPLACE_VERSION: u8 = 1;
+
+/// `/v2/version` `uploadLink`: `POST /v2/uploads/link`.
+const UPLOAD_LINK_VERSION: u8 = 1;
 
 /// `/v2/version` `checkpoints`: turn checkpoints, their preview and
 /// `conversation.rollback` (docs/API.md, "Checkpoints").
@@ -4785,6 +4791,10 @@ pub(super) struct VersionResponse {
     /// `PUT /v2/uploads?replace=true` replaces an upload's content in place.
     #[serde(rename = "uploadReplace")]
     upload_replace: u8,
+    /// This caller runs on the daemon's machine and may register its files
+    /// with `POST /v2/uploads/link`; absent for any other caller.
+    #[serde(rename = "uploadLink", skip_serializing_if = "Option::is_none")]
+    upload_link: Option<u8>,
     /// Voice input: `/v2/transcription/settings` and `/v2/transcriptions`.
     transcription: u8,
 }

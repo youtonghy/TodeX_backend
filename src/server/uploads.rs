@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::ipc::PeerAddr;
 use crate::prompt_uploads::{
     register_link, replace_upload, upload_root, verify_link_candidate, write_chunk,
     MAX_UPLOAD_CHUNK_BYTES,
@@ -161,10 +160,21 @@ async fn upload(
     }))
 }
 
+/// Whether the caller runs on this machine, so it may link files: an IPC
+/// peer, or one connecting from loopback or from an address of this machine
+/// that no local proxy forwarded. `GET /v2/version` tells it (`uploadLink`).
+pub(super) fn caller_may_link(headers: &HeaderMap, extensions: &Extensions) -> bool {
+    let Some(peer) = super::sealed::peer_address(extensions) else {
+        return false;
+    };
+    let own = peer.ip().is_none_or(crate::listen_addrs::is_own_address);
+    own && crate::listen_addrs::forwarded(headers, extensions, peer.ip(), &[]).is_none()
+}
+
 /// Registers a file the client has on this machine, so the prompt can name
-/// it in place (docs/API.md). Only a client on this machine may: an IPC
-/// peer, or a loopback one that no local proxy forwarded. The fingerprint
-/// then tells a loopback tunnel from another machine apart.
+/// it in place (docs/API.md). Only a client on this machine may, see
+/// [`caller_may_link`]. The fingerprint then tells another machine behind a
+/// tunnel or address translation apart.
 async fn link(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -172,11 +182,7 @@ async fn link(
     ApiJson(request): ApiJson<LinkRequest>,
 ) -> Result<Json<UploadResponse>, AppError> {
     let auth = require_auth(&state, &headers)?;
-    let peer = super::sealed::peer_address(&extensions);
-    let local = peer.is_some_and(PeerAddr::is_loopback)
-        && crate::listen_addrs::forwarded(&headers, &extensions, peer.and_then(PeerAddr::ip), &[])
-            .is_none();
-    if !local {
+    if !caller_may_link(&headers, &extensions) {
         return Err(AppError::Unauthorized(
             "only clients on this machine may link files".to_owned(),
         ));
@@ -405,6 +411,37 @@ mod tests {
             .extension(crate::server::sealed::ArrivedViaTransportV2);
         let response = send(proxied, &body).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // A client that reaches this machine at its own LAN address may, and
+        // `/v2/version` tells each caller whether it can.
+        let version = |address: std::net::IpAddr| {
+            let request = Request::builder()
+                .uri("/v2/version")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    address, 4000,
+                )))
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()["uploadLink"].clone()
+            }
+        };
+        assert_eq!(version([127, 0, 0, 1].into()).await, 1);
+        assert_eq!(version([203, 0, 113, 7].into()).await, Value::Null);
+        // Absent only on a machine without a network.
+        if let Some(own) = crate::listen_addrs::default_route_ipv4() {
+            assert_eq!(version(own.into()).await, 1);
+            let lan = signed_post(&device, &body)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    own, 4000,
+                ))))
+                .extension(crate::server::sealed::ArrivedViaTransportV2);
+            let response = send(lan, &body).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
 
         let unsigned = Request::builder()
             .method("POST")
