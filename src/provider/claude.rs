@@ -923,6 +923,10 @@ impl ProviderDriver for ClaudeDriver {
         self.sessions.stop(conversation_id).await;
     }
 
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions.idle_ids().await
+    }
+
     fn supports_background_task_stop(&self) -> bool {
         true
     }

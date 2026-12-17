@@ -320,6 +320,10 @@ impl ProviderDriver for OmpDriver {
         self.shutdown_session(conversation_id).await;
     }
 
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions.live_ids().await
+    }
+
     fn supports_runtime_stop(&self) -> bool {
         true
     }

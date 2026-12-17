@@ -126,7 +126,8 @@ impl OpencodeDriver {
             binary: config.opencode_bin.clone(),
             env_allowlist: config.opencode_env_allowlist.clone(),
             sessions: ResidentSessions::new(&PROFILE, "OpenCode")
-                .with_idle_timeout(config.provider_keepalive()),
+                .with_idle_timeout(config.provider_keepalive())
+                .with_config_restart(),
             discovery: DiscoveryCache::new(),
         }
     }
@@ -357,6 +358,10 @@ impl ProviderDriver for OpencodeDriver {
 
     async fn shutdown_session_with_reason(&self, conversation_id: &str, _reason: &str) {
         self.shutdown_session(conversation_id).await;
+    }
+
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions.live_ids().await
     }
 
     fn supports_runtime_stop(&self) -> bool {

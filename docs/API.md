@@ -153,6 +153,7 @@ POST /v2/agent-providers/{agent}/{id}/activate
 POST /v2/agent-providers/{agent}/import-live
 GET /v2/agent-providers/{agent}/export
 POST /v2/agent-providers/{agent}/import
+POST /v2/agent-providers/{agent}/restart-idle
 GET /v2/agent-providers/{agent}/{id}/models
 POST /v2/agent-providers/{agent}/{id}/models
 GET /v2/conversations
@@ -229,6 +230,8 @@ POST /v2/conversations/{conversationId}/permissions/{permissionId}
 `GET /v2/agent-providers/{agent}/export` 导出该 Agent 的全部档案，用于在多台主机间同步：`{format: "todex.agent-providers", version: 1, agent, exportedAt, providers: [{id, name, settingsConfig, websiteUrl?, category?, notes?, icon?, iconColor?, sortIndex?}]}`，**密钥为明文**（其余接口一律打码），不含时间戳与当前选中。`POST /v2/agent-providers/{agent}/import` 接受同一文件：按 `id` 覆盖同名档案、新增其余档案，文件中没有的档案保留，当前选中不变（导入与当前档案同 id 的内容会像编辑一样重写 live 配置；叠加型 Agent 的节点同步进 live 文件）。整份文件先校验（格式与版本、`agent` 与路径一致、id 唯一、名称与大小限制、不得含 `__TODEX_MASKED__`、导入后不超过 100 个档案）再写入。两者与 CLI 升级一样要求有效设备签名，并写入 `agent_providers.transfer.audit` 审计事件。
 
 `GET` 响应中按字段名模式（`api_key`/`token`/`secret`/`password`/`authorization`/`credential`/`bearer`，含 Codex/Grok `config` TOML 内的 `experimental_bearer_token`、`api_key`、Codex `http_headers` 与 Grok `extra_headers` 值及内联表中的同类字段，以及 Grok `auth.json` 各 scope 的 `key`）把密钥替换为 `__TODEX_MASKED__`；写回掩码值表示保留已存密钥，新档案不得携带掩码。`/{id}/models` 由后端携带档案凭据代理请求 `{base}/models`（Claude 与 DeepSeek Harness 的 `anthropic-messages` 路由为 `/v1/models`；Grok 取 `[models].default` 条目或其 `model_provider` 的 `base_url`/`api_key`，其次 `[endpoints].models_base_url` 与 `auth.json` 的 `xai::api_key`，仅有密钥时默认 `https://api.x.ai/v1`；订阅会话令牌不会被转发；不跟随重定向），客户端不经手真实密钥。`GET` 读取已存档案；`POST` 接受 `{"settingsConfig": {...}}` 用于保存前的预览拉取，掩码值按同 id 的已存档案或叠加型 live 节点还原。`import-live` 对独占型捕获当前 live 为新档案并记为当前（Claude Code 只捕获托管键，`matchesCurrent` 也只比较托管键，live 中的其他键不算漂移）；对叠加型把 live 中未托管节点按 `id` 收编。所有 live 写入为原子 owner-only 文件，叠加型编辑带内容 revision 校验——外部并发修改返回 `409 CONFLICT`，客户端应刷新后重试。
+
+`POST /v2/agent-providers/{agent}/restart-idle` 在该 Agent 当前无活跃 turn 时关闭其名下所有空闲常驻进程（退出原因 `config_changed`），以便新保存的账户与模型配置立即生效；若该 Agent 有正在运行的 turn 则直接跳过并返回 `{restarted: false, stoppedCount: 0, skippedBusy: true}`，单会话层面亦自动跳过存在后台任务、待处理权限弹窗、排队追问或私密/临时对话（`ephemeral`）的会话。返回 `{restarted, stoppedCount, skippedBusy}`。
 
 创建对话：
 

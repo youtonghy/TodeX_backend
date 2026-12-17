@@ -2238,6 +2238,69 @@ impl ConversationSupervisor {
         Ok(operation_id)
     }
 
+    /// Closes idle resident sessions for `provider` belonging to `owner_id` so
+    /// newly saved provider/account config and models take effect immediately.
+    /// Does nothing when `provider` currently has an active turn, and skips
+    /// conversations with pending follow-ups, pending permissions, or
+    /// ephemeral/private state whose context would be lost on restart.
+    pub async fn restart_idle_for_provider(
+        &self,
+        owner_id: &str,
+        provider: ProviderKind,
+    ) -> Result<Value, AppError> {
+        let cli = ManagedCli::from_provider(provider);
+        let has_active = || {
+            cli.map(|c| self.has_active_turns_for_cli(c))
+                .unwrap_or_else(|| {
+                    self.active
+                        .iter()
+                        .any(|entry| entry.value().provider == provider)
+                })
+        };
+        if has_active() {
+            return Ok(json!({
+                "restarted": false,
+                "stoppedCount": 0,
+                "skippedBusy": true,
+            }));
+        }
+        let driver = self.registry.driver(provider)?;
+        let candidates = driver.idle_session_ids().await;
+        let mut stopped_count = 0usize;
+        let mut skipped_busy = false;
+        for conversation_id in candidates {
+            let Ok(_guard) = self.request_gate(&conversation_id).try_lock_owned() else {
+                skipped_busy = true;
+                continue;
+            };
+            if self.active.contains_key(&conversation_id)
+                || self.permissions.has_pending(&conversation_id)
+                || self
+                    .follow_up_queues
+                    .get(&conversation_id)
+                    .is_some_and(|queue| queue.holds_items())
+            {
+                skipped_busy = true;
+                continue;
+            }
+            let Ok(manifest) = self.get_owned(owner_id, &conversation_id).await else {
+                continue;
+            };
+            if manifest.ephemeral || manifest.provider != provider {
+                continue;
+            }
+            driver
+                .shutdown_session_with_reason(&conversation_id, "config_changed")
+                .await;
+            stopped_count += 1;
+        }
+        Ok(json!({
+            "restarted": stopped_count > 0,
+            "stoppedCount": stopped_count,
+            "skippedBusy": skipped_busy,
+        }))
+    }
+
     pub async fn stop_runtime_owned(
         &self,
         owner_id: &str,
@@ -5850,6 +5913,20 @@ mod tests {
             );
         }
         assert!(supervisor.has_active_turns_for_cli(ManagedCli::Codex));
+        assert_eq!(
+            supervisor
+                .restart_idle_for_provider("local", ProviderKind::Codex)
+                .await
+                .unwrap(),
+            json!({ "restarted": false, "stoppedCount": 0, "skippedBusy": true })
+        );
+        assert_eq!(
+            supervisor
+                .restart_idle_for_provider("local", ProviderKind::Pi)
+                .await
+                .unwrap(),
+            json!({ "restarted": false, "stoppedCount": 0, "skippedBusy": false })
+        );
         for cli in [
             ManagedCli::Pi,
             ManagedCli::ClaudeCode,
@@ -5865,6 +5942,20 @@ mod tests {
         // The "managed" ACP profile still runs the Codex binary.
         supervisor.active.remove("conv-codex");
         assert!(supervisor.has_active_turns_for_cli(ManagedCli::Codex));
+        assert_eq!(
+            supervisor
+                .restart_idle_for_provider("local", ProviderKind::Codex)
+                .await
+                .unwrap(),
+            json!({ "restarted": false, "stoppedCount": 0, "skippedBusy": true })
+        );
+        assert_eq!(
+            supervisor
+                .restart_idle_for_provider("local", ProviderKind::Pi)
+                .await
+                .unwrap(),
+            json!({ "restarted": false, "stoppedCount": 0, "skippedBusy": false })
+        );
         // The remaining ACP turn runs an unmanaged executable.
         supervisor.active.remove("conv-acp-managed");
         assert!(!supervisor.has_active_turns_for_cli(ManagedCli::Codex));
@@ -8942,6 +9033,29 @@ mod tests {
             .await
             .unwrap();
         wait_until_idle(&supervisor).await;
+        // Another owner cannot stop this conversation's idle runtime.
+        assert_eq!(
+            supervisor
+                .restart_idle_for_provider("other", ProviderKind::Pi)
+                .await
+                .unwrap(),
+            json!({ "restarted": false, "stoppedCount": 0, "skippedBusy": false })
+        );
+        // Idle Pi runtime closes with `config_changed` for its owner.
+        assert_eq!(
+            supervisor
+                .restart_idle_for_provider("local", ProviderKind::Pi)
+                .await
+                .unwrap(),
+            json!({ "restarted": true, "stoppedCount": 1, "skippedBusy": false })
+        );
+        assert!(store
+            .complete_history(&manifest.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "provider.runtime"
+                && event.payload["reason"] == "config_changed"));
         supervisor
             .delete_owned("local", &manifest.id)
             .await

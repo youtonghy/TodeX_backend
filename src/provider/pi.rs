@@ -149,6 +149,9 @@ struct PiSessionHandle {
     /// whose [`DriverContext::agent_mcp`] differs reopens the runtime so newly
     /// enabled or disabled servers take effect.
     agent_mcp: Option<crate::agent_mcp::AgentMcpLaunch>,
+    /// Managed config revision when this process was spawned (`None` when
+    /// pinned/private so its in-memory context is never discarded).
+    config_revision: Option<u64>,
 }
 
 /// A spawn in progress. Closing paths record their reason here and wait
@@ -368,6 +371,7 @@ impl PiDriver {
             background: background.clone(),
             runtime_id,
             agent_mcp,
+            config_revision: (!pinned).then(crate::agent_providers::config_revision),
         };
         tokio::spawn(pi_session_worker(
             process,
@@ -535,6 +539,20 @@ impl ProviderDriver for PiDriver {
 
     async fn shutdown_session_with_reason(&self, conversation_id: &str, reason: &str) {
         self.close_session(conversation_id, reason).await;
+    }
+
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, handle)| {
+                !handle.turns.is_closed()
+                    && !handle.stopping.load(Ordering::Acquire)
+                    && !handle.background.load(Ordering::Acquire)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     fn supports_runtime_stop(&self) -> bool {
@@ -887,6 +905,19 @@ impl ProviderDriver for PiDriver {
                     // was granted agent access after prewarm). Close it so the
                     // next iteration spawns with the updated `-e` / env.
                     self.close_session(&conversation_id, "mcp_changed").await;
+                    continue;
+                }
+                Slot::Running(handle)
+                    if handle
+                        .config_revision
+                        .is_some_and(|rev| rev != crate::agent_providers::config_revision())
+                        && !adopt
+                        && !handle.background.load(Ordering::Acquire) =>
+                {
+                    // Managed provider/account config changed since this
+                    // resident process was spawned; reopen it so new models
+                    // and credentials take effect on the next turn.
+                    self.close_session(&conversation_id, "config_changed").await;
                     continue;
                 }
                 Slot::Running(handle) => handle,
@@ -1600,7 +1631,7 @@ async fn emit_pi_background_pending(
 fn pi_lost_reason(reason: &str) -> &'static str {
     match reason {
         "idle_timeout" => "expired",
-        "mcp_changed" => "settings_changed",
+        "mcp_changed" | "config_changed" => "settings_changed",
         "process_exited" | "protocol_error" | "persistence_error" => "process_ended",
         _ => "stopped",
     }
@@ -6046,6 +6077,7 @@ mod tests {
                     background: Arc::default(),
                     runtime_id: format!("occupied-{index}"),
                     agent_mcp: None,
+                    config_revision: None,
                 },
             );
             receivers.push((turn_rx, control_rx, request_rx));
@@ -6309,6 +6341,41 @@ mod tests {
         fixture
             .driver
             .run_turn(second_context, second_prompt, make_sink("turn-2"), cancel)
+            .await
+            .unwrap();
+        assert_eq!(fixture.launches().await, 2);
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn reopens_runtime_when_config_revision_changes() {
+        use crate::conversation::ConversationEventHub;
+        let fixture = Fixture::new().await;
+        let make_sink = |turn_id: &str| {
+            DriverEventSink::new(
+                fixture.store.clone(),
+                ConversationEventHub::default(),
+                fixture.permissions.clone(),
+                &fixture.manifest.id,
+            )
+            .with_turn_id(turn_id)
+        };
+        let (ctx1, prompt1) = fixture.turn_parts("pure", "turn-1").await;
+        let (_c1, c1) = watch::channel(false);
+        fixture
+            .driver
+            .run_turn(ctx1, prompt1, make_sink("turn-1"), c1)
+            .await
+            .unwrap();
+        assert_eq!(fixture.launches().await, 1);
+
+        crate::agent_providers::bump_config_revision();
+        let (ctx2, prompt2) = fixture.turn_parts("pure", "turn-2").await;
+        let (_c2, c2) = watch::channel(false);
+        fixture
+            .driver
+            .run_turn(ctx2, prompt2, make_sink("turn-2"), c2)
             .await
             .unwrap();
         assert_eq!(fixture.launches().await, 2);

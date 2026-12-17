@@ -1613,6 +1613,13 @@ pub trait ProviderDriver: Send + Sync {
         self.shutdown_session(conversation_id).await;
     }
 
+    /// Conversation IDs of resident sessions that currently look safe to close
+    /// (not already stopping and not holding background work the driver tracks).
+    /// Callers still check active turns, queues, permissions and ephemerality.
+    async fn idle_session_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn supports_runtime_stop(&self) -> bool {
         false
     }

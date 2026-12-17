@@ -426,6 +426,17 @@ impl ResidentSessions {
             })?
     }
 
+    /// Conversation IDs with a session handle that has not stopped yet.
+    pub(super) async fn live_ids(&self) -> Vec<String> {
+        let mut sessions = self.sessions.lock().await;
+        sessions.retain(|_, handle| !*handle.stopped.borrow());
+        sessions
+            .iter()
+            .filter(|(_, handle)| !handle.turns.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Stops the conversation's session, if any, and waits for it to exit.
     pub(super) async fn stop(&self, conversation_id: &str) {
         let handle = self.sessions.lock().await.remove(conversation_id);

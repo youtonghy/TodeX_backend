@@ -134,7 +134,8 @@ impl GrokBuildDriver {
             auth_method: config.grok_auth_method.clone(),
             env_allowlist: config.grok_env_allowlist.clone(),
             sessions: ResidentSessions::new(&PROFILE, "Grok")
-                .with_idle_timeout(config.provider_keepalive()),
+                .with_idle_timeout(config.provider_keepalive())
+                .with_config_restart(),
             models: CatalogCache::new(PROFILE.discovery_cache_ttl),
             commands: CatalogCache::new(PROFILE.discovery_cache_ttl),
         }
@@ -197,6 +198,10 @@ impl ProviderDriver for GrokBuildDriver {
 
     async fn shutdown_session(&self, conversation_id: &str) {
         self.sessions.stop(conversation_id).await;
+    }
+
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions.live_ids().await
     }
 
     async fn shutdown(&self) {

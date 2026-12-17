@@ -163,6 +163,16 @@ impl Sessions {
         rx.await.map_err(|_| unavailable())?
     }
 
+    pub async fn live_ids(&self) -> Vec<String> {
+        self.workers
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, sender)| !sender.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub async fn stop(&self, id: &str) {
         // Its own statement: in edition 2021 the guard of a lock taken in an
         // `if let` scrutinee lives through the whole block, which would hold

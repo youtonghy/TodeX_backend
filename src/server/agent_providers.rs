@@ -31,6 +31,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/v2/agent-providers/{agent}/live", get(agent_live))
         .route("/v2/agent-providers/{agent}/import-live", post(import_live))
         .route(
+            "/v2/agent-providers/{agent}/restart-idle",
+            post(restart_idle_agent_provider),
+        )
+        .route(
             "/v2/agent-providers/{agent}/export",
             get(export_agent_providers),
         )
@@ -121,6 +125,21 @@ async fn import_live(
     require_auth(&state, &headers)?;
     let agent = agent_providers::supported_agent(&agent)?;
     Ok(Json(state.agent_providers.import_live(agent, input).await?))
+}
+
+async fn restart_idle_agent_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(agent): AxumPath<String>,
+) -> Result<Json<Value>, AppError> {
+    let auth = require_auth(&state, &headers)?;
+    let agent = agent_providers::supported_agent(&agent)?;
+    Ok(Json(
+        state
+            .conversations
+            .restart_idle_for_provider(&auth.tenant_id, agent)
+            .await?,
+    ))
 }
 
 /// Exports carry credentials in clear, so like CLI upgrades they need a

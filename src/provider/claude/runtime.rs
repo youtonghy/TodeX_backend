@@ -448,6 +448,20 @@ impl Sessions {
         response.await.map_err(|_| unavailable())?
     }
 
+    /// Conversation IDs with an idle worker holding no background work.
+    pub async fn idle_ids(&self) -> Vec<String> {
+        let mut table = self.table.lock().await;
+        table.prune();
+        table
+            .workers
+            .iter()
+            .filter(|(_, worker)| {
+                !worker.stopping() && matches!(worker.idle_since(), Some((false, _)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Stops the conversation's process, if any, and waits for it to exit.
     pub async fn stop(&self, id: &str) {
         // Its own statement: a guard taken in an `if let` scrutinee would

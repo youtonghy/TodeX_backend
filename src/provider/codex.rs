@@ -190,6 +190,10 @@ impl ProviderDriver for CodexDriver {
     async fn shutdown_session(&self, conversation_id: &str) {
         self.sessions.stop(conversation_id).await;
     }
+
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions.live_ids().await
+    }
     async fn shutdown(&self) {
         self.sessions.stop_all().await;
     }

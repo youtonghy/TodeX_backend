@@ -559,6 +559,10 @@ impl ProviderDriver for DeepseekHarnessDriver {
         self.shutdown_session(conversation_id).await;
     }
 
+    async fn idle_session_ids(&self) -> Vec<String> {
+        self.sessions.live_ids().await
+    }
+
     /// dsh runs with a second patch overlay that re-roots its stores into
     /// the conversation's private folder, which the daemon deletes.
     fn private_conversations(&self) -> Option<super::types::PrivateConversations> {

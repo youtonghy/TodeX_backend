@@ -89,6 +89,12 @@ impl ManagedCli {
         }
     }
 
+    pub(crate) fn from_provider(provider: ProviderKind) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|cli| cli.provider_kind() == provider)
+    }
+
     pub(crate) fn provider_kind(self) -> ProviderKind {
         match self {
             Self::Codex => ProviderKind::Codex,
