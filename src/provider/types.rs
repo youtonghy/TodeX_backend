@@ -882,19 +882,13 @@ pub struct DriverSkill {
 
 #[derive(Clone, Debug)]
 pub enum DriverPromptContent {
-    Image {
-        path: Option<PathBuf>,
-        data: String,
-        mime_type: String,
-    },
-    File {
-        path: PathBuf,
-    },
-}
-
-/// The line that names an attached image's file in the prompt text.
-pub(super) fn attached_image_reference(path: &Path) -> String {
-    format!("Attached image: {}", path.display())
+    /// An image sent inline by the client, as base64; it has no file.
+    Image { data: String, mime_type: String },
+    /// An image file. The prompt text names it and the agent opens it itself,
+    /// so its size never counts towards the protocol frame.
+    LocalImage { path: PathBuf },
+    /// Any other file, named in the prompt text.
+    File { path: PathBuf },
 }
 
 #[derive(Clone, Debug)]

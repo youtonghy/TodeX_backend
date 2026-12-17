@@ -37,10 +37,10 @@ use super::profile::{
 use super::resident::{ResidentLaunch, ResidentSessions};
 use super::rpc::{safe_error_text, FailureWording, RpcClient, RpcPeer};
 use super::types::{
-    attached_image_reference, DriverContext, DriverEventSink, DriverPrompt, DriverPromptContent,
-    DriverTurnResult, ImageInputMode, PendingProviderControl, PermissionConfigCapabilities,
-    PermissionOutcome, ProviderCapabilities, ProviderCommandDescriptor, ProviderControl,
-    ProviderDescriptor, ProviderDriver, ProviderPrewarm,
+    DriverContext, DriverEventSink, DriverPrompt, DriverPromptContent, DriverTurnResult,
+    ImageInputMode, PendingProviderControl, PermissionConfigCapabilities, PermissionOutcome,
+    ProviderCapabilities, ProviderCommandDescriptor, ProviderControl, ProviderDescriptor,
+    ProviderDriver, ProviderPrewarm,
 };
 
 /// Interactive authentication methods (for example browser PKCE) need enough
@@ -215,9 +215,6 @@ pub(super) struct AcpQuirks {
     /// `<subagent conversation id>:` `toolCallId` prefix (agy); they are
     /// grouped into `subagent.*` runs closed when the turn ends.
     pub child_tool_subagents: bool,
-    /// The agent opens images itself: one with a path is named in the prompt
-    /// text only, so its size never counts towards the protocol frame.
-    pub images_by_path: bool,
 }
 
 /// Whether an auth method runs headless, and the sign-in hint otherwise.
@@ -267,7 +264,6 @@ pub(super) const PLAIN_ACP: AcpQuirks = AcpQuirks {
     form_elicitation: false,
     task_subagents: false,
     child_tool_subagents: false,
-    images_by_path: false,
 };
 
 /// The `{"status":"queued"}` acknowledgement of Grok's `_x.ai/interject`.
@@ -1087,7 +1083,7 @@ async fn run_acp_turn_steps(
         response["configOptions"] = serde_json::to_value(options)?;
     }
 
-    let content = acp_prompt_content(&prompt, quirks(provider).images_by_path);
+    let content = acp_prompt_content(&prompt);
     let mut request = serde_json::to_value(PromptRequest::new(native_session_id.clone(), content))?;
     // ACP v1 agents in the field (including Claude Code/Grok Build) still
     // expect the historical snake_case MIME key even though the Rust schema
@@ -2298,36 +2294,18 @@ async fn drain_until_prompt_response(
     }
 }
 
-/// The prompt's content blocks. With `images_by_path`, an image that has a
-/// path is named in the text instead of sent as data.
-fn acp_prompt_content(prompt: &DriverPrompt, images_by_path: bool) -> Vec<ContentBlock> {
-    let mut text = prompt.text.clone();
-    let mut images = Vec::new();
-    for item in &prompt.content {
-        match item {
-            DriverPromptContent::Image {
-                path: Some(path), ..
-            } if images_by_path => {
-                // The text already names uploaded images, not workspace ones.
-                let reference = attached_image_reference(path);
-                if !text.lines().any(|line| line == reference) {
-                    if !text.is_empty() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(&reference);
-                }
-            }
-            DriverPromptContent::Image {
-                data, mime_type, ..
-            } => images.push(ContentBlock::Image(ImageContent::new(data, mime_type))),
-            DriverPromptContent::File { .. } => {}
+fn acp_prompt_content(prompt: &DriverPrompt) -> Vec<ContentBlock> {
+    let mut content = Vec::new();
+    if !prompt.text.is_empty() {
+        content.push(ContentBlock::Text(TextContent::new(prompt.text.clone())));
+    }
+    content.extend(prompt.content.iter().filter_map(|item| match item {
+        DriverPromptContent::Image { data, mime_type } => {
+            Some(ContentBlock::Image(ImageContent::new(data, mime_type)))
         }
-    }
-    let mut content = Vec::with_capacity(images.len() + 1);
-    if !text.is_empty() {
-        content.push(ContentBlock::Text(TextContent::new(text)));
-    }
-    content.extend(images);
+        // The prompt text names them.
+        DriverPromptContent::LocalImage { .. } | DriverPromptContent::File { .. } => None,
+    }));
     content
 }
 
@@ -4493,7 +4471,6 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             text: "inspect this".to_owned(),
             content: vec![super::super::types::DriverPromptContent::Image {
-                path: None,
                 data: "aGVsbG8=".to_owned(),
                 mime_type: "image/png".to_owned(),
             }],
@@ -4514,7 +4491,7 @@ mod tests {
     fn acp_prompt_serializes_images_as_protocol_content_blocks() {
         let mut value = serde_json::to_value(PromptRequest::new(
             "session-1".to_owned(),
-            acp_prompt_content(&image_prompt(), true),
+            acp_prompt_content(&image_prompt()),
         ))
         .unwrap();
         normalize_acp_image_wire(&mut value);
@@ -4523,31 +4500,6 @@ mod tests {
         assert_eq!(value["prompt"][1]["data"], "aGVsbG8=");
         assert_eq!(value["prompt"][1]["mime_type"], "image/png");
         assert!(value["prompt"][1].get("mimeType").is_none());
-    }
-
-    #[test]
-    fn images_by_path_are_named_once_in_the_text() {
-        let image = |path: &str| DriverPromptContent::Image {
-            path: Some(path.into()),
-            data: "aGVsbG8=".to_owned(),
-            mime_type: "image/png".to_owned(),
-        };
-        let mut prompt = image_prompt();
-        // An upload the prompt text already names, then a workspace image.
-        prompt.text = "inspect this\n\nAttached image: /uploads/a.png".to_owned();
-        prompt.content = vec![image("/uploads/a.png"), image("/workspace/b.png")];
-
-        let by_path = serde_json::to_value(acp_prompt_content(&prompt, true)).unwrap();
-        assert_eq!(by_path.as_array().unwrap().len(), 1);
-        assert_eq!(
-            by_path[0]["text"],
-            "inspect this\n\nAttached image: /uploads/a.png\n\nAttached image: /workspace/b.png"
-        );
-
-        let inline = serde_json::to_value(acp_prompt_content(&prompt, false)).unwrap();
-        assert_eq!(inline[0]["text"], prompt.text);
-        assert_eq!(inline[1]["type"], "image");
-        assert_eq!(inline[2]["type"], "image");
     }
 
     fn request(options: Value) -> RequestPermissionRequest {

@@ -1281,9 +1281,7 @@ fn claude_user_content(prompt: &DriverPrompt) -> Value {
         .content
         .iter()
         .filter_map(|content| match content {
-            super::types::DriverPromptContent::Image {
-                data, mime_type, ..
-            } => Some(json!({
+            super::types::DriverPromptContent::Image { data, mime_type } => Some(json!({
                 "type": "image",
                 "source": {
                     "type": "base64",
@@ -1291,7 +1289,9 @@ fn claude_user_content(prompt: &DriverPrompt) -> Value {
                     "data": data,
                 },
             })),
-            super::types::DriverPromptContent::File { .. } => None,
+            // The prompt text names them.
+            super::types::DriverPromptContent::LocalImage { .. }
+            | super::types::DriverPromptContent::File { .. } => None,
         })
         .collect::<Vec<_>>();
     if images.is_empty() {
@@ -2351,7 +2351,6 @@ mod tests {
             turn_id: "turn-2".to_owned(),
             text: "describe this".to_owned(),
             content: vec![DriverPromptContent::Image {
-                path: None,
                 data: "cG5n".to_owned(),
                 mime_type: "image/png".to_owned(),
             }],
@@ -3386,7 +3385,7 @@ async fn read_claude_turn(
         }
         process.send(&user_message).await?;
     }
-    // A replay over MAX_PROTOCOL_LINE_BYTES (a prompt with large images) is
+    // A replay over MAX_PROTOCOL_LINE_BYTES (large inline images) is
     // dropped like any such line, so a prompt Claude did take looks untaken.
     let oversized_at_prompt = sink.oversized_line_count();
     // Behind Claude's own invocation, its `idle` ends nothing: only the one

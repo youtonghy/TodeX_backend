@@ -2798,7 +2798,7 @@ impl ConversationSupervisor {
                 ));
             }
         }
-        let (content_text, driver_content, content_hashes) = prepare_prompt_content_hashed(
+        let (content_text, driver_content) = prepare_prompt_content(
             &manifest.workspace,
             manifest.ephemeral.then_some(manifest.id.as_str()),
             content,
@@ -2863,21 +2863,15 @@ impl ConversationSupervisor {
         let mut snapshot_files = Vec::new();
         for item in &driver_content {
             let path = match item {
-                DriverPromptContent::File { path, .. } => Some(path),
-                DriverPromptContent::Image { path, .. } => path.as_ref(),
+                DriverPromptContent::File { path } | DriverPromptContent::LocalImage { path } => {
+                    path
+                }
+                DriverPromptContent::Image { .. } => continue,
             };
-            if let Some(path) = path {
-                // Images were hashed from the bytes sent to the provider;
-                // only file attachments are read here.
-                let sha256 = match content_hashes.get(path) {
-                    Some(sha256) => sha256.clone(),
-                    None => fingerprint_file(path).await?,
-                };
-                snapshot_files.push(RequestFileFingerprint {
-                    path: path.clone(),
-                    sha256,
-                });
-            }
+            snapshot_files.push(RequestFileFingerprint {
+                path: path.clone(),
+                sha256: fingerprint_file(path).await?,
+            });
         }
         for skill in &loaded_skills {
             // The skill's whole file, as read (UTF-8, unmodified) for injection.
@@ -3984,25 +3978,14 @@ async fn fingerprint_file(path: &Path) -> Result<String, AppError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// The text that names a prompt's attachments, and the items the driver
+/// gets. `private_conversation` names a private conversation, whose private
+/// upload folder prompt files may also come from.
 async fn prepare_prompt_content(
     workspace: &Path,
     private_conversation: Option<&str>,
     content: Vec<PromptContentRef>,
 ) -> Result<(String, Vec<DriverPromptContent>), AppError> {
-    prepare_prompt_content_hashed(workspace, private_conversation, content)
-        .await
-        .map(|(text, content, _)| (text, content))
-}
-
-/// [`prepare_prompt_content`], also returning the SHA-256 of each local file
-/// it read, so the request snapshot need not read those files again.
-/// `private_conversation` names a private conversation, whose private
-/// upload folder prompt files may also come from.
-async fn prepare_prompt_content_hashed(
-    workspace: &Path,
-    private_conversation: Option<&str>,
-    content: Vec<PromptContentRef>,
-) -> Result<(String, Vec<DriverPromptContent>, BTreeMap<PathBuf, String>), AppError> {
     if content.len() > MAX_PROMPT_CONTENT_ITEMS {
         return Err(AppError::InvalidRequest(format!(
             "prompt content allows at most {MAX_PROMPT_CONTENT_ITEMS} items"
@@ -4012,7 +3995,6 @@ async fn prepare_prompt_content_hashed(
     let mut text = Vec::new();
     let mut driver_content = Vec::new();
     let mut image_bytes = 0usize;
-    let mut hashes = BTreeMap::new();
     for item in content {
         match item {
             PromptContentRef::Text { text: value } => {
@@ -4022,22 +4004,15 @@ async fn prepare_prompt_content_hashed(
             }
             PromptContentRef::LocalImage { path } => {
                 let path = canonical_workspace_file(&workspace, private_conversation, path).await?;
-                // An uploaded image is also named by its path, so the agent
-                // can work with the file and not only look at it.
-                if is_uploaded(private_conversation, &path).await {
-                    text.push(super::types::attached_image_reference(&path));
-                }
+                ensure_image_file(&path)?;
                 let file_bytes =
                     usize::try_from(tokio::fs::metadata(&path).await?.len()).unwrap_or(usize::MAX);
-                ensure_image_budget(image_bytes.saturating_add(file_bytes))?;
-                let bytes = tokio::fs::read(&path).await?;
-                image_bytes = image_bytes.saturating_add(bytes.len());
-                hashes.insert(path.clone(), sha256_hex(&bytes));
-                driver_content.push(DriverPromptContent::Image {
-                    mime_type: image_mime_type(&path)?.to_owned(),
-                    data: BASE64_STANDARD.encode(bytes),
-                    path: Some(path),
-                });
+                image_bytes = image_bytes.saturating_add(file_bytes);
+                ensure_image_budget(image_bytes)?;
+                // Only the path goes to the agent, which opens the file itself:
+                // inlined, a few MiB of images would not fit a protocol frame.
+                text.push(format!("Attached image: {}", path.display()));
+                driver_content.push(DriverPromptContent::LocalImage { path });
             }
             PromptContentRef::Image { data, mime_type } => {
                 let mime_type = mime_type.trim().to_ascii_lowercase();
@@ -4063,7 +4038,6 @@ async fn prepare_prompt_content_hashed(
                 image_bytes = image_bytes.saturating_add(bytes.len());
                 ensure_image_budget(image_bytes)?;
                 driver_content.push(DriverPromptContent::Image {
-                    path: None,
                     data: BASE64_STANDARD.encode(bytes),
                     mime_type,
                 });
@@ -4088,7 +4062,7 @@ async fn prepare_prompt_content_hashed(
             }
         }
     }
-    Ok((text.join("\n\n"), driver_content, hashes))
+    Ok((text.join("\n\n"), driver_content))
 }
 
 /// Whether `canonical` is a prompt upload: in the shared upload directory or
@@ -4157,17 +4131,15 @@ fn ensure_image_budget(bytes: usize) -> Result<(), AppError> {
     }
 }
 
-fn image_mime_type(path: &Path) -> Result<&'static str, AppError> {
+/// Refuses a file whose extension is not an image type agents can open.
+fn ensure_image_file(path: &Path) -> Result<(), AppError> {
     match path
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("png") => Ok("image/png"),
-        Some("jpg" | "jpeg") => Ok("image/jpeg"),
-        Some("gif") => Ok("image/gif"),
-        Some("webp") => Ok("image/webp"),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp") => Ok(()),
         _ => Err(AppError::InvalidRequest(format!(
             "unsupported prompt image file {}",
             path.display()
@@ -9856,15 +9828,23 @@ done
                 PromptContentRef::Text {
                     text: "look here".to_owned(),
                 },
-                PromptContentRef::LocalImage { path: image },
+                PromptContentRef::LocalImage {
+                    path: image.clone(),
+                },
             ],
         )
         .await
         .unwrap();
-        assert_eq!(text, "look here");
+        assert_eq!(
+            text,
+            format!(
+                "look here\n\nAttached image: {}",
+                fs::canonicalize(&image).unwrap().display()
+            )
+        );
         assert!(matches!(
             content.as_slice(),
-            [DriverPromptContent::Image { path: Some(_), .. }]
+            [DriverPromptContent::LocalImage { .. }]
         ));
 
         let error = prepare_prompt_content(
@@ -9923,7 +9903,7 @@ done
             content.as_slice(),
             [
                 DriverPromptContent::File { .. },
-                DriverPromptContent::Image { path: Some(_), .. }
+                DriverPromptContent::LocalImage { .. }
             ]
         ));
 
@@ -9996,7 +9976,7 @@ done
             content.as_slice(),
             [
                 DriverPromptContent::File { .. },
-                DriverPromptContent::Image { path: Some(_), .. }
+                DriverPromptContent::LocalImage { .. }
             ]
         ));
 
@@ -10035,7 +10015,7 @@ done
         .expect("typed image input passes through to every provider");
         assert!(matches!(
             content.as_slice(),
-            [DriverPromptContent::Image { path: None, .. }]
+            [DriverPromptContent::Image { .. }]
         ));
         let _ = fs::remove_dir_all(root);
     }

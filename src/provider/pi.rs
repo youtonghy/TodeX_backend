@@ -1842,14 +1842,14 @@ async fn run_pi_turn(
         .content
         .iter()
         .filter_map(|content| match content {
-            super::types::DriverPromptContent::Image {
-                data, mime_type, ..
-            } => Some(json!({
+            super::types::DriverPromptContent::Image { data, mime_type } => Some(json!({
                 "type": "image",
                 "data": data,
                 "mimeType": mime_type,
             })),
-            super::types::DriverPromptContent::File { .. } => None,
+            // The prompt text names them.
+            super::types::DriverPromptContent::LocalImage { .. }
+            | super::types::DriverPromptContent::File { .. } => None,
         })
         .collect::<Vec<_>>();
     if !images.is_empty() {

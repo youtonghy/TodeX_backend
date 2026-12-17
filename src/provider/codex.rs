@@ -1097,14 +1097,10 @@ fn codex_prompt_input(prompt: &DriverPrompt) -> Vec<Value> {
     }
     for content in &prompt.content {
         match content {
-            super::types::DriverPromptContent::Image {
-                path: Some(path), ..
-            } => input.push(json!({ "type": "localImage", "path": path })),
-            super::types::DriverPromptContent::Image {
-                path: None,
-                data,
-                mime_type,
-            } => input.push(json!({
+            super::types::DriverPromptContent::LocalImage { path } => {
+                input.push(json!({ "type": "localImage", "path": path }))
+            }
+            super::types::DriverPromptContent::Image { data, mime_type } => input.push(json!({
                 "type": "image",
                 "url": format!("data:{mime_type};base64,{data}"),
             })),
@@ -2337,10 +2333,8 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             text: "inspect these".to_owned(),
             content: vec![
-                DriverPromptContent::Image {
-                    path: Some(PathBuf::from("/workspace/image.png")),
-                    data: String::new(),
-                    mime_type: "image/png".to_owned(),
+                DriverPromptContent::LocalImage {
+                    path: PathBuf::from("/workspace/image.png"),
                 },
                 DriverPromptContent::File {
                     path: PathBuf::from("/workspace/readme.md"),
