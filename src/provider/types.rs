@@ -892,6 +892,11 @@ pub enum DriverPromptContent {
     },
 }
 
+/// The line that names an attached image's file in the prompt text.
+pub(super) fn attached_image_reference(path: &Path) -> String {
+    format!("Attached image: {}", path.display())
+}
+
 #[derive(Clone, Debug)]
 pub struct DriverTurnResult {
     pub native_session_id: Option<String>,

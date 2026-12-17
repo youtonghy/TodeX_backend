@@ -4025,7 +4025,7 @@ async fn prepare_prompt_content_hashed(
                 // An uploaded image is also named by its path, so the agent
                 // can work with the file and not only look at it.
                 if is_uploaded(private_conversation, &path).await {
-                    text.push(format!("Attached image: {}", path.display()));
+                    text.push(super::types::attached_image_reference(&path));
                 }
                 let file_bytes =
                     usize::try_from(tokio::fs::metadata(&path).await?.len()).unwrap_or(usize::MAX);

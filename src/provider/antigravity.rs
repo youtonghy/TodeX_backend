@@ -31,6 +31,9 @@
 //!   `<subagent conversation id>:` `toolCallId` prefix, while its text,
 //!   thoughts and outcome do not (checked with 1.5.27). Those calls become
 //!   `subagent.*` runs that end with the turn.
+//! - Images with a path are only named in the prompt text; agy opens them
+//!   with `read_file` (checked with 1.5.32), which asks first in `default`
+//!   mode outside the workspace and the upload directory.
 //!
 //! TodeX's MCP servers reach agy through `session/new`'s `mcpServers`.
 //! Earlier TodeX versions drove agy's print mode through a global hook and
@@ -140,6 +143,8 @@ pub(super) const ACP_QUIRKS: AcpQuirks = AcpQuirks {
     form_elicitation: true,
     // A subagent's tool calls stream as `<subagent id>:call_…`.
     child_tool_subagents: true,
+    // agy's `read_file` shows the model an image.
+    images_by_path: true,
     ..PLAIN_ACP
 };
 
@@ -1692,6 +1697,28 @@ gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
                 .map(str::to_owned)
                 .collect();
             assert_eq!(text, "images: 1");
+            fixture.finish().await;
+        }
+
+        #[tokio::test]
+        async fn images_with_a_path_go_as_text_whatever_their_size() {
+            let fixture = Fixture::new().await;
+            let mut prompt = fixture.prompt("turn-1", "look", "ask", "implement");
+            prompt.content = vec![DriverPromptContent::Image {
+                path: Some("/uploads/shot.png".into()),
+                data: "A".repeat(crate::provider::process::MAX_PROTOCOL_LINE_BYTES + 4),
+                mime_type: "image/png".to_owned(),
+            }];
+            fixture.run_prompt(prompt).await.unwrap();
+            let requests = fixture.requests();
+            let sent = requests
+                .iter()
+                .find(|request| request["method"] == "session/prompt")
+                .unwrap();
+            assert_eq!(
+                sent["params"]["prompt"],
+                json!([{ "type": "text", "text": "look\n\nAttached image: /uploads/shot.png" }])
+            );
             fixture.finish().await;
         }
 
