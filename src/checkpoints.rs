@@ -290,13 +290,17 @@ impl Checkpoints {
     }
 
     async fn lock(&self, repo: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-        self.inner
+        // Drop the DashMap shard guard before awaiting the async mutex. Holding
+        // it across await blocks any worker entering the same shard and can
+        // stall the runtime's I/O/timer driver when concurrent turns start in
+        // the same workspace.
+        let lock = self
+            .inner
             .locks
             .entry(repo.to_path_buf())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-            .lock_owned()
-            .await
+            .clone();
+        lock.lock_owned().await
     }
 
     /// Snapshots `workspace` as `id` of `conversation_id`. Older turn
@@ -1405,5 +1409,63 @@ mod tests {
         for bad in ["", "turn_../x", "other", "turn_a b", "undo_x/y"] {
             assert!(CheckpointId::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lock_drops_shard_guard_before_awaiting() {
+        let fixture = Fixture::new("lock-shard");
+        let repo = fixture.checkpoints.repo_for(&fixture.workspace);
+        let held = fixture.checkpoints.lock(&repo).await;
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let checkpoints = fixture.checkpoints.clone();
+        let waiter_repo = repo.clone();
+        let waiter_entered = Arc::clone(&entered);
+        let waiter = tokio::spawn(async move {
+            waiter_entered.notify_one();
+            let _guard = checkpoints.lock(&waiter_repo).await;
+        });
+
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !fixture.checkpoints.inner.locks.try_get(&repo).is_locked(),
+            "DashMap shard guard must be dropped before awaiting the workspace mutex"
+        );
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter should acquire lock once released")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_records_in_one_workspace_do_not_deadlock() {
+        let fixture = Fixture::new("concurrent-records");
+        for i in 0..20 {
+            fixture.write(&format!("file_{i}.txt"), format!("content {i}").as_bytes());
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let checkpoints = fixture.checkpoints.clone();
+            let workspace = fixture.workspace.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                checkpoints
+                    .record(&workspace, &format!("conv_{i}"), &CheckpointId::Base, None)
+                    .await
+                    .unwrap();
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for handle in handles {
+                handle.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent baseline checkpoints must not deadlock");
     }
 }
