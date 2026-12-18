@@ -1785,6 +1785,44 @@ gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
         }
 
         #[tokio::test]
+        async fn native_idle_is_skipped_for_agy_1_5_15_and_newer() {
+            for (version, marker) in [
+                ("1.5.15", "native-unauthorized"),
+                ("1.6.0", "native-unauthorized"),
+                ("1.6.0", "native-no-port"),
+            ] {
+                let fixture = Fixture::new().await;
+                std::fs::write(fixture.root.join("agent-version"), version).unwrap();
+                fixture.mark(marker);
+                let result = fixture
+                    .run("turn-1", "hello", "ask", "implement")
+                    .await
+                    .unwrap_or_else(|error| panic!("{version}/{marker}: {error:?}"));
+                assert_eq!(result.stop_reason, "end_turn");
+                assert!(
+                    !fixture.root.join("idle-requests.jsonl").exists(),
+                    "{version}/{marker} must not call WaitForConversationFullyIdle"
+                );
+                fixture
+                    .run("turn-2", "again", "ask", "implement")
+                    .await
+                    .unwrap();
+                assert_eq!(fixture.launches().len(), 1, "{version}/{marker}");
+                fixture.finish().await;
+            }
+
+            let legacy = Fixture::new().await;
+            std::fs::write(legacy.root.join("agent-version"), "1.5.14").unwrap();
+            legacy.mark("native-unauthorized");
+            let error = legacy
+                .run("turn-1", "hello", "ask", "implement")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("could not confirm completion"));
+            legacy.finish().await;
+        }
+
+        #[tokio::test]
         async fn the_old_hook_and_mcp_entries_are_removed() {
             let fixture = Fixture::new().await;
             let dir = fixture.root.join("gemini-config");

@@ -91,6 +91,9 @@ if log_path:
                     time.sleep(0.01)
             with open(os.path.join(here, "idle-requests.jsonl"), "a") as journal:
                 journal.write(json.dumps(body) + "\n")
+            if marked("native-unauthorized"):
+                self.send_error(401)
+                return
             if marked("native-error"):
                 self.send_error(503)
                 return
@@ -303,6 +306,12 @@ for line in sys.stdin:
     if method == "initialize":
         forms = "form" in params.get("clientCapabilities", {}).get("elicitation", {})
         capabilities = {"resume": {}, "close": {}, "load": {}, "list": {}, "additionalDirectories": {}}
+        version_path = os.path.join(here, "agent-version")
+        if os.path.exists(version_path):
+            with open(version_path, "r", encoding="utf-8") as handle:
+                agent_version = handle.read().strip()
+        else:
+            agent_version = "fixture"
         result(request_id, {
             "protocolVersion": 1,
             "agentCapabilities": {
@@ -311,7 +320,7 @@ for line in sys.stdin:
                 "sessionCapabilities": capabilities, "session_capabilities": capabilities,
                 "auth": {"logout": {}},
                 "_meta": {"antigravity": {"tier": True, "systemPrompt": {"append": True}}}},
-            "agentInfo": {"name": "Antigravity ACP Server", "version": "fixture"},
+            "agentInfo": {"name": "Antigravity ACP Server", "version": agent_version},
             "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"},
                             {"id": "gemini-api-key", "name": "Gemini API key"}]})
     elif method in ("session/new", "session/load", "session/resume"):

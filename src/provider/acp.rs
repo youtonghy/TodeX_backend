@@ -1095,8 +1095,12 @@ async fn run_acp_turn_steps(
     let mut pending: BTreeMap<String, LiveAcpControl> = BTreeMap::new();
     let mut client_requests: tokio::task::JoinSet<(Vec<Value>, Result<(), AppError>)> =
         tokio::task::JoinSet::new();
+    let native_idle = options
+        .native_idle
+        .as_ref()
+        .filter(|_| super::antigravity::native_idle::required_for_agent(&initialize_value));
     let mut terminal_response = None;
-    let mut native_idle_confirmed = options.native_idle.is_none();
+    let mut native_idle_confirmed = native_idle.is_none();
     let mut idle_wait: Option<futures_util::future::BoxFuture<'_, Result<bool, AppError>>> = None;
     loop {
         // A terminal response may race a permission answer. Dropping this
@@ -1108,11 +1112,7 @@ async fn run_acp_turn_steps(
         {
             // Native status and ACP use different transports. Deliver ACP
             // frames already queued before declaring this turn complete.
-            if let Some(frame) = options
-                .native_idle
-                .as_ref()
-                .and_then(|_| process.read_frame().now_or_never())
-            {
+            if let Some(frame) = native_idle.and_then(|_| process.read_frame().now_or_never()) {
                 Some(sink.provider_frame(frame?).await?)
             } else {
                 let response: Value = terminal_response.take().unwrap();
@@ -1136,7 +1136,7 @@ async fn run_acp_turn_steps(
                     match response {
                         Some(Ok((responses, outcome))) => {
                             for response in responses { process.send(&response).await?; }
-                            if let Some(native_idle) = options.native_idle.as_ref().filter(|_| terminal_response.is_some()) {
+                            if let Some(native_idle) = native_idle.filter(|_| terminal_response.is_some()) {
                                 // Answering a permission can start fresh work;
                                 // an idle result from before the answer is stale.
                                 native_idle_confirmed = false;
@@ -1155,7 +1155,7 @@ async fn run_acp_turn_steps(
                     if idle? {
                         // A native inactivity timeout explicitly says work is
                         // still running. Re-arm without ending this turn.
-                        idle_wait = Some(Box::pin(options.native_idle.as_ref().expect("native idle is enabled").wait(&native_session_id)));
+                        idle_wait = Some(Box::pin(native_idle.expect("native idle is enabled").wait(&native_session_id)));
                     } else {
                         native_idle_confirmed = true;
                         idle_wait = None;
@@ -1200,10 +1200,8 @@ async fn run_acp_turn_steps(
         if message.is_null() {
             continue;
         }
-        if let Some(native_idle) = options
-            .native_idle
-            .as_ref()
-            .filter(|_| native_idle_confirmed && terminal_response.is_some())
+        if let Some(native_idle) =
+            native_idle.filter(|_| native_idle_confirmed && terminal_response.is_some())
         {
             // A queued permission may start another tool/model follow-up.
             // Reconfirm native idle after servicing that activity.
@@ -1236,7 +1234,7 @@ async fn run_acp_turn_steps(
                 return Err(AppError::ProviderUnavailable(error));
             }
             terminal_response = Some(message);
-            if let Some(native_idle) = &options.native_idle {
+            if let Some(native_idle) = native_idle {
                 if terminal_response
                     .as_ref()
                     .and_then(|response| response.pointer("/result/stopReason"))

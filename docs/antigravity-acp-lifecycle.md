@@ -32,3 +32,9 @@ Connect-Protocol-Version: 1
 TodeX 在收到正常 ACP `end_turn` 后保留原 turn，同时接收 ACP 输出、处理权限与取消；等待原生确认空闲、答复完未决反向请求、处理已缓冲的 ACP 帧后才完成。`timedOut: true` 会重新等待。状态查询失败会使 turn 明确失败并丢弃进程。审批答复可能启动新工具或模型执行，因此答复后会重新确认空闲，不能复用答复前的状态。取消仍走有界 ACP 取消流程，不等待原生空闲。
 
 这是 AGY 的内部接口，后续 CLI 版本可能改变日志格式或 RPC。没有可验证的状态时必须明确报错，不能退回按静默时间推断成功。真实付费任务未用于本次验证。
+
+## 后续版本变更（AGY 1.5.15+ / 1.6.0）
+
+- `agy changelog` 在 **1.5.15** 中记录已修复 `agy acp` 提前结束 `session/prompt` 的问题：当非 daemon 后台任务或 subagent 仍在运行时，turn 会保持打开直到这些工作完成（daemon 任务如 dev server 仍允许立即结束）。
+- **AGY 1.6.0** 的本地语言服务器 HTTP Connect 接口要求携带 `x-antigravity-csrf-token`（仅注入给 agent 子 shell 的 `ANTIGRAVITY_CSRF_TOKEN`，不会写入 `acp.log`，也无 `agy acp` 公开参数），继续无鉴权调用 `WaitForConversationFullyIdle` 会返回 `HTTP 401 Unauthorized`。
+- 因此，`src/provider/antigravity/native_idle.rs` 通过 ACP `initialize` 响应中的 `agentInfo.version` 门控：仅当版本号 `< 1.5.15`、缺失或无法解析为有效数字 semver 时调用 `WaitForConversationFullyIdle`；`>= 1.5.15` 直接信任 `agy acp` 的 `end_turn`（仍先等待所有未决控制与权限请求完成）。

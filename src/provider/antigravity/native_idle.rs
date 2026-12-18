@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
@@ -17,6 +17,35 @@ use crate::error::AppError;
 const STARTUP_LOG_BYTES: u64 = 64 * 1024;
 const INACTIVITY_SECONDS: u64 = 1;
 const STABILIZATION_SECONDS: u64 = 1;
+
+/// AGY 1.5.15 fixed `agy acp` so `session/prompt` stays open across non-daemon
+/// background tasks and subagents until they finish. Newer versions (1.6.0+)
+/// also require a CSRF token on the local HTTP server that is not exposed to
+/// ACP callers, so skip `WaitForConversationFullyIdle` once `agentInfo.version`
+/// is at least `1.5.15`. Missing or non-numeric versions stay fail-closed.
+const NATIVE_ACP_IDLE_MIN_VERSION: &str = "1.5.15";
+
+pub(in crate::provider) fn required_for_agent(initialize: &Value) -> bool {
+    let Some(version) = initialize
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    else {
+        return true;
+    };
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut count = 0usize;
+    for part in core.split('.') {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return true;
+        }
+        count += 1;
+    }
+    if count < 2 {
+        return true;
+    }
+    crate::provider::cli_manager::compare_versions(version, NATIVE_ACP_IDLE_MIN_VERSION).is_lt()
+}
 
 #[derive(Debug)]
 pub(in crate::provider) struct NativeIdle {
@@ -198,5 +227,38 @@ mod tests {
                 .unwrap()
                 .timed_out
         );
+    }
+
+    #[test]
+    fn only_legacy_or_unknown_agy_versions_require_native_idle() {
+        for version in [
+            "1.5.10",
+            "1.5.14",
+            "1.5.15-beta.1",
+            "fixture",
+            "",
+            "1",
+            "v1.6.0",
+        ] {
+            assert!(
+                required_for_agent(&json!({"agentInfo": {"version": version}})),
+                "expected native_idle for {version:?}"
+            );
+        }
+        assert!(required_for_agent(&json!({})));
+        assert!(required_for_agent(&json!({"agentInfo": {}})));
+        for version in [
+            "1.5.15",
+            "1.5.16",
+            "1.5.32",
+            "1.6.0",
+            "1.6.0+build.1",
+            "2.0.0",
+        ] {
+            assert!(
+                !required_for_agent(&json!({"agentInfo": {"version": version}})),
+                "expected native_idle to be skipped for {version:?}"
+            );
+        }
     }
 }

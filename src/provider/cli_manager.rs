@@ -1245,7 +1245,7 @@ fn find_version_value(value: &Value) -> Option<String> {
 
 /// Numeric release parts first; on a tie a pre-release (`1.2.0-beta.1`)
 /// precedes its release, and `+build` metadata is ignored, as in semver.
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+pub(super) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let split = |value: &str| {
         let value = value.split('+').next().unwrap_or(value);
