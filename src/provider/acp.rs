@@ -1004,7 +1004,7 @@ async fn close_child_subagents(
 async fn run_acp_turn_steps(
     process: &mut JsonLineProcess,
     context: DriverContext,
-    prompt: DriverPrompt,
+    mut prompt: DriverPrompt,
     sink: &DriverEventSink,
     cancel: &mut watch::Receiver<bool>,
     options: AcpRuntimeOptions,
@@ -1013,7 +1013,7 @@ async fn run_acp_turn_steps(
 ) -> Result<DriverTurnResult, AppError> {
     connection.clean_cancel = false;
     let provider = context.manifest.provider;
-    super::types::resolve_execution_config(
+    let effective = super::types::resolve_execution_config(
         provider,
         prompt.permission_mode.as_deref(),
         prompt.work_mode.as_deref(),
@@ -1021,6 +1021,9 @@ async fn run_acp_turn_steps(
         prompt.sandbox_mode.as_deref(),
         prompt.approval_policy.as_deref(),
     )?;
+    if prompt.permission_mode.is_none() {
+        prompt.permission_mode = Some(effective.permission_mode);
+    }
     let auto_approve = AutoApprove::for_turn(provider, prompt.permission_mode.as_deref());
     let PreparedAcpSession {
         initialize_value,
