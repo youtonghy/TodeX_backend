@@ -135,6 +135,7 @@ fn is_v2_native_command(command_type: &str) -> bool {
             | "history.grant.fulfill"
             | "history.keys.list"
             | "history.keys.wraps"
+            | "history.keys.wrapsBatch"
             | "history.device.restore"
             | "mesh.node.get"
             | "mesh.presence.get"
@@ -581,6 +582,8 @@ pub(super) async fn version(
         deployment: state.config.deployment.kind.as_str(),
         paths,
         history_encryption: HISTORY_ENCRYPTION_VERSION,
+        history_wraps_batch: super::history_keys::HISTORY_WRAPS_BATCH_VERSION,
+        list_events: LIST_EVENTS_VERSION,
         terminal_replay: crate::local_terminal::TERMINAL_REPLAY_VERSION,
         terminal_snapshot: crate::local_terminal::TERMINAL_SNAPSHOT_VERSION,
         mesh: state.mesh.as_ref().map(|_| super::mesh::MESH_VERSION),
@@ -604,24 +607,79 @@ const UPLOAD_REPLACE_VERSION: u8 = 1;
 /// `/v2/version` `uploadLink`: `POST /v2/uploads/link`.
 const UPLOAD_LINK_VERSION: u8 = 1;
 
+/// `/v2/version` `listEvents`: global `conversation.list.updated` announcements.
+const LIST_EVENTS_VERSION: u8 = 1;
+
 /// `/v2/version` `checkpoints`: turn checkpoints, their preview and
 /// `conversation.rollback` (docs/API.md, "Checkpoints").
 const CHECKPOINTS_VERSION: u8 = 1;
 
+/// Returns `304 Not Modified` when `If-None-Match` matches the serialized JSON
+/// body's content ETag, otherwise `200 OK` with `ETag` and the JSON body.
+fn json_with_etag<T: Serialize>(
+    headers: &HeaderMap,
+    value: &T,
+) -> Result<axum::response::Response, AppError> {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(value)?;
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut etag = String::with_capacity(38);
+    etag.push_str("\"v1-");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut etag, "{byte:02x}");
+    }
+    etag.push('"');
+    let matched = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| etag_matches(raw, &etag));
+    let etag_value =
+        axum::http::HeaderValue::from_str(&etag).map_err(|error| AppError::Anyhow(error.into()))?;
+    if matched {
+        return axum::response::Response::builder()
+            .status(axum::http::StatusCode::NOT_MODIFIED)
+            .header(axum::http::header::ETAG, etag_value)
+            .body(axum::body::Body::empty())
+            .map_err(|error| AppError::Anyhow(error.into()));
+    }
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::ETAG, etag_value)
+        .body(axum::body::Body::from(bytes))
+        .map_err(|error| AppError::Anyhow(error.into()))
+}
+
+fn etag_matches(if_none_match: &str, current: &str) -> bool {
+    fn normalize(tag: &str) -> &str {
+        let trimmed = tag.trim();
+        trimmed.strip_prefix("W/").unwrap_or(trimmed)
+    }
+    let target = normalize(current);
+    if_none_match.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || normalize(candidate) == target
+    })
+}
+
 pub(super) async fn workspaces(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<WorkspacesResponse>, AppError> {
+) -> Result<axum::response::Response, AppError> {
     let auth = require_auth(&state, &headers)?;
     let snapshot = state.workspaces.snapshot_owned(&auth.tenant_id).await;
     let (workspaces, rejected) =
         partition_available_workspaces(&state.config.workspace_roots, snapshot.workspaces).await?;
-    Ok(Json(WorkspacesResponse {
-        workspaces,
-        updated_at: snapshot.updated_at,
-        rejected,
-        deleted: deleted_workspaces(snapshot.deleted),
-    }))
+    json_with_etag(
+        &headers,
+        &WorkspacesResponse {
+            workspaces,
+            updated_at: snapshot.updated_at,
+            rejected,
+            deleted: deleted_workspaces(snapshot.deleted),
+        },
+    )
 }
 
 /// Revalidates stored workspace records against the filesystem so clients can
@@ -734,14 +792,17 @@ pub(super) async fn delete_workspace(
 pub(super) async fn kanban_tasks(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<KanbanTasksResponse>, AppError> {
+) -> Result<axum::response::Response, AppError> {
     let auth = require_auth(&state, &headers)?;
     let snapshot = state.kanban_tasks.snapshot_owned(&auth.tenant_id).await;
-    Ok(Json(KanbanTasksResponse {
-        tasks: snapshot.tasks,
-        updated_at: snapshot.updated_at,
-        time_zone: crate::kanban_scheduler::backend_time_zone(),
-    }))
+    json_with_etag(
+        &headers,
+        &KanbanTasksResponse {
+            tasks: snapshot.tasks,
+            updated_at: snapshot.updated_at,
+            time_zone: crate::kanban_scheduler::backend_time_zone(),
+        },
+    )
 }
 
 pub(super) async fn replace_kanban_tasks(
@@ -2567,13 +2628,13 @@ async fn list_conversations(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListConversationsQuery>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<axum::response::Response, AppError> {
     let auth = require_auth(&state, &headers)?;
     let mut conversations = state.conversations.list_owned(&auth.tenant_id).await?;
     if !query.include_children {
         conversations.retain(|manifest| manifest.parent_conversation_id.is_none());
     }
-    Ok(Json(json!({ "conversations": conversations })))
+    json_with_etag(&headers, &json!({ "conversations": conversations }))
 }
 
 async fn create_conversation(
@@ -4763,6 +4824,12 @@ pub(super) struct VersionResponse {
     /// with `historyEncryption` on `/v2/ws` and history requests.
     #[serde(rename = "historyEncryption")]
     history_encryption: u8,
+    /// Multi-conversation `history.keys.wrapsBatch` WS command supported.
+    #[serde(rename = "historyWrapsBatch")]
+    history_wraps_batch: u8,
+    /// Global `conversation.list.updated` WS push events supported.
+    #[serde(rename = "listEvents")]
+    list_events: u8,
     /// Terminal output carries a per-terminal `seq` and `terminal.attach`
     /// replays the retained tail; absent on backends that predate it.
     #[serde(rename = "terminalReplay")]
@@ -14423,6 +14490,167 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v2_etag_304_and_version_capabilities() {
+        let root = std::env::temp_dir().join(format!("todex-v2-etag-{}", Uuid::new_v4()));
+        let workspace = root.join("workspaces").join("demo");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let mut config = Config {
+            data_dir: root.join("data"),
+            workspace_roots: vec![fs::canonicalize(root.join("workspaces")).unwrap()],
+            ..Config::default()
+        };
+        config.security.enable_auth = true;
+        let state = AppState::new_for_tests(config).await.unwrap();
+        let device = enroll(&root.join("data"));
+        let app = crate::server::loopback_test_router(state.clone());
+
+        // Version advertises historyWrapsBatch & listEvents.
+        let version_res = app
+            .clone()
+            .oneshot(signed_request(&device, "GET", "/v2/version", ""))
+            .await
+            .unwrap();
+        let version_json: Value =
+            serde_json::from_slice(&to_bytes(version_res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(version_json["historyWrapsBatch"], 1);
+        assert_eq!(version_json["listEvents"], 1);
+
+        // Conditional GET on /v2/conversations, /v2/workspaces, /v2/kanban/tasks.
+        for path in [
+            "/v2/conversations?includeChildren=true",
+            "/v2/workspaces",
+            "/v2/kanban/tasks",
+        ] {
+            let first = app
+                .clone()
+                .oneshot(signed_request(&device, "GET", path, ""))
+                .await
+                .unwrap();
+            assert_eq!(first.status(), StatusCode::OK, "{path}");
+            let etag = first
+                .headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .expect("ETag header present")
+                .to_owned();
+            let mut second_req = signed_request(&device, "GET", path, "");
+            second_req.headers_mut().insert(
+                axum::http::header::IF_NONE_MATCH,
+                axum::http::HeaderValue::from_str(&etag).unwrap(),
+            );
+            let second = app.clone().oneshot(second_req).await.unwrap();
+            assert_eq!(second.status(), StatusCode::NOT_MODIFIED, "{path}");
+            assert!(to_bytes(second.into_body(), 1024).await.unwrap().is_empty());
+        }
+
+        // Creating a conversation changes ETag and emits conversation.list.updated.
+        let mut global = state.events.subscribe();
+        let created = state
+            .conversations
+            .create_owned(
+                "local",
+                ProviderKind::Codex,
+                workspace.clone(),
+                Some("Secret Title".to_owned()),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut saw_created = false;
+        while let Ok(event) = global.try_recv() {
+            if event.event_type == "conversation.list.updated"
+                && event.payload["conversationId"] == created.id
+            {
+                assert_eq!(event.payload["reason"], "created");
+                // Never leaks plaintext title.
+                assert!(!event.payload.to_string().contains("Secret Title"));
+                saw_created = true;
+            }
+        }
+        assert!(saw_created, "expected conversation.list.updated on create");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn history_wraps_batch_fetches_multiple_conversations_and_skips_missing() {
+        let root = std::env::temp_dir().join(format!("todex-v2-wraps-batch-{}", Uuid::new_v4()));
+        let workspace = root.join("workspaces").join("demo");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let mut config = Config {
+            data_dir: root.join("data"),
+            workspace_roots: vec![fs::canonicalize(root.join("workspaces")).unwrap()],
+            ..Config::default()
+        };
+        config.security.enable_auth = false;
+        let state = AppState::new_for_tests(config).await.unwrap();
+
+        // Register a device history key so conversations encrypt titles.
+        let reg = super::history_keys::dispatch(
+            &state,
+            "local",
+            "local",
+            "history.recipient.register",
+            &json!({ "publicKey": crate::history_keys::test_support::public_key_text(1) }),
+        )
+        .await
+        .unwrap();
+        let rid = reg["rid"].as_str().unwrap().to_owned();
+
+        let c1 = state
+            .conversations
+            .create_owned(
+                "local",
+                ProviderKind::Codex,
+                workspace.clone(),
+                Some("Alpha".to_owned()),
+                None,
+            )
+            .await
+            .unwrap();
+        let c2 = state
+            .conversations
+            .create_owned(
+                "local",
+                ProviderKind::Codex,
+                workspace.clone(),
+                Some("Beta".to_owned()),
+                None,
+            )
+            .await
+            .unwrap();
+        let kid1 = c1.title_enc.as_ref().unwrap().kid.clone();
+        let kid2 = c2.title_enc.as_ref().unwrap().kid.clone();
+
+        let result = super::history_keys::dispatch(
+            &state,
+            "local",
+            "local",
+            "history.keys.wrapsBatch",
+            &json!({
+                "rid": rid,
+                "items": [
+                    { "conversationId": c1.id, "kids": [kid1] },
+                    { "conversationId": c2.id, "kids": [kid2] },
+                    { "conversationId": "00000000-0000-4000-8000-000000000000", "kids": [kid1] },
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result["wraps"][&c1.id][&kid1]["wrapped"].is_string());
+        assert!(result["wraps"][&c2.id][&kid2]["wrapped"].is_string());
+        assert!(result["wraps"]
+            .get("00000000-0000-4000-8000-000000000000")
+            .is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

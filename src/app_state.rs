@@ -183,7 +183,8 @@ impl AppState {
         let conversation_store =
             ConversationStore::open(config.data_dir.clone(), history_keys.clone())
                 .await?
-                .with_seal_min_bytes(config.history_seal_min_bytes);
+                .with_seal_min_bytes(config.history_seal_min_bytes)
+                .with_events(events.clone());
         let conversation_hub = ConversationEventHub::default();
         let quota = QuotaStore::default();
         let conversations = ConversationSupervisor::new_with_execution_gate(

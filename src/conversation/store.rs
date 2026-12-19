@@ -200,6 +200,10 @@ pub struct ConversationStore {
     /// When each conversation was last appended to in this process, for
     /// the idle seal pass; an entry is dropped once the pass handled it.
     last_appends: Arc<DashMap<String, tokio::time::Instant>>,
+    /// Optional global event bus used to broadcast lightweight
+    /// `conversation.list.updated` notifications when conversations are
+    /// created, updated, deleted, scheduled, or change status.
+    events: Option<crate::event::EventBus>,
     /// Test hook: journal writes wait on this lock (see
     /// [`Self::hold_journal_writes`]).
     #[cfg(test)]
@@ -597,6 +601,7 @@ impl ConversationStore {
             sealing: Arc::new(DashMap::new()),
             maintenance: Arc::new(MaintenanceQueue::default()),
             history,
+            events: None,
             free_space_override: Arc::new(AtomicU64::new(u64::MAX)),
             taps: super::tap::LiveTaps::default(),
             #[cfg(test)]
@@ -651,6 +656,58 @@ impl ConversationStore {
     pub fn with_seal_min_bytes(self, bytes: u64) -> Self {
         self.seal_min_bytes.store(bytes, Ordering::Relaxed);
         self
+    }
+
+    /// Announces conversation list mutations (`conversation.list.updated`) on
+    /// `events` so connected clients refresh promptly without blind polling.
+    pub fn with_events(mut self, events: crate::event::EventBus) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// Publishes a lightweight global `conversation.list.updated` frame.
+    /// Never carries plaintext titles or message content.
+    pub(super) async fn publish_list_updated(
+        &self,
+        reason: &'static str,
+        conversation_id: &str,
+        status: Option<super::ConversationStatus>,
+        updated_at: Option<Timestamp>,
+        deleted: bool,
+    ) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+        payload.insert(
+            "conversationId".to_owned(),
+            Value::String(conversation_id.to_owned()),
+        );
+        if let Some(status) = status {
+            if let Ok(value) = serde_json::to_value(status) {
+                payload.insert("status".to_owned(), value);
+            }
+        }
+        if let Some(updated_at) = updated_at {
+            use crate::time::TimestampExt as _;
+            payload.insert(
+                "updatedAt".to_owned(),
+                Value::String(updated_at.to_rfc3339_z()),
+            );
+        }
+        if deleted {
+            payload.insert("deleted".to_owned(), Value::Bool(true));
+        }
+        events
+            .publish(crate::event::EventRecord::new(
+                "conversation.list.updated",
+                None,
+                None,
+                None,
+                Value::Object(payload),
+            ))
+            .await;
     }
 
     /// The proactive seal threshold, `None` when proactive sealing is off.
@@ -1184,6 +1241,14 @@ impl ConversationStore {
             self.apply_title(&mut manifest, Some(title)).await?;
             self.persist_manifest_locked(&manifest).await?;
         }
+        self.publish_list_updated(
+            "created",
+            &manifest.id,
+            Some(manifest.status),
+            Some(manifest.updated_at),
+            false,
+        )
+        .await;
         Ok(manifest)
     }
 
@@ -1255,6 +1320,14 @@ impl ConversationStore {
         }
         manifest.updated_at = Timestamp::now();
         self.persist_manifest_locked(&manifest).await?;
+        self.publish_list_updated(
+            "updated",
+            &manifest.id,
+            Some(manifest.status),
+            Some(manifest.updated_at),
+            false,
+        )
+        .await;
         Ok(manifest)
     }
 
@@ -1275,6 +1348,14 @@ impl ConversationStore {
         manifest.status = status;
         manifest.updated_at = Timestamp::now();
         self.persist_manifest_locked(&manifest).await?;
+        self.publish_list_updated(
+            "status",
+            &manifest.id,
+            Some(manifest.status),
+            Some(manifest.updated_at),
+            false,
+        )
+        .await;
         Ok(manifest)
     }
 
@@ -1292,6 +1373,14 @@ impl ConversationStore {
         }
         manifest.schedule = schedule;
         self.persist_manifest_locked(&manifest).await?;
+        self.publish_list_updated(
+            "scheduled",
+            &manifest.id,
+            Some(manifest.status),
+            Some(manifest.updated_at),
+            false,
+        )
+        .await;
         Ok(manifest)
     }
 
@@ -1321,6 +1410,8 @@ impl ConversationStore {
         let _guard = self.lock(conversation_id).await;
         if self.remove_ephemeral_locked(conversation_id) {
             self.forget_locked(conversation_id);
+            self.publish_list_updated("deleted", conversation_id, None, None, true)
+                .await;
             return Ok(());
         }
         let directory = self.directory(conversation_id)?;
@@ -1331,6 +1422,8 @@ impl ConversationStore {
         }
         tokio::fs::remove_dir_all(directory).await?;
         self.forget_locked(conversation_id);
+        self.publish_list_updated("deleted", conversation_id, None, None, true)
+            .await;
         Ok(())
     }
 
@@ -1375,6 +1468,8 @@ impl ConversationStore {
             tokio::fs::remove_dir_all(self.directory(conversation_id)?).await?;
         }
         self.forget_locked(conversation_id);
+        self.publish_list_updated("deleted", conversation_id, None, None, true)
+            .await;
         Ok(Some(current))
     }
 
@@ -1991,7 +2086,10 @@ impl ConversationStore {
             manifest.status = status_after_conversation_event(manifest.status, event);
         }
         manifest.updated_at = last_event.time;
-        if manifest.status == persisted_status {
+        let status_changed = manifest.status != persisted_status;
+        let next_status = manifest.status;
+        let next_updated_at = manifest.updated_at;
+        if !status_changed {
             self.mark_manifest_dirty_locked(manifest);
         } else {
             self.persist_manifest_locked(&manifest).await?;
@@ -2000,6 +2098,16 @@ impl ConversationStore {
             for event in &events {
                 hub.publish(event.clone());
             }
+        }
+        if status_changed {
+            self.publish_list_updated(
+                "status",
+                conversation_id,
+                Some(next_status),
+                Some(next_updated_at),
+                false,
+            )
+            .await;
         }
         Ok(events)
     }

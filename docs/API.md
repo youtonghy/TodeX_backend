@@ -582,6 +582,7 @@ Agent 调用通知：后台 Agent 调用结束时，daemon 往父会话队列追
 | `history.grant.dismiss` | `{ "grantId" }` | `{}` |
 | `history.keys.list` | `{ "conversationId"?, "cursor"?, "limit"? }`（1–500，默认 500） | `{ "items": [{ "conversationId", "kid" }], "nextCursor"? }` |
 | `history.keys.wraps` | `{ "conversationId", "kids": [≤500], "rid"? }`（默认调用方 `rid`） | `{ "wraps": { "<kid>": { "rid", "kemCt", "wrapped" } } }`，无封装的 `kid` 省略 |
+| `history.keys.wrapsBatch` | `{ "items": [{ "conversationId", "kids": [...] }]（1–100 会话，总 `kids` ≤500）, "rid"? }` | `{ "wraps": { "<conversationId>": { "<kid>": { "rid", "kemCt", "wrapped" } } } }`；不存在或无封装的会话省略（`/v2/version` 含 `historyWrapsBatch: 1`） |
 | `history.grant.fulfill` | `{ "grantId"?, "rid", "wraps": [{ "conversationId", "kid", "wrapped" }]（≤500）, "complete"? }` | `{ "added" }` |
 
 `recipients[]` 项为 `{ "rid", "kind": "device"\|"recovery", "deviceId", "publicKey", "addedAt", "revokedAt" }`（含已吊销项）。授权状态 `status` 为 `pending`、`fulfilled`、`dismissed`、`revoked`（请求方接收方被吊销或换钥）。接收方集合变化（登记、换钥、吊销、恢复密钥替换、设备被吊销）使 `epoch` 加一。
@@ -967,7 +968,7 @@ curl -N -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 
 `GET /v2/transport-policy`（无需签名，`Cache-Control: no-store`）返回 `{"requiredProtocol": "none" | "x25519" | "ml-kem-768", "transportVersion": 2, "sealedRevision": 2}`。客户端只用它检查与已固定协议是否冲突、后端是否支持 sealed revision 2（不满足即拒绝连接，不回落），不会因此降级为明文；协议与公钥本身只来自设备配对（见下）。
 
-`POST /v2/sealed` 是 transport v2 的 REST 隧道（无需外层签名）：外层 header 为 `Content-Type: application/vnd.todex.sealed`、`X-Todex-Transport: 2`、`X-Todex-Encryption`、`X-Todex-Client-Key`（x25519）或 `X-Todex-Kem-Ciphertext`（ml-kem-768）、`X-Todex-Request-Nonce`、`X-Todex-Sealed-Revision: 2`（缺失或不是 `2` 时，读取 body 前即返回明文 426 `PROTOCOL_UPGRADE_REQUIRED`）；外层 body 是用 `k_up` 封装的记录流，明文为一个完整的内层请求（JSON head + body）。内层请求经同一个 router 执行，照常做设备签名校验（签名覆盖内层方法、路径、query 与 body）和各路由的 body 上限；内层 head 一解出就先做与 body 无关的检查：公开路由（`/health`、`/v2/version`、`/v2/transport-policy`、`/v2/device-pairing/*`）无需凭证但内层 body 上限 64 KiB，其余路径须带已登记设备的有效签名 header（匿名部署则做回环 `Host`/`Origin` 检查），否则不再读取外层 body，直接返回加密的内层 `401`（匿名检查为 `403`）；通过检查的隧道请求最多 32 个同时缓冲与处理，公开路由另有独立的 4 个名额，其余排队，排队超过 10 秒返回加密的内层 `503 TRANSPORT_BUSY`（内层 `retry-after: 1`；保证未执行、签名 nonce 未被占用，客户端无论 method 都可用新签名重试一次）；请求开始 30 秒内必须解出内层 head，否则返回明文 `400 TRANSPORT_CRYPTO_FAILED`；外层 body 两块之间最多间隔 30 秒，内层 head 解出前超时为明文 400，解出后为加密的内层 `408 REQUEST_TIMEOUT`；内层只保留 `content-type`、`accept` 与四个设备签名 header，`Host`/`Origin` 与对端地址取自外层请求。成功时外层固定 `200`、`Content-Type: application/vnd.todex.sealed; r=2`，body 先是 32 字节原始 `response_nonce`（每个响应新生成，加密的内层错误同样如此），随后是用 `k_down = HKDF-Expand(prk, "todex.transport.v2/rest/down" || response_nonce, 32)` 流式封装的内层响应（状态码、header 与 body，下载等流式响应逐记录转发；为保证只有最后一条记录带 final 标记，封装器总是扣住最新一块，直到下一块到达或 body 结束才发出，因此流式响应在客户端会晚一块到达）。外层无法打开（header、密钥材料、认证失败、截断、超过 32 MiB 加记录开销、嵌套 `/v2/sealed`、内层 head 超时）时返回 `400 TRANSPORT_CRYPTO_FAILED`，不含细节。客户端只对 `200` 且 content type 带 `r=2` 的响应解密；不足 32 字节即结束视为截断；其他响应一律按未认证的普通 API 错误处理；不带 `r=2` 的 sealed 响应说明后端版本过旧，提示更新后端。格式与限制见 [transport-v2.md](transport-v2.md)。
+`POST /v2/sealed` 是 transport v2 的 REST 隧道（无需外层签名）：外层 header 为 `Content-Type: application/vnd.todex.sealed`、`X-Todex-Transport: 2`、`X-Todex-Encryption`、`X-Todex-Client-Key`（x25519）或 `X-Todex-Kem-Ciphertext`（ml-kem-768）、`X-Todex-Request-Nonce`、`X-Todex-Sealed-Revision: 2`（缺失或不是 `2` 时，读取 body 前即返回明文 426 `PROTOCOL_UPGRADE_REQUIRED`）；外层 body 是用 `k_up` 封装的记录流，明文为一个完整的内层请求（JSON head + body）。内层请求经同一个 router 执行，照常做设备签名校验（签名覆盖内层方法、路径、query 与 body）和各路由的 body 上限；内层 head 一解出就先做与 body 无关的检查：公开路由（`/health`、`/v2/version`、`/v2/transport-policy`、`/v2/device-pairing/*`）无需凭证但内层 body 上限 64 KiB，其余路径须带已登记设备的有效签名 header（匿名部署则做回环 `Host`/`Origin` 检查），否则不再读取外层 body，直接返回加密的内层 `401`（匿名检查为 `403`）；通过检查的隧道请求最多 32 个同时缓冲与处理，公开路由另有独立的 4 个名额，其余排队，排队超过 10 秒返回加密的内层 `503 TRANSPORT_BUSY`（内层 `retry-after: 1`；保证未执行、签名 nonce 未被占用，客户端无论 method 都可用新签名重试一次）；请求开始 30 秒内必须解出内层 head，否则返回明文 `400 TRANSPORT_CRYPTO_FAILED`；外层 body 两块之间最多间隔 30 秒，内层 head 解出前超时为明文 400，解出后为加密的内层 `408 REQUEST_TIMEOUT`；内层只保留 `content-type`、`accept`、`accept-encoding`、`if-none-match` 与四个设备签名 header，`Host`/`Origin` 与对端地址取自外层请求。内层带 `accept-encoding: gzip` 时，超过 1 KiB 的可压缩 JSON/文本内层响应会在封装前经 gzip 压缩并带内层 `content-encoding: gzip`。成功时外层固定 `200`、`Content-Type: application/vnd.todex.sealed; r=2`，body 先是 32 字节原始 `response_nonce`（每个响应新生成，加密的内层错误同样如此），随后是用 `k_down = HKDF-Expand(prk, "todex.transport.v2/rest/down" || response_nonce, 32)` 流式封装的内层响应（状态码、header 与 body，下载等流式响应逐记录转发；为保证只有最后一条记录带 final 标记，封装器总是扣住最新一块，直到下一块到达或 body 结束才发出，因此流式响应在客户端会晚一块到达）。外层无法打开（header、密钥材料、认证失败、截断、超过 32 MiB 加记录开销、嵌套 `/v2/sealed`、内层 head 超时）时返回 `400 TRANSPORT_CRYPTO_FAILED`，不含细节。客户端只对 `200` 且 content type 带 `r=2` 的响应解密；不足 32 字节即结束视为截断；其他响应一律按未认证的普通 API 错误处理；不带 `r=2` 的 sealed 响应说明后端版本过旧，提示更新后端。格式与限制见 [transport-v2.md](transport-v2.md)。
 
 ### 设备配对（v3：先承诺后揭示）
 
@@ -1013,7 +1014,7 @@ ok
 GET /v2/version
 ```
 
-该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`、`uploadLink`、`transcription`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
+该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`historyWrapsBatch`、`listEvents`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`、`uploadLink`、`transcription`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
 
 响应字段：
 
@@ -1029,6 +1030,8 @@ GET /v2/version
 | `privateConversationStorage` | string | 隐私对话私有目录所在存储：`"memory"`（RAM 文件系统）或 `"disk"`（回退的临时目录），仅鉴权后；见「隐私对话」 |
 | `pathMappings` | object[] | 客户端路径与后端路径的对应关系 `[{hostPath, backendPath}]`（`TODEX_AGENTD_PATH_MAPPINGS` / `[[workspace.path_mappings]]`，仅鉴权后；未配置时省略）。`backendPath` 位于某个 workspace 根目录内；客户端用它把本机选择的目录换成后端路径，把后端路径换回本机路径打开。后端自身不转换任何路径 |
 | `historyEncryption` | number | 后端支持的历史加密版本（当前 `1`），见「历史加密密钥」 |
+| `historyWrapsBatch` | number | 支持 `history.keys.wrapsBatch` 跨会话批量取历史密钥封装（当前 `1`）；旧后端没有该字段 |
+| `listEvents` | number | 支持全局轻量推送事件 `conversation.list.updated`（当前 `1`，`{ reason, conversationId, status?, updatedAt?, deleted? }`，不含明文标题与内容），并配合 `GET /v2/conversations`、`/v2/workspaces`、`/v2/kanban/tasks` 的 `ETag` / `If-None-Match`（`304 Not Modified`）使用；旧后端没有该字段 |
 | `terminalReplay` | number | 终端输出序号与 `terminal.attach` / `terminal.clear` 的协议版本（当前 `1`），见「终端」；旧后端没有该字段 |
 | `terminalSnapshot` | number | `terminal.attach` 无法衔接时发送屏幕快照（当前 `1`），见「终端」；旧后端没有该字段 |
 | `mesh` | number | 设备组协议版本（当前 `1`），见「设备组」；`enable_auth = false` 或旧后端没有该字段，客户端据此隐藏设备组功能 |

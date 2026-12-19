@@ -102,9 +102,11 @@ impl Default for TunnelLimits {
 
 /// Inner request headers the tunnel forwards; everything else (hop-by-hop
 /// headers, `x-todex-transport*`, cookies, ...) is dropped.
-const FORWARDED_INNER_HEADERS: [&str; 7] = [
+const FORWARDED_INNER_HEADERS: [&str; 9] = [
     "content-type",
     "accept",
+    "accept-encoding",
+    "if-none-match",
     device_auth::HEADER_DEVICE_ID,
     device_auth::HEADER_TIMESTAMP,
     device_auth::HEADER_NONCE,

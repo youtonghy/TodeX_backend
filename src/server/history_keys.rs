@@ -32,8 +32,14 @@ use crate::history_keys::{
 /// The global server event announcing a history key state change.
 pub(super) const UPDATED_EVENT: &str = "history.encryption.updated";
 
+/// `/v2/version` `historyWrapsBatch`: `history.keys.wrapsBatch` multi-conversation fetch.
+pub(super) const HISTORY_WRAPS_BATCH_VERSION: u8 = 1;
+
+/// Maximum number of conversations in one `history.keys.wrapsBatch` request.
+const MAX_WRAPS_BATCH_CONVERSATIONS: usize = 100;
+
 /// Every `history.*` command; `is_v2_native_command` lists the same names.
-pub(super) const HISTORY_COMMANDS: [&str; 11] = [
+pub(super) const HISTORY_COMMANDS: [&str; 12] = [
     "history.encryption.get",
     "history.recipient.register",
     "history.recipient.revoke",
@@ -44,6 +50,7 @@ pub(super) const HISTORY_COMMANDS: [&str; 11] = [
     "history.grant.fulfill",
     "history.keys.list",
     "history.keys.wraps",
+    "history.keys.wrapsBatch",
     "history.device.restore",
 ];
 
@@ -95,6 +102,21 @@ struct KeysListRequest {
 struct KeysWrapsRequest {
     conversation_id: String,
     kids: Vec<String>,
+    #[serde(default)]
+    rid: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeysWrapsBatchItem {
+    conversation_id: String,
+    kids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeysWrapsBatchRequest {
+    items: Vec<KeysWrapsBatchItem>,
     #[serde(default)]
     rid: Option<String>,
 }
@@ -254,6 +276,63 @@ pub(super) async fn dispatch(
                 .wraps_for(&request.conversation_id, &request.kids, &rid)
                 .await?;
             Ok(json!({ "wraps": wraps }))
+        }
+        "history.keys.wrapsBatch" => {
+            let request = parse::<KeysWrapsBatchRequest>(payload)?;
+            if request.items.is_empty() || request.items.len() > MAX_WRAPS_BATCH_CONVERSATIONS {
+                return Err(AppError::InvalidRequest(format!(
+                    "items must hold between 1 and {MAX_WRAPS_BATCH_CONVERSATIONS} conversations"
+                )));
+            }
+            let mut total_kids = 0_usize;
+            for item in &request.items {
+                if item.kids.is_empty() {
+                    return Err(AppError::InvalidRequest(
+                        "each wrapsBatch item must request at least one kid".to_owned(),
+                    ));
+                }
+                total_kids = total_kids.saturating_add(item.kids.len());
+                for kid in &item.kids {
+                    decode_id::<KID_LEN>(kid, "kid")?;
+                }
+            }
+            check_batch(total_kids, "kids")?;
+            let rid = match request.rid {
+                Some(rid) => rid,
+                None => registry.device_rid(device_id)?.ok_or_else(not_registered)?,
+            };
+            let rid = decode_id::<RECIPIENT_ID_LEN>(&rid, "rid")?;
+            let mut merged = BTreeMap::<String, Vec<String>>::new();
+            for item in request.items {
+                merged
+                    .entry(item.conversation_id)
+                    .or_default()
+                    .extend(item.kids);
+            }
+            let mut out = BTreeMap::<String, BTreeMap<String, WrappedKey>>::new();
+            for (conversation_id, mut kids) in merged {
+                kids.sort();
+                kids.dedup();
+                match state
+                    .conversations
+                    .get_owned(owner_id, &conversation_id)
+                    .await
+                {
+                    Ok(_) => {}
+                    // A conversation deleted concurrently (or not owned) simply
+                    // yields no wraps instead of failing the rest of the batch.
+                    Err(AppError::NotFound(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+                let wraps = keys
+                    .keyrings()
+                    .wraps_for(&conversation_id, &kids, &rid)
+                    .await?;
+                if !wraps.is_empty() {
+                    out.insert(conversation_id, wraps);
+                }
+            }
+            Ok(json!({ "wraps": out }))
         }
         "history.grant.fulfill" => fulfill(state, owner_id, device_id, payload).await,
         other => Err(AppError::Unsupported(format!(

@@ -142,9 +142,12 @@ head = UTF-8 JSON {"method": "GET", "path": "/v2/...", "query": "a=b" (optional,
 ```
 
 - `path` must start with `/` and must not be `/v2/sealed` (no nesting).
-- `headers` carries `content-type`, `accept` and the device-auth credential
-  headers. The server drops every other header, including hop-by-hop headers
-  and any `x-todex-transport*` header.
+- `headers` carries `content-type`, `accept`, `accept-encoding`, `if-none-match`
+  and the device-auth credential headers. The server drops every other header,
+  including hop-by-hop headers and any `x-todex-transport*` header.
+- When the inner request carries `accept-encoding: gzip`, compressible inner
+  responses over 1 KiB are gzip-compressed before sealing (carrying inner
+  `content-encoding: gzip`).
 - The inner request then runs through the normal router and middleware,
   including device auth (which signs the inner method, path, query and body)
   and per-route body limits.
@@ -397,13 +400,17 @@ name, a tampered name, and valid and invalid device names).
     whole inner body bound how long a slow peer holds a connection or a
     permit; at most 8 of the 32 go to one device id, which is known to be
     registered but not yet verified here.
-  - Inner headers kept: `content-type`, `accept`, `x-todex-device-id`,
+  - Inner headers kept: `content-type`, `accept`, `accept-encoding`,
+    `if-none-match`, `x-todex-device-id`,
     `x-todex-auth-ts`, `x-todex-auth-nonce`, `x-todex-auth-sig`,
     `x-todex-content-sha256` (names are
     matched case-insensitively). `Host` and `Origin` are taken from the outer
     request, because anonymous (`enable_auth = false`) deployments check them.
     The peer address (`ConnectInfo`) carries over; no other outer request
     extension does.
+  - Inner responses pass through the same gzip compression layer as direct
+    requests before sealing, so clients sending inner `accept-encoding: gzip`
+    receive compressed inner bodies (`content-encoding: gzip`).
   - Every inner request carries the server-only `ArrivedViaTransportV2`
     request extension, which the enforcement layer treats as "arrived through
     v2".

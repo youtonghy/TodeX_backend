@@ -71,9 +71,14 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::agent_mcp::routes(&state))
         .with_state(state.clone());
     // `/v2/sealed` runs inner requests through `api`, which does not contain
-    // the tunnel itself, so nesting is impossible.
+    // the tunnel itself, so nesting is impossible. Inner responses compress
+    // before sealing when the inner request carries `Accept-Encoding: gzip`
+    // (the outer `application/vnd.todex.sealed` response is excluded below).
     api.clone()
-        .merge(sealed::routes(api, state.clone()))
+        .merge(sealed::routes(
+            api.layer(compression_layer()),
+            state.clone(),
+        ))
         // Inside CORS, so browsers can read the 426.
         .layer(axum::middleware::from_fn(enforcement::enforce_transport_v2))
         .layer(compression_layer())

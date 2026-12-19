@@ -90,6 +90,14 @@ impl ConversationStore {
             },
         );
         self.cache_ephemeral_manifest(&manifest);
+        self.publish_list_updated(
+            "created",
+            &manifest.id,
+            Some(manifest.status),
+            Some(manifest.updated_at),
+            false,
+        )
+        .await;
         Ok(manifest)
     }
 
@@ -166,6 +174,7 @@ impl ConversationStore {
         if let Some(tapped) = tapped {
             self.taps.deliver(conversation_id, tapped);
         }
+        let previous_status = manifest.status;
         let last_event = events.last().expect("a batch holds at least one event");
         manifest.last_sequence = last_event.sequence;
         for event in &events {
@@ -177,6 +186,16 @@ impl ConversationStore {
             for event in &events {
                 hub.publish(event.clone());
             }
+        }
+        if manifest.status != previous_status {
+            self.publish_list_updated(
+                "status",
+                conversation_id,
+                Some(manifest.status),
+                Some(manifest.updated_at),
+                false,
+            )
+            .await;
         }
         Ok(events)
     }

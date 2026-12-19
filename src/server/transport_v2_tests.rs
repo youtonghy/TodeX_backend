@@ -1636,3 +1636,118 @@ async fn tunnel_limits_permits_per_device_and_the_time_to_send_a_body() {
     .await;
     assert_eq!(opened.status, 200);
 }
+
+#[tokio::test]
+async fn sealed_rest_forwards_accept_encoding_gzip_and_if_none_match() {
+    use std::io::Read as _;
+    let server = TestServer::start(PairingEncryption::X25519).await;
+    let keys = server.state.pairing_keys.current().unwrap();
+    let device = TestDevice::new(77);
+    device.enroll(&server.root.join("data"));
+
+    let with_extra_headers = |method: &str, path: &str, extra: Vec<(&str, &str)>| {
+        let inner = signed_inner(&device, method, path, b"");
+        let len = u32::from_be_bytes(inner[..4].try_into().unwrap()) as usize;
+        let mut head: Value = serde_json::from_slice(&inner[4..4 + len]).unwrap();
+        let map = head["headers"].as_object_mut().unwrap();
+        for (k, v) in extra {
+            map.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+        let head_bytes = serde_json::to_vec(&head).unwrap();
+        let mut out = Vec::with_capacity(4 + head_bytes.len());
+        out.extend_from_slice(&(head_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&head_bytes);
+        out
+    };
+
+    // Populate 8 workspaces so /v2/workspaces exceeds 1 KiB and triggers gzip.
+    let ws_root = &server.state.config.workspace_roots[0];
+    let mut records = Vec::new();
+    for i in 0..8 {
+        let dir = ws_root.join(format!("compressible-workspace-directory-name-{i:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        records.push(json!({
+            "id": format!("ws_{i}"),
+            "name": format!("compressible-workspace-directory-name-{i:02}"),
+            "path": dir.to_string_lossy(),
+            "sessionId": format!("cdxs_{i}"),
+            "tenantId": "local",
+            "threadId": "",
+            "model": "gpt-5.5",
+            "reasoningEffort": "medium",
+            "approvalPolicy": "on-request",
+            "sandboxMode": "workspace-write",
+            "localAdapterState": "idle",
+            "createdAt": 1_700_000_000_000_u64,
+            "updatedAt": 1_700_000_000_000_u64,
+        }));
+    }
+    let put_body = serde_json::to_vec(&json!({ "workspaces": records })).unwrap();
+    let put_opened = seal_request(
+        &keys,
+        EncryptionProtocol::X25519,
+        &signed_inner(&device, "PUT", "/v2/workspaces", &put_body),
+    )
+    .send_and_open(server.address)
+    .await;
+    assert_eq!(put_opened.status, 200);
+
+    // 1. Sealed GET /v2/workspaces with Accept-Encoding: gzip returns gzipped inner body + ETag.
+    let opened1 = seal_request(
+        &keys,
+        EncryptionProtocol::X25519,
+        &with_extra_headers("GET", "/v2/workspaces", vec![("accept-encoding", "gzip")]),
+    )
+    .send_and_open(server.address)
+    .await;
+    assert_eq!(opened1.status, 200);
+    assert_eq!(opened1.headers["content-encoding"], "gzip");
+    let etag = opened1.headers["etag"].as_str().expect("etag").to_owned();
+    let mut inflated = Vec::new();
+    flate2::read::GzDecoder::new(opened1.body.as_slice())
+        .read_to_end(&mut inflated)
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&inflated).unwrap();
+    assert_eq!(parsed["workspaces"].as_array().unwrap().len(), 8);
+
+    // 2. Sealed GET /v2/workspaces with matching If-None-Match returns 304 + empty body.
+    let opened2 = seal_request(
+        &keys,
+        EncryptionProtocol::X25519,
+        &with_extra_headers(
+            "GET",
+            "/v2/workspaces",
+            vec![("accept-encoding", "gzip"), ("if-none-match", &etag)],
+        ),
+    )
+    .send_and_open(server.address)
+    .await;
+    assert_eq!(opened2.status, 304);
+    assert!(opened2.body.is_empty());
+
+    // 3. Conversations list also supports sealed If-None-Match.
+    let opened_c1 = seal_request(
+        &keys,
+        EncryptionProtocol::X25519,
+        &with_extra_headers("GET", "/v2/conversations?includeChildren=true", vec![]),
+    )
+    .send_and_open(server.address)
+    .await;
+    assert_eq!(opened_c1.status, 200);
+    let c_etag = opened_c1.headers["etag"]
+        .as_str()
+        .expect("c_etag")
+        .to_owned();
+    let opened_c2 = seal_request(
+        &keys,
+        EncryptionProtocol::X25519,
+        &with_extra_headers(
+            "GET",
+            "/v2/conversations?includeChildren=true",
+            vec![("if-none-match", &c_etag)],
+        ),
+    )
+    .send_and_open(server.address)
+    .await;
+    assert_eq!(opened_c2.status, 304);
+}
