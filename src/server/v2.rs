@@ -14505,6 +14505,10 @@ mod tests {
             ..Config::default()
         };
         config.security.enable_auth = true;
+        config.agent.codex_bin = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let state = AppState::new_for_tests(config).await.unwrap();
         let device = enroll(&root.join("data"));
         let app = crate::server::loopback_test_router(state.clone());
@@ -14590,6 +14594,10 @@ mod tests {
             ..Config::default()
         };
         config.security.enable_auth = false;
+        config.agent.codex_bin = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let state = AppState::new_for_tests(config).await.unwrap();
 
         // Register a device history key so conversations encrypt titles.
