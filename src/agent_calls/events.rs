@@ -180,6 +180,9 @@ pub(crate) fn tap_projection(event: &ConversationEvent) -> Option<ConversationEv
         event.event_type.as_str(),
         "permission.requested" | "permission.resolved"
     ) {
+        if event.payload.get("autoApproved").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
         keep(&PERMISSION_FIELDS)
     } else {
         return None;
@@ -268,5 +271,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(asked.payload, json!({ "turnId": "t", "permissionId": "p" }));
+        assert!(tap_projection(&event(
+            "permission.requested",
+            json!({ "turnId": "t", "permissionId": "p2", "autoApproved": true }),
+        ))
+        .is_none());
+        assert!(tap_projection(&event(
+            "permission.resolved",
+            json!({ "turnId": "t", "permissionId": "p2", "autoApproved": true }),
+        ))
+        .is_none());
     }
 }

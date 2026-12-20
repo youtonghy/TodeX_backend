@@ -1387,6 +1387,17 @@ gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
                 .unwrap();
             assert!(fixture.requests().iter().any(|request| request["id"] == 99
                 && request["result"]["outcome"]["optionId"] == "allow"));
+            let turn1_events = fixture.events().await;
+            assert!(
+                !turn1_events
+                    .iter()
+                    .any(|(kind, _)| kind == "permission.requested"),
+                "full-access auto-approval must not emit permission.requested"
+            );
+            assert!(turn1_events
+                .iter()
+                .any(|(kind, payload)| kind == "permission.resolved"
+                    && payload["autoApproved"] == true));
 
             let prompt = fixture.prompt("turn-2", "PERMISSION", "ask", "implement");
             let context = fixture.context(&prompt).await;
@@ -1401,7 +1412,7 @@ gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
                         .into_iter()
                         .filter(|(kind, _)| kind == "permission.requested")
                         .count();
-                    if pending == 2 {
+                    if pending == 1 {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;

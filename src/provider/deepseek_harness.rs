@@ -1148,6 +1148,9 @@ mod tests {
             .complete_history(&fixture.manifest.id)
             .await
             .unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "permission.requested"));
         assert!(events
             .iter()
             .any(|event| event.event_type == "permission.resolved"

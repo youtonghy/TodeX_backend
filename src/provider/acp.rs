@@ -2906,7 +2906,6 @@ async fn decide_permission(
             };
             emit_auto_permission(
                 sink,
-                request,
                 details,
                 request_id_text(request_id),
                 outcome,
@@ -4214,11 +4213,11 @@ fn auto_select_permission_option(
     }
 }
 
-/// Mirror the broker's `permission.requested`/`permission.resolved` pair so an
-/// auto-approved tool call remains visible in the event log and UI.
+/// Record a client-side auto-approval in the journal without emitting a
+/// `permission.requested` frame, so neither the conversation status nor any
+/// client treats it as a pending user prompt.
 async fn emit_auto_permission(
     sink: &DriverEventSink,
-    request: &RequestPermissionRequest,
     details: Value,
     provider_request_id: String,
     outcome: &str,
@@ -4226,22 +4225,13 @@ async fn emit_auto_permission(
 ) -> Result<(), AppError> {
     let permission_id = format!("perm_{}", uuid::Uuid::new_v4().simple());
     sink.emit(
-        "permission.requested",
+        "permission.resolved",
         json!({
             "permissionId": permission_id,
             "providerRequestId": provider_request_id,
             "kind": "tool",
             "title": "Allow ACP tool call?",
             "details": details,
-            "options": serde_json::to_value(&request.options)?,
-            "autoApproved": true,
-        }),
-    )
-    .await?;
-    sink.emit(
-        "permission.resolved",
-        json!({
-            "permissionId": permission_id,
             "outcome": outcome,
             "optionId": option_id,
             "autoApproved": true,

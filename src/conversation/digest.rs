@@ -421,21 +421,24 @@ impl JournalDigest {
             }
         }
         if let Some(permission_id) = text("permissionId") {
-            match event_type {
-                "permission.requested" | "tool.awaitingApproval" => {
-                    self.permissions.insert(
-                        permission_id.to_owned(),
-                        Some(PermissionContext {
-                            scope: payload.get("scope").cloned(),
-                            runtime_id: payload.get("runtimeId").cloned(),
-                            sequence: Some(event.sequence),
-                        }),
-                    );
+            let auto_approved = payload.get("autoApproved").and_then(Value::as_bool) == Some(true);
+            if !auto_approved {
+                match event_type {
+                    "permission.requested" | "tool.awaitingApproval" => {
+                        self.permissions.insert(
+                            permission_id.to_owned(),
+                            Some(PermissionContext {
+                                scope: payload.get("scope").cloned(),
+                                runtime_id: payload.get("runtimeId").cloned(),
+                                sequence: Some(event.sequence),
+                            }),
+                        );
+                    }
+                    "permission.resolved" => {
+                        self.permissions.insert(permission_id.to_owned(), None);
+                    }
+                    _ => {}
                 }
-                "permission.resolved" => {
-                    self.permissions.insert(permission_id.to_owned(), None);
-                }
-                _ => {}
             }
         }
     }
@@ -614,14 +617,18 @@ pub(crate) mod tests {
                 }
             }
             if let Some(id) = event.payload.get("permissionId").and_then(Value::as_str) {
-                match event.event_type.as_str() {
-                    "permission.requested" | "tool.awaitingApproval" => {
-                        expired.insert(id.to_owned(), json!({"scope":event.payload.get("scope"),"runtimeId":event.payload.get("runtimeId"),"sequence":event.sequence}));
+                let auto_approved =
+                    event.payload.get("autoApproved").and_then(Value::as_bool) == Some(true);
+                if !auto_approved {
+                    match event.event_type.as_str() {
+                        "permission.requested" | "tool.awaitingApproval" => {
+                            expired.insert(id.to_owned(), json!({"scope":event.payload.get("scope"),"runtimeId":event.payload.get("runtimeId"),"sequence":event.sequence}));
+                        }
+                        "permission.resolved" => {
+                            expired.remove(id);
+                        }
+                        _ => {}
                     }
-                    "permission.resolved" => {
-                        expired.remove(id);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1095,5 +1102,36 @@ pub(crate) mod tests {
         assert_eq!(merged.user_messages(), None);
         merged.merge(JournalDigest::from_events(&[event(4, "user")]));
         assert_eq!(merged.user_messages(), None);
+    }
+
+    #[test]
+    fn auto_approved_permission_events_are_never_tracked_as_pending() {
+        let history = vec![
+            ConversationEvent::new(
+                "conversation",
+                1,
+                "permission.requested",
+                json!({ "permissionId": "auto-1", "autoApproved": true }),
+            ),
+            ConversationEvent::new(
+                "conversation",
+                2,
+                "permission.resolved",
+                json!({ "permissionId": "auto-2", "autoApproved": true }),
+            ),
+            ConversationEvent::new(
+                "conversation",
+                3,
+                "permission.requested",
+                json!({ "permissionId": "real-1" }),
+            ),
+        ];
+        let digest = JournalDigest::from_events(&history);
+        let pending: Vec<String> = digest
+            .pending_permissions()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(pending, vec!["real-1"]);
     }
 }

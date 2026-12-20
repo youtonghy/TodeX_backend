@@ -422,12 +422,12 @@ pub fn status_after_conversation_event(
     event: &ConversationEvent,
 ) -> ConversationStatus {
     // Extension dialogs can outlive a turn or arrive while the provider is
-    // otherwise idle. They are actionable UI, not a new model execution.
-    if event.payload.get("scope").and_then(Value::as_str) == Some("session")
-        && matches!(
-            event.event_type.as_str(),
-            "permission.requested" | "tool.awaitingApproval" | "permission.resolved"
-        )
+    // otherwise idle, and client-side auto-approvals never wait on a person.
+    if matches!(
+        event.event_type.as_str(),
+        "permission.requested" | "tool.awaitingApproval" | "permission.resolved"
+    ) && (event.payload.get("scope").and_then(Value::as_str) == Some("session")
+        || event.payload.get("autoApproved").and_then(Value::as_bool) == Some(true))
     {
         return current;
     }
@@ -603,6 +603,33 @@ mod provider_kind_tests {
                 &super::normalized_event_type("codex.turn.completed")
             ),
             super::ConversationStatus::Idle
+        );
+    }
+
+    #[test]
+    fn auto_approved_permission_events_do_not_change_conversation_status() {
+        let requested = super::ConversationEvent::new(
+            "conv_1",
+            1,
+            "permission.requested",
+            serde_json::json!({ "permissionId": "p1", "autoApproved": true }),
+        );
+        let resolved = super::ConversationEvent::new(
+            "conv_1",
+            2,
+            "permission.resolved",
+            serde_json::json!({ "permissionId": "p1", "autoApproved": true }),
+        );
+        assert_eq!(
+            super::status_after_conversation_event(super::ConversationStatus::Running, &requested),
+            super::ConversationStatus::Running
+        );
+        assert_eq!(
+            super::status_after_conversation_event(
+                super::ConversationStatus::WaitingPermission,
+                &resolved
+            ),
+            super::ConversationStatus::WaitingPermission
         );
     }
 }

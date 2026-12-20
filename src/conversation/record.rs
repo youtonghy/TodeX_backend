@@ -113,9 +113,15 @@ pub(super) fn envelope_fields(event_type: &str, payload: &Value) -> Map<String, 
         copy("status", &mut envelope);
     }
     // `tool.awaitingApproval` opens the same dialogs as `permission.*`; its
-    // `scope` decides whether the conversation status changes.
+    // `scope` and `autoApproved` decide whether the conversation status changes.
     if keyed("permission.") || event_type == "tool.awaitingApproval" {
         copy("scope", &mut envelope);
+        if let Some(value) = payload
+            .get("autoApproved")
+            .filter(|value| value.is_boolean())
+        {
+            envelope.insert("autoApproved".to_owned(), value.clone());
+        }
     }
     // A control's outcome code (never its message or result) lets a
     // retried control report how the first attempt ended.
@@ -702,6 +708,13 @@ mod tests {
         assert_eq!(
             envelope_fields("permission.requested", &payload)["scope"],
             "turn"
+        );
+        assert_eq!(
+            envelope_fields(
+                "permission.resolved",
+                &json!({ "permissionId": "p1", "autoApproved": true })
+            )["autoApproved"],
+            true
         );
         assert!(!envelope_fields("turn.completed", &payload).contains_key("role"));
     }

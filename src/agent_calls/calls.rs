@@ -1068,11 +1068,17 @@ impl Inner {
             if let Some(text) = assistant_text(event) {
                 turn.state.send_modify(|state| state.push_output(text));
             }
-            let permission = event
-                .payload
-                .get("permissionId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let auto_approved =
+                event.payload.get("autoApproved").and_then(Value::as_bool) == Some(true);
+            let permission = (!auto_approved)
+                .then(|| {
+                    event
+                        .payload
+                        .get("permissionId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .flatten();
             let changed = match (event.event_type.as_str(), permission) {
                 ("permission.requested", Some(id)) => {
                     pending_permissions.insert(id);

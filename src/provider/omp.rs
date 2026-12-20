@@ -972,9 +972,11 @@ mod tests {
                 // turns of the resident session, including `ask` ones.
                 Some("allow_once")
             );
-            assert!(fixture
-                .events()
-                .await
+            let events = fixture.events().await;
+            assert!(!events
+                .iter()
+                .any(|event| event.event_type == "permission.requested"));
+            assert!(events
                 .iter()
                 .any(|event| event.event_type == "permission.resolved"
                     && event.payload["autoApproved"] == true));
@@ -1137,9 +1139,11 @@ mod tests {
                 answer["result"],
                 json!({"action": "accept", "content": {"value": "Approve"}})
             );
-            assert!(fixture
-                .events()
-                .await
+            let events = fixture.events().await;
+            assert!(!events
+                .iter()
+                .any(|event| event.event_type == "permission.requested"));
+            assert!(events
                 .iter()
                 .any(|event| event.event_type == "permission.resolved"
                     && event.payload["autoApproved"] == true));
