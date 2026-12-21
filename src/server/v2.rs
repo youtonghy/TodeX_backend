@@ -213,6 +213,12 @@ fn authenticated_routes() -> Router<AppState> {
         .route("/v2/ws", get(ws))
 }
 
+/// Daemon self-checks and connection cards poll this without a credential,
+/// matching the historical `/v1/version` contract. Anonymous callers only learn
+/// the name and versions; the data directory and workspace roots need a valid
+/// device signature (or, with auth disabled, a request from a local origin).
+/// An invalid or replayed signature is treated as anonymous rather than
+/// rejected so a probe before pairing still sees the daemon.
 pub(super) async fn version(
     State(state): State<AppState>,
     method: Method,

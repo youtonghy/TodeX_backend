@@ -9647,13 +9647,15 @@ async fn measure_v2_list_and_workspace_search() {
     }
 }
 
+type ConfigHook = Box<dyn FnOnce(&mut Config, &Path)>;
+
 /// Configurable test environment builder for V2 HTTP/WS tests, consolidating
 /// repeated `Config` + `AppState::new_for_tests` + `TestDevice` setup.
 struct V2TestEnvBuilder {
     prefix: &'static str,
     enable_auth: bool,
     workspace_name: &'static str,
-    configure: Option<Box<dyn FnOnce(&mut Config, &Path)>>,
+    configure: Option<ConfigHook>,
 }
 
 struct V2TestEnv {
