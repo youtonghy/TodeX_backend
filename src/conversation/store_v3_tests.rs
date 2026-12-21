@@ -961,3 +961,45 @@ async fn copied_fork_frames_obey_page_budget_dedup_fallback_and_first_event_rule
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn cold_digest_reuses_sealed_digests_from_fast_index_without_rereading_idx() {
+    let (root, store, id) = store_with("todex-v3-cold-digest-once", 1_100).await;
+    let segments = seal_all(&store, &id).await;
+    assert!(
+        segments >= 2,
+        "expected multiple sealed segments, got {segments}"
+    );
+
+    // Cold path: both index and digest caches miss -> fast scan collects
+    // sealed digests in one pass with 0 fallback `.idx` reads.
+    store.index_cache().clear();
+    store.digests.remove(&id);
+    store.digest_idx_fallback_reads.store(0, Ordering::SeqCst);
+    let cold_last = store
+        .digest(&id, |digest| digest.last_sequence())
+        .await
+        .unwrap();
+    assert_eq!(cold_last, 1_100);
+    assert_eq!(
+        store.digest_idx_fallback_reads.load(Ordering::SeqCst),
+        0,
+        "cold digest build should not re-read .idx files already loaded by fast index scan"
+    );
+
+    // Warm-index / cold-digest path: index hits, so ensure_digest_locked falls
+    // back to loading each sealed segment's `.idx` directly.
+    store.digests.remove(&id);
+    store.digest_idx_fallback_reads.store(0, Ordering::SeqCst);
+    let warm_index_last = store
+        .digest(&id, |digest| digest.last_sequence())
+        .await
+        .unwrap();
+    assert_eq!(warm_index_last, 1_100);
+    assert_eq!(
+        store.digest_idx_fallback_reads.load(Ordering::SeqCst),
+        segments
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

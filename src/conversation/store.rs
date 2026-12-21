@@ -214,6 +214,10 @@ pub struct ConversationStore {
     /// and then fails (see [`Self::fail_next_journal_write`]).
     #[cfg(test)]
     journal_write_fault: Arc<std::sync::Mutex<Option<usize>>>,
+    /// Test hook: counts `.idx` reads performed directly by `ensure_digest_locked`
+    /// when a segment's digest was not already collected during cold index build.
+    #[cfg(test)]
+    digest_idx_fallback_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// Test hook: the next status-changing manifest write fails (see
     /// [`Self::fail_next_manifest_write`]).
     #[cfg(test)]
@@ -712,6 +716,8 @@ impl ConversationStore {
             journal_writes_started: Arc::default(),
             #[cfg(test)]
             journal_write_fault: Arc::default(),
+            #[cfg(test)]
+            digest_idx_fallback_reads: Arc::default(),
             #[cfg(test)]
             manifest_write_fault: Arc::default(),
         })
@@ -2923,7 +2929,8 @@ impl ConversationStore {
             |store: &Self| store.index_get(conversation_id, |index| index.files.clone());
         // One pass normally suffices; a second follows a salvage rewrite.
         for _ in 0..3 {
-            let directory = self.replay_journal(conversation_id).await?;
+            let (directory, mut sealed_digests) =
+                self.replay_journal_inner(conversation_id, true).await?;
             let Some(start_files) = index_files(self) else {
                 return Err(AppError::InvalidRequest(format!(
                     "conversation {conversation_id} journal index is missing"
@@ -2947,6 +2954,13 @@ impl ConversationStore {
             let mut complete = true;
             'parts: for (number, first, count) in ranges {
                 if let Some(number) = number {
+                    if let Some(segment_digest) = sealed_digests.remove(&number) {
+                        digest.merge(segment_digest);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    self.digest_idx_fallback_reads
+                        .fetch_add(1, Ordering::Relaxed);
                     let path = directory.clone();
                     let loaded =
                         tokio::task::spawn_blocking(move || segment::load_index(&path, number))
@@ -3176,6 +3190,18 @@ impl ConversationStore {
     /// the conversation directory replay pages read segments from.
     /// Callers hold the conversation lock.
     async fn replay_journal(&self, conversation_id: &str) -> Result<PathBuf, AppError> {
+        let (directory, _) = self.replay_journal_inner(conversation_id, false).await?;
+        Ok(directory)
+    }
+
+    /// [`Self::replay_journal`] that optionally returns the sealed-segment
+    /// digests already parsed during a cold fast-index scan, so a simultaneous
+    /// digest cold build reads each `.idx` file only once.
+    async fn replay_journal_inner(
+        &self,
+        conversation_id: &str,
+        collect_digests: bool,
+    ) -> Result<(PathBuf, HashMap<u64, JournalDigest>), AppError> {
         let directory = self.directory(conversation_id)?;
         if !tokio::fs::try_exists(directory.join(MANIFEST_FILE)).await? {
             return Err(AppError::NotFound(format!(
@@ -3189,21 +3215,26 @@ impl ConversationStore {
         let valid_index = self
             .index_get(conversation_id, |index| index.files == files)
             .unwrap_or(false);
-        if !valid_index
-            && !self
-                .index_journal_fast(conversation_id, &directory, files)
+        let mut sealed_digests = HashMap::new();
+        if !valid_index {
+            match self
+                .index_journal_fast(conversation_id, &directory, files, collect_digests)
                 .await?
-        {
-            // Validate and repair once; the index is only a rebuildable cache.
-            self.validate_journal_locked(conversation_id).await?;
+            {
+                Some(digests) => sealed_digests = digests,
+                None => {
+                    // Validate and repair once; the index is only a rebuildable cache.
+                    self.validate_journal_locked(conversation_id).await?;
+                }
+            }
         }
-        Ok(directory)
+        Ok((directory, sealed_digests))
     }
 
     /// Cold index build without deserializing every record: each sealed
     /// segment contributes its `.idx` (no `.seg` bytes are read) and each
     /// plaintext file a newline scan plus validation of its boundary
-    /// records. Returns `false` when the journal is not in the clean shape
+    /// records. Returns `None` when the journal is not in the clean shape
     /// appends and conversions leave behind so the caller runs the full
     /// validating scan with its repairs.
     async fn index_journal_fast(
@@ -3211,20 +3242,22 @@ impl ConversationStore {
         conversation_id: &str,
         directory: &Path,
         files: Vec<JournalFile>,
-    ) -> Result<bool, AppError> {
+        collect_digests: bool,
+    ) -> Result<Option<HashMap<u64, JournalDigest>>, AppError> {
         let path = directory.to_owned();
         let id = conversation_id.to_owned();
         let scan_files = files.clone();
-        let scanned =
-            tokio::task::spawn_blocking(move || scan_journal_fast(&path, &scan_files, &id))
-                .await
-                .map_err(blocking_error)??;
-        let Some((parts, last)) = scanned else {
+        let scanned = tokio::task::spawn_blocking(move || {
+            scan_journal_fast(&path, &scan_files, &id, collect_digests)
+        })
+        .await
+        .map_err(blocking_error)??;
+        let Some((parts, last, sealed_digests)) = scanned else {
             tracing::debug!(
                 conversation_id,
                 "journal needs a full scan to build its replay index"
             );
-            return Ok(false);
+            return Ok(None);
         };
         if let Some((file, event)) = last {
             self.tails.insert(
@@ -3245,7 +3278,7 @@ impl ConversationStore {
                 fully_validated: false,
             },
         );
-        Ok(true)
+        Ok(Some(sealed_digests))
     }
 
     /// Read the page `window(total)` selects from the current index, cut to
@@ -6032,25 +6065,32 @@ fn boundary_sequence(
     })
 }
 
-type FastScan = Option<(Vec<IndexPart>, Option<(usize, ConversationEvent)>)>;
+type FastScan = Option<(
+    Vec<IndexPart>,
+    Option<(usize, ConversationEvent)>,
+    HashMap<u64, JournalDigest>,
+)>;
 
 /// Blocking cold index build. Sealed segments contribute their `.idx`
-/// (checksummed, never their `.seg` bytes). Plaintext files get a newline
-/// scan in which only each file's first and last records are parsed: a
-/// file's first record must carry the running sequence and its last must
-/// carry `first + lines − 1`. Returns `None` whenever the journal differs
-/// from what appends and conversions produce — no records at all, a missing
-/// final newline, an unusable `.idx`, or a boundary record that fails to
-/// parse or validate. Callers then run the full validating scan, which owns
-/// repairs and corruption reporting.
+/// (checksummed, never their `.seg` bytes); when `collect_digests` is set,
+/// each sealed segment's digest is retained from the same `.idx` read.
+/// Plaintext files get a newline scan in which only each file's first and
+/// last records are parsed: a file's first record must carry the running
+/// sequence and its last must carry `first + lines − 1`. Returns `None`
+/// whenever the journal differs from what appends and conversions produce —
+/// no records at all, a missing final newline, an unusable `.idx`, or a
+/// boundary record that fails to parse or validate. Callers then run the
+/// full validating scan, which owns repairs and corruption reporting.
 fn scan_journal_fast(
     directory: &Path,
     files: &[JournalFile],
     conversation_id: &str,
+    collect_digests: bool,
 ) -> Result<FastScan, AppError> {
     use std::io::{BufRead, Read, Seek, SeekFrom};
 
     let mut parts = Vec::new();
+    let mut sealed_digests = HashMap::new();
     let mut expected = 1u64;
     let mut last = None;
     for (file_index, meta) in files.iter().enumerate() {
@@ -6068,6 +6108,9 @@ fn scan_journal_fast(
             expected = loaded.segment.last + 1;
             // The tail of a journal ending in a `.seg` is decoded on demand.
             last = None;
+            if collect_digests {
+                sealed_digests.insert(loaded.segment.number, loaded.body.digest);
+            }
             parts.push(IndexPart::Sealed(Arc::new(loaded.segment)));
             continue;
         }
@@ -6134,7 +6177,7 @@ fn scan_journal_fast(
     if parts.is_empty() {
         return Ok(None);
     }
-    Ok(Some((parts, last)))
+    Ok(Some((parts, last, sealed_digests)))
 }
 
 /// Atomically replace the journal at `path` with `lines` (records without
