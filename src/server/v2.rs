@@ -14914,4 +14914,161 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// Opt-in HTTP conversation list (200 / 304 ETag) and workspace search
+    /// baseline benchmark across synthetic scales.
+    ///
+    /// ```text
+    /// cargo test --release --locked -- --ignored measure_v2_list_and_workspace_search --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "opt-in v2 list/ETag and workspace search baseline measurement"]
+    async fn measure_v2_list_and_workspace_search() {
+        let percentiles = |mut samples: Vec<f64>| -> (f64, f64, f64) {
+            samples.sort_by(f64::total_cmp);
+            let at = |fraction: f64| samples[((samples.len() - 1) as f64 * fraction) as usize];
+            (at(0.5), at(0.95), at(1.0))
+        };
+
+        for count in [100usize, 1_000, 10_000] {
+            let root = std::env::temp_dir().join(format!(
+                "todex-v2-list-bench-{count}-{}",
+                Uuid::new_v4().simple()
+            ));
+            let workspace = root.join("workspaces").join("demo");
+            fs::create_dir_all(&workspace).unwrap();
+            let workspace = fs::canonicalize(workspace).unwrap();
+            let conversations_dir = root.join("data").join("conversations");
+            fs::create_dir_all(&conversations_dir).unwrap();
+            for index in 0..count {
+                let mut manifest = ConversationManifest::new(
+                    ProviderKind::Codex,
+                    workspace.clone(),
+                    Some(format!("Conv {index}")),
+                    None,
+                );
+                manifest.owner_id = "local".to_owned();
+                if index % 5 == 0 {
+                    manifest.parent_conversation_id = Some("parent".to_owned());
+                }
+                manifest.updated_at =
+                    jiff::Timestamp::from_microsecond(1_700_000_000_000_000 + index as i64 * 1_000)
+                        .ok()
+                        .unwrap();
+                let dir = conversations_dir.join(&manifest.id);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(
+                    dir.join("manifest.json"),
+                    serde_json::to_vec(&manifest).unwrap(),
+                )
+                .unwrap();
+            }
+
+            let mut config = Config {
+                data_dir: root.join("data"),
+                workspace_roots: vec![fs::canonicalize(root.join("workspaces")).unwrap()],
+                ..Config::default()
+            };
+            config.security.enable_auth = true;
+            config.agent.codex_bin = std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let state = AppState::new_for_tests(config).await.unwrap();
+            let device = enroll(&root.join("data"));
+            let app = crate::server::loopback_test_router(state.clone());
+
+            let first_start = std::time::Instant::now();
+            let first = app
+                .clone()
+                .oneshot(signed_request(&device, "GET", "/v2/conversations", ""))
+                .await
+                .unwrap();
+            assert_eq!(first.status(), StatusCode::OK);
+            let etag = first
+                .headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .to_owned();
+            let _ = to_bytes(first.into_body(), 64 * 1024 * 1024).await.unwrap();
+            let first_ms = first_start.elapsed().as_secs_f64() * 1000.;
+
+            let rounds = if count >= 10_000 { 15 } else { 30 };
+            let mut hit_200_ms = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let start = std::time::Instant::now();
+                let resp = app
+                    .clone()
+                    .oneshot(signed_request(&device, "GET", "/v2/conversations", ""))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let _ = to_bytes(resp.into_body(), 64 * 1024 * 1024).await.unwrap();
+                hit_200_ms.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            let (p50_200, p95_200, _) = percentiles(hit_200_ms);
+
+            let mut hit_304_ms = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let mut req = signed_request(&device, "GET", "/v2/conversations", "");
+                req.headers_mut().insert(
+                    axum::http::header::IF_NONE_MATCH,
+                    axum::http::HeaderValue::from_str(&etag).unwrap(),
+                );
+                let start = std::time::Instant::now();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+                hit_304_ms.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            let (p50_304, p95_304, _) = percentiles(hit_304_ms);
+            eprintln!(
+                "v2_list count={count} first_ms={first_ms:.2} warm_200_p50_ms={p50_200:.2} \
+                 warm_200_p95_ms={p95_200:.2} warm_304_p50_ms={p50_304:.2} warm_304_p95_ms={p95_304:.2}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // Synthetic workspace search benchmark (high match rate, limit 40).
+        for file_count in [2_000usize, 10_000] {
+            let root = std::env::temp_dir().join(format!(
+                "todex-ws-search-bench-{file_count}-{}",
+                Uuid::new_v4().simple()
+            ));
+            let workspace = root.join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            let dirs = 40usize;
+            let per_dir = file_count / dirs;
+            for d in 0..dirs {
+                let sub = workspace.join(format!("dir_{d:02}"));
+                fs::create_dir_all(&sub).unwrap();
+                for f in 0..per_dir {
+                    fs::write(sub.join(format!("match_item_{f:04}.rs")), b"").unwrap();
+                }
+            }
+            let canonical_ws = fs::canonicalize(&workspace).unwrap();
+            let roots = vec![canonical_ws.clone()];
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let start = std::time::Instant::now();
+                let entries = list_workspace_entries(
+                    &roots,
+                    &canonical_ws,
+                    Path::new("match_item"),
+                    false,
+                    40,
+                )
+                .await
+                .unwrap();
+                samples.push(start.elapsed().as_secs_f64() * 1000.);
+                assert_eq!(entries.len(), 40);
+            }
+            let (p50, p95, max) = percentiles(samples);
+            eprintln!(
+                "workspace_search files={file_count} limit=40 p50_ms={p50:.2} \
+                 p95_ms={p95:.2} max_ms={max:.2}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
 }

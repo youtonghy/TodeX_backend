@@ -380,3 +380,148 @@ async fn measure_store_hot_paths() {
     eprintln!("cross samples=200 p50_ms={p50:.3} p95_ms={p95:.3} max_ms={max:.3}");
     e2e.cleanup();
 }
+
+/// Opt-in baseline benchmark for conversation listing at 100 / 1,000 / 10,000
+/// scale, cold digest loading over multiple sealed segments, and forked
+/// replay page byte footprint.
+///
+/// ```text
+/// cargo test --release --locked -- --ignored measure_list_digest_and_fork_baseline --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "opt-in list/cold-digest/fork-replay baseline measurement"]
+async fn measure_list_digest_and_fork_baseline() {
+    for count in [100usize, 1_000, 10_000] {
+        let root = std::env::temp_dir().join(format!(
+            "todex-list-bench-{count}-{}",
+            Uuid::new_v4().simple()
+        ));
+        let conversations_root = root.join("conversations");
+        fs::create_dir_all(&conversations_root).unwrap();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        for index in 0..count {
+            let mut manifest =
+                ConversationManifest::new(ProviderKind::Codex, workspace.clone(), None, None);
+            manifest.owner_id = if index % 5 == 0 {
+                "other-tenant".to_owned()
+            } else {
+                "local".to_owned()
+            };
+            if index % 4 == 0 {
+                manifest.parent_conversation_id = Some("parent-conv".to_owned());
+            }
+            manifest.updated_at =
+                Timestamp::from_microsecond(1_700_000_000_000_000 + index as i64 * 1_000)
+                    .ok()
+                    .unwrap();
+            let dir = conversations_root.join(&manifest.id);
+            fs::create_dir_all(&dir).unwrap();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            fs::write(dir.join(MANIFEST_FILE), bytes).unwrap();
+        }
+
+        let rss_before = rss_bytes();
+        let store = ConversationStore::new(root.clone()).await.unwrap();
+        let cold_start = Instant::now();
+        let listed = store.list().await.unwrap();
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(listed.len(), count);
+
+        let rounds = if count >= 10_000 { 15 } else { 30 };
+        let mut warm_ms = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let start = Instant::now();
+            let items = store.list().await.unwrap();
+            warm_ms.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(items.len(), count);
+        }
+        let (p50, p95, max) = percentiles(warm_ms);
+        let rss_after = rss_bytes();
+        eprintln!(
+            "store_list count={count} cold_ms={cold_ms:.2} warm_p50_ms={p50:.2} \
+             warm_p95_ms={p95:.2} warm_max_ms={max:.2} rss_delta_mib={:.1}",
+            rss_after.saturating_sub(rss_before) as f64 / 1_048_576.
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Cold digest + forked replay page byte size over multi-segment encrypted journal.
+    let e2e = super::e2e_tests::E2e::new("todex-digest-fork-bench", true).await;
+    let source = e2e.create(None).await.id;
+    let mut text = TextGenerator(42);
+    for index in 0..800 {
+        let event = synthetic_event(&source, index, &mut text);
+        e2e.store
+            .append(&source, event.event_type, event.payload)
+            .await
+            .unwrap();
+    }
+    let mut sealed_segments = 0usize;
+    while e2e.store.seal_next(&source).await.unwrap() {
+        sealed_segments += 1;
+    }
+
+    let mut cold_digest_ms = Vec::with_capacity(15);
+    for _ in 0..15 {
+        e2e.store.index_cache().clear();
+        e2e.store.digests.remove(&source);
+        let start = Instant::now();
+        let last = e2e
+            .store
+            .digest(&source, |digest| digest.last_sequence())
+            .await
+            .unwrap();
+        cold_digest_ms.push(start.elapsed().as_secs_f64() * 1000.);
+        assert_eq!(last, 800);
+    }
+    let (dp50, dp95, dmax) = percentiles(cold_digest_ms);
+    eprintln!(
+        "cold_digest segments={sealed_segments} events=800 p50_ms={dp50:.3} \
+         p95_ms={dp95:.3} max_ms={dmax:.3}"
+    );
+
+    let fork_manifest = ConversationManifest::new(
+        ProviderKind::Codex,
+        e2e.root.clone(),
+        Some("fork".to_owned()),
+        None,
+    );
+    let fork_id = fork_manifest.id.clone();
+    e2e.store
+        .create_from_journal(
+            &source,
+            fork_manifest,
+            None,
+            None,
+            |mut event, seq| {
+                event.conversation_id = fork_id.clone();
+                event.sequence = seq;
+                event
+            },
+            |_| Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut after = 0u64;
+    let mut max_page_bytes = 0usize;
+    let mut fork_pages = 0usize;
+    let mut total_events = 0usize;
+    loop {
+        let page = e2e.store.replay(&fork_id, after, 1_000).await.unwrap();
+        let page_bytes = serde_json::to_vec(&page).unwrap().len();
+        max_page_bytes = max_page_bytes.max(page_bytes);
+        total_events += page.events.len();
+        fork_pages += 1;
+        after = page.next_sequence;
+        if !page.has_more {
+            break;
+        }
+    }
+    eprintln!(
+        "fork_replay events={total_events} pages={fork_pages} max_page_bytes={max_page_bytes} \
+         budget_bytes={MAX_REPLAY_PAGE_BYTES}"
+    );
+    e2e.cleanup();
+}
