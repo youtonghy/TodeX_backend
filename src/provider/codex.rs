@@ -1305,6 +1305,18 @@ async fn handle_codex_message(
         return Ok(());
     }
 
+    if method == "thread/name/updated" {
+        if let Some(title) = params
+            .get("threadName")
+            .or_else(|| params.get("name"))
+            .or_else(|| params.get("title"))
+            .and_then(Value::as_str)
+        {
+            sink.apply_provider_title(title).await;
+        }
+        return Ok(());
+    }
+
     if method == "thread/tokenUsage/updated" {
         if let Some(mut payload) = codex_usage_event(&params) {
             payload["turnId"] = json!(turn_id);

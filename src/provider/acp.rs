@@ -2729,6 +2729,12 @@ pub(super) async fn handle_acp_message(
                     "effectiveConfig": { "mode": update.get("currentModeId"), "source": "provider-confirmed" },
                     "effectiveFrom": "current-turn", "metadata": update }),
             ),
+            "session_info_update" => {
+                if let Some(title) = update.get("title").and_then(Value::as_str) {
+                    sink.apply_provider_title(title).await;
+                }
+                return Ok(());
+            }
             "user_message_chunk" => return Ok(()),
             // Devin streams internal telemetry (`_cognition.ai/output` MCP logs,
             // `thinking_complete`, `turn_stats`) as custom session updates; they

@@ -111,6 +111,11 @@ pub struct ConversationManifest {
     /// (`docs/history-encryption.md` §3.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_enc: Option<TitleEnc>,
+    /// True while the conversation still holds an automatic placeholder title
+    /// that a provider-native or generated title may replace. Cleared once an
+    /// automatic title lands or the user renames the conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_auto: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_profile: Option<String>,
     pub status: ConversationStatus,
@@ -229,6 +234,7 @@ impl ConversationManifest {
             scratch_workspace: false,
             title,
             title_enc: None,
+            title_auto: false,
             provider_profile,
             status: ConversationStatus::Idle,
             archived_at: None,

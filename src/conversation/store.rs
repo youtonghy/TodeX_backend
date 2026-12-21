@@ -1314,6 +1314,7 @@ impl ConversationStore {
                 .map(|value| value.trim().chars().take(200).collect::<String>())
                 .filter(|value| !value.is_empty());
             self.apply_title(&mut manifest, title).await?;
+            manifest.title_auto = false;
         }
         if let Some(archived) = archived {
             manifest.archived_at = archived.then(Timestamp::now);
@@ -1329,6 +1330,38 @@ impl ConversationStore {
         )
         .await;
         Ok(manifest)
+    }
+
+    /// Replaces the conversation's placeholder title with an automatically
+    /// acquired title (`provider`-native or model-generated). Does nothing
+    /// when `title_auto` is already `false` (for example after a manual rename
+    /// or an earlier automatic update) or when the conversation is read-only.
+    pub async fn update_auto_title(
+        &self,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<bool, AppError> {
+        let Some(clean) = crate::auto_title::clean_title(title) else {
+            return Ok(false);
+        };
+        let _guard = self.lock(conversation_id).await;
+        let mut manifest = self.get_unlocked(conversation_id).await?;
+        if !manifest.title_auto || manifest.legacy_plaintext {
+            return Ok(false);
+        }
+        self.apply_title(&mut manifest, Some(clean)).await?;
+        manifest.title_auto = false;
+        manifest.updated_at = Timestamp::now();
+        self.persist_manifest_locked(&manifest).await?;
+        self.publish_list_updated(
+            "updated",
+            &manifest.id,
+            Some(manifest.status),
+            Some(manifest.updated_at),
+            false,
+        )
+        .await;
+        Ok(true)
     }
 
     /// Force the stored status without a journal event. Only for the case

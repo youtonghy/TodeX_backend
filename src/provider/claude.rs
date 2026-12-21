@@ -4016,6 +4016,16 @@ async fn read_claude_turn(
                     sink.emit("quota.updated", quota).await?;
                 }
             }
+            Some("custom-title") => {
+                if let Some(title) = message.get("customTitle").and_then(Value::as_str) {
+                    sink.apply_provider_title(title).await;
+                }
+            }
+            Some("ai-title") => {
+                if let Some(title) = message.get("aiTitle").and_then(Value::as_str) {
+                    sink.apply_provider_title(title).await;
+                }
+            }
             Some(event_type) => {
                 sink.emit(
                     "provider.event",

@@ -4,6 +4,7 @@ mod agent_presets;
 mod agent_providers;
 pub(crate) mod api;
 mod api_keys;
+mod auto_title;
 mod browser_proxy;
 mod cli_instructions;
 mod cli_settings;

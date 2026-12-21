@@ -1100,6 +1100,24 @@ impl DriverEventSink {
         }
     }
 
+    /// Applies a session title reported natively by the provider when the
+    /// conversation still holds an automatic placeholder title (`title_auto`).
+    /// Ignored while muted during a prewarm.
+    pub async fn apply_provider_title(&self, title: &str) {
+        let (store, conversation_id) = match self.muted_route().await {
+            MutedRoute::Held => return,
+            MutedRoute::To(target) => (target.store.clone(), target.conversation_id.clone()),
+            MutedRoute::Unmuted => (self.store.clone(), self.conversation_id.clone()),
+        };
+        if let Err(error) = store.update_auto_title(&conversation_id, title).await {
+            tracing::debug!(
+                conversation_id = %conversation_id,
+                error = %error,
+                "skipping provider title update"
+            );
+        }
+    }
+
     /// `target` with this clone's runtime attribution, if it has one.
     fn redirected(&self, target: &DriverEventSink) -> DriverEventSink {
         match &self.runtime_id {

@@ -1328,6 +1328,10 @@ impl ConversationSupervisor {
         catalog
     }
 
+    pub(crate) fn store(&self) -> &ConversationStore {
+        &self.store
+    }
+
     #[allow(dead_code)]
     pub async fn create(
         &self,
@@ -1348,6 +1352,26 @@ impl ConversationSupervisor {
         title: Option<String>,
         provider_profile: Option<String>,
     ) -> Result<ConversationManifest, AppError> {
+        self.create_owned_with_auto_title(
+            owner_id,
+            provider,
+            workspace,
+            title,
+            provider_profile,
+            false,
+        )
+        .await
+    }
+
+    pub async fn create_owned_with_auto_title(
+        &self,
+        owner_id: &str,
+        provider: ProviderKind,
+        workspace: PathBuf,
+        title: Option<String>,
+        provider_profile: Option<String>,
+        auto_title: bool,
+    ) -> Result<ConversationManifest, AppError> {
         self.create_inner(
             owner_id,
             provider,
@@ -1357,6 +1381,7 @@ impl ConversationSupervisor {
             None,
             false,
             None,
+            auto_title,
         )
         .await
     }
@@ -1364,6 +1389,7 @@ impl ConversationSupervisor {
     /// [`Self::create_owned`] for a private (RAM-only) conversation
     /// (`ephemeral: true`): it needs a workspace and a provider that supports
     /// private conversations ([`ProviderDriver::private_conversations`]).
+    #[allow(dead_code)]
     pub async fn create_private_owned(
         &self,
         owner_id: &str,
@@ -1371,6 +1397,26 @@ impl ConversationSupervisor {
         workspace: PathBuf,
         title: Option<String>,
         provider_profile: Option<String>,
+    ) -> Result<ConversationManifest, AppError> {
+        self.create_private_owned_with_auto_title(
+            owner_id,
+            provider,
+            workspace,
+            title,
+            provider_profile,
+            false,
+        )
+        .await
+    }
+
+    pub async fn create_private_owned_with_auto_title(
+        &self,
+        owner_id: &str,
+        provider: ProviderKind,
+        workspace: PathBuf,
+        title: Option<String>,
+        provider_profile: Option<String>,
+        auto_title: bool,
     ) -> Result<ConversationManifest, AppError> {
         self.create_inner(
             owner_id,
@@ -1381,6 +1427,7 @@ impl ConversationSupervisor {
             None,
             true,
             None,
+            auto_title,
         )
         .await
     }
@@ -1410,18 +1457,38 @@ impl ConversationSupervisor {
             Some(parent_id.to_owned()),
             ephemeral,
             agent_preset,
+            false,
         )
         .await
     }
 
     /// Creates a conversation without a user workspace: the daemon makes
     /// `<data_dir>/workspace/<conversation id>` and uses it as the workspace.
+    #[allow(dead_code)]
     pub async fn create_scratch_owned(
         &self,
         owner_id: &str,
         provider: ProviderKind,
         title: Option<String>,
         provider_profile: Option<String>,
+    ) -> Result<ConversationManifest, AppError> {
+        self.create_scratch_owned_with_auto_title(
+            owner_id,
+            provider,
+            title,
+            provider_profile,
+            false,
+        )
+        .await
+    }
+
+    pub async fn create_scratch_owned_with_auto_title(
+        &self,
+        owner_id: &str,
+        provider: ProviderKind,
+        title: Option<String>,
+        provider_profile: Option<String>,
+        auto_title: bool,
     ) -> Result<ConversationManifest, AppError> {
         self.create_inner(
             owner_id,
@@ -1432,6 +1499,7 @@ impl ConversationSupervisor {
             None,
             false,
             None,
+            auto_title,
         )
         .await
     }
@@ -1447,6 +1515,7 @@ impl ConversationSupervisor {
         parent_conversation_id: Option<String>,
         ephemeral: bool,
         agent_preset: Option<crate::conversation::AgentPresetRef>,
+        auto_title: bool,
     ) -> Result<ConversationManifest, AppError> {
         validate_owner_id(owner_id)?;
         if ephemeral && workspace.is_none() {
@@ -1499,6 +1568,7 @@ impl ConversationSupervisor {
         manifest.parent_conversation_id = parent_conversation_id;
         manifest.agent_preset = agent_preset;
         manifest.ephemeral = ephemeral;
+        manifest.title_auto = auto_title;
         manifest.workspace_id = Some(stable_workspace_id(&manifest.workspace));
         let scratch_folder = manifest
             .scratch_workspace
@@ -2868,6 +2938,7 @@ impl ConversationSupervisor {
         )
         .await?;
         let loaded_skills = self.load_prompt_skills(&manifest, &skills).await?;
+        let raw_prompt_text = text.clone();
         let mut user_text = if text.is_empty() && !skills.is_empty() {
             "请使用已选择的 Skill。".to_owned()
         } else {
@@ -3012,6 +3083,58 @@ impl ConversationSupervisor {
             prompt_bytes = provider_text.len(),
             "provider prompt includes injected skill context"
         );
+
+        if manifest.title_auto && !manifest.ephemeral {
+            let prompt_for_title = if !raw_prompt_text.trim().is_empty() {
+                raw_prompt_text
+            } else {
+                user_text.clone()
+            };
+            if !prompt_for_title.trim().is_empty() {
+                let data_dir = self.config.data_dir.clone();
+                let store = self.store.clone();
+                let conv_id = manifest.id.clone();
+                tokio::spawn(async move {
+                    let settings = match tokio::task::spawn_blocking(move || {
+                        crate::auto_title::load(&data_dir)
+                    })
+                    .await
+                    {
+                        Ok(Ok(settings)) => settings,
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                conversation_id = %conv_id,
+                                error = %error,
+                                "failed to load auto-title settings"
+                            );
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    if !settings.should_auto_generate() {
+                        return;
+                    }
+                    match crate::auto_title::generate(&settings, &prompt_for_title, None).await {
+                        Ok(title) => {
+                            if let Err(error) = store.update_auto_title(&conv_id, &title).await {
+                                tracing::warn!(
+                                    conversation_id = %conv_id,
+                                    error = %error,
+                                    "failed to save generated conversation title"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                conversation_id = %conv_id,
+                                error = %error,
+                                "auto-title generation skipped or failed"
+                            );
+                        }
+                    }
+                });
+            }
+        }
 
         self.spawn_turn(SpawnTurn {
             owner_id: owner_id.to_owned(),

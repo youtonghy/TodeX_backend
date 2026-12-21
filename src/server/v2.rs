@@ -446,6 +446,7 @@ fn authenticated_routes() -> Router<AppState> {
         .merge(super::cli_instructions::routes())
         .merge(super::agent_presets::routes())
         .merge(super::transcription::routes())
+        .merge(super::auto_title::routes())
         .merge(super::ssh::routes())
         .merge(super::agent_desktop::routes())
         .merge(super::remote::routes())
@@ -598,6 +599,7 @@ pub(super) async fn version(
         upload_link: super::uploads::caller_may_link(&headers, &extensions)
             .then_some(UPLOAD_LINK_VERSION),
         transcription: super::transcription::TRANSCRIPTION_VERSION,
+        auto_title: super::auto_title::AUTO_TITLE_VERSION,
     })
 }
 
@@ -4864,6 +4866,10 @@ pub(super) struct VersionResponse {
     upload_link: Option<u8>,
     /// Voice input: `/v2/transcription/settings` and `/v2/transcriptions`.
     transcription: u8,
+    /// Automatic conversation titles: `/v2/auto-title/settings`,
+    /// `POST /v2/conversations/{id}/auto-title` and `autoTitle` on create.
+    #[serde(rename = "autoTitle")]
+    auto_title: u8,
 }
 
 #[derive(Debug, Serialize)]
@@ -5059,6 +5065,10 @@ struct CreateConversationRequest {
     /// listing `privateConversations`.
     #[serde(default)]
     ephemeral: bool,
+    /// When `true`, the initial title is a placeholder that may be replaced
+    /// automatically by a provider-native or model-generated title.
+    #[serde(default)]
+    auto_title: bool,
 }
 
 async fn create_requested_conversation(
@@ -5087,12 +5097,13 @@ async fn create_requested_conversation(
         })?;
         return state
             .conversations
-            .create_private_owned(
+            .create_private_owned_with_auto_title(
                 owner_id,
                 provider,
                 workspace,
                 request.title,
                 request.provider_profile,
+                request.auto_title,
             )
             .await;
     }
@@ -5100,7 +5111,13 @@ async fn create_requested_conversation(
         (true, None) => {
             state
                 .conversations
-                .create_scratch_owned(owner_id, provider, request.title, request.provider_profile)
+                .create_scratch_owned_with_auto_title(
+                    owner_id,
+                    provider,
+                    request.title,
+                    request.provider_profile,
+                    request.auto_title,
+                )
                 .await
         }
         (true, Some(_)) => Err(AppError::InvalidRequest(
@@ -5109,12 +5126,13 @@ async fn create_requested_conversation(
         (false, Some(workspace)) => {
             state
                 .conversations
-                .create_owned(
+                .create_owned_with_auto_title(
                     owner_id,
                     provider,
                     workspace,
                     request.title,
                     request.provider_profile,
+                    request.auto_title,
                 )
                 .await
         }
@@ -14658,6 +14676,241 @@ mod tests {
         assert!(result["wraps"]
             .get("00000000-0000-4000-8000-000000000000")
             .is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn auto_title_endpoints_encryption_and_manual_rename_protection() {
+        let root = std::env::temp_dir().join(format!("todex-v2-auto-title-{}", Uuid::new_v4()));
+        let workspace = root.join("workspaces").join("demo");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let mut config = Config {
+            data_dir: root.join("data"),
+            workspace_roots: vec![fs::canonicalize(root.join("workspaces")).unwrap()],
+            ..Config::default()
+        };
+        config.security.enable_auth = true;
+        config.agent.codex_bin = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let state = AppState::new_for_tests(config).await.unwrap();
+        let device = enroll(&root.join("data"));
+        let app = crate::server::loopback_test_router(state.clone());
+
+        // 1. /v2/version advertises autoTitle: 1.
+        let version_resp = app
+            .clone()
+            .oneshot(signed_request(&device, "GET", "/v2/version", ""))
+            .await
+            .unwrap();
+        assert_eq!(version_resp.status(), StatusCode::OK);
+        let version: Value =
+            serde_json::from_slice(&to_bytes(version_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(version["autoTitle"], 1);
+
+        // Register a device history key so titles are encrypted as titleEnc.
+        state
+            .history_keys
+            .recipients()
+            .register_device(
+                &device.device_id,
+                &crate::history_keys::test_support::recipient(1),
+            )
+            .unwrap();
+
+        // 2. Create two conversations with autoTitle: true.
+        let create_body = serde_json::to_string(&json!({
+            "provider": "codex",
+            "workspace": workspace,
+            "title": "[todex-desktop] raw log line",
+            "autoTitle": true,
+        }))
+        .unwrap();
+        let resp1 = app
+            .clone()
+            .oneshot(signed_request(
+                &device,
+                "POST",
+                "/v2/conversations",
+                &create_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let c1: Value =
+            serde_json::from_slice(&to_bytes(resp1.into_body(), 16 * 1024).await.unwrap()).unwrap();
+        let c1_id = c1["id"].as_str().unwrap().to_owned();
+        assert_eq!(c1["titleAuto"], true);
+        assert!(c1.get("title").is_none());
+        assert!(c1.get("titleEnc").is_some());
+
+        let resp2 = app
+            .clone()
+            .oneshot(signed_request(
+                &device,
+                "POST",
+                "/v2/conversations",
+                &create_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let c2: Value =
+            serde_json::from_slice(&to_bytes(resp2.into_body(), 16 * 1024).await.unwrap()).unwrap();
+        let c2_id = c2["id"].as_str().unwrap().to_owned();
+
+        // 3. Automatic title update replaces placeholder, seals titleEnc, clears titleAuto.
+        let mut global = state.events.subscribe();
+        let applied = state
+            .conversations
+            .store()
+            .update_auto_title(&c1_id, "「修复渲染加载失败」")
+            .await
+            .unwrap();
+        assert!(applied);
+        let updated_c1 = state.conversations.store().get(&c1_id).await.unwrap();
+        assert!(!updated_c1.title_auto);
+        assert!(updated_c1.title.is_none());
+        let keys_c1 =
+            crate::conversation::e2e_support::client_keys(&state.history_keys, &c1_id, 1).await;
+        let decrypted = crate::conversation::e2e_support::decrypt_title(
+            &keys_c1,
+            &c1_id,
+            &serde_json::to_value(updated_c1.title_enc.as_ref().unwrap()).unwrap(),
+        );
+        assert_eq!(decrypted, "修复渲染加载失败");
+
+        // A second automatic update is ignored once titleAuto is cleared.
+        let second = state
+            .conversations
+            .store()
+            .update_auto_title(&c1_id, "不应覆盖的标题")
+            .await
+            .unwrap();
+        assert!(!second);
+
+        // Verify conversation.list.updated fired without plaintext title.
+        let mut saw_updated = false;
+        while let Ok(event) = global.try_recv() {
+            if event.event_type == "conversation.list.updated"
+                && event.payload["conversationId"] == c1_id
+                && event.payload["reason"] == "updated"
+            {
+                assert!(!event.payload.to_string().contains("修复渲染加载失败"));
+                saw_updated = true;
+            }
+        }
+        assert!(saw_updated);
+
+        // 4. Manual rename clears titleAuto so a late auto-title never overwrites it.
+        let rename_body = serde_json::to_string(&json!({ "title": "我的自定义标题" })).unwrap();
+        let rename_resp = app
+            .clone()
+            .oneshot(signed_request(
+                &device,
+                "PATCH",
+                &format!("/v2/conversations/{c2_id}"),
+                &rename_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rename_resp.status(), StatusCode::OK);
+        let late = state
+            .conversations
+            .store()
+            .update_auto_title(&c2_id, "迟到的自动标题")
+            .await
+            .unwrap();
+        assert!(!late);
+        let c2_manifest = state.conversations.store().get(&c2_id).await.unwrap();
+        let keys_c2 =
+            crate::conversation::e2e_support::client_keys(&state.history_keys, &c2_id, 1).await;
+        let c2_title = crate::conversation::e2e_support::decrypt_title(
+            &keys_c2,
+            &c2_id,
+            &serde_json::to_value(c2_manifest.title_enc.as_ref().unwrap()).unwrap(),
+        );
+        assert_eq!(c2_title, "我的自定义标题");
+
+        // 5. Mock OpenAI-compatible server + settings PUT/GET + manual POST /auto-title.
+        let mock_app = axum::Router::new().fallback(|| async {
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": "排查桌面端白屏问题。" } }]
+                })),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let put_body = serde_json::to_string(&json!({
+            "enabled": true,
+            "provider": "openai",
+            "language": "zh",
+            "openai": {
+                "apiKey": "sk-auto-title-secret",
+                "baseUrl": format!("http://{mock_addr}/v1"),
+                "model": "gpt-4o-mini"
+            }
+        }))
+        .unwrap();
+        let put_resp = app
+            .clone()
+            .oneshot(signed_request(
+                &device,
+                "PUT",
+                "/v2/auto-title/settings",
+                &put_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let view: Value =
+            serde_json::from_slice(&to_bytes(put_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(view["ready"], true);
+        assert_eq!(view["enabled"], true);
+        assert_eq!(
+            view["openai"]["apiKey"],
+            crate::agent_providers::MASKED_SECRET
+        );
+
+        let regen_body = serde_json::to_string(&json!({
+            "prompt": "TodeX renderer failed to load -102 ERR_CONNECTION_REFUSED"
+        }))
+        .unwrap();
+        let regen_resp = app
+            .clone()
+            .oneshot(signed_request(
+                &device,
+                "POST",
+                &format!("/v2/conversations/{c1_id}/auto-title"),
+                &regen_body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(regen_resp.status(), StatusCode::OK);
+        let regen: Value =
+            serde_json::from_slice(&to_bytes(regen_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(regen["title"], "排查桌面端白屏问题");
+        let c1_after = state.conversations.store().get(&c1_id).await.unwrap();
+        let keys_c1_after =
+            crate::conversation::e2e_support::client_keys(&state.history_keys, &c1_id, 1).await;
+        let c1_decrypted = crate::conversation::e2e_support::decrypt_title(
+            &keys_c1_after,
+            &c1_id,
+            &serde_json::to_value(c1_after.title_enc.as_ref().unwrap()).unwrap(),
+        );
+        assert_eq!(c1_decrypted, "排查桌面端白屏问题");
 
         let _ = fs::remove_dir_all(&root);
     }

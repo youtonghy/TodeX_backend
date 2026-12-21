@@ -240,9 +240,12 @@ POST /v2/conversations/{conversationId}/permissions/{permissionId}
   "provider": "codex",
   "workspace": "/home/user/projects/demo",
   "title": "Review backend",
-  "providerProfile": null
+  "providerProfile": null,
+  "autoTitle": false
 }
 ```
+
+传入 `"autoTitle": true` 时，初始 `title` 被视为占位标题（manifest 带 `"titleAuto": true`）：底层 Agent 原生推送会话标题（ACP `session_info_update`、Codex `thread/name/updated`、Claude `ai-title`/`custom-title`），或后端已启用自动标题服务并在首个 prompt 开始后异步生成标题时，后端自动替换并按历史加密策略密封为 `titleEnc`，随后清除 `titleAuto` 并广播 `conversation.list.updated`。任何手动改名（`PATCH /v2/conversations/{id}`）都会立即清除 `titleAuto`，确保在途或迟到的自动标题绝不覆盖用户手动设置的标题。隐私对话（`ephemeral: true`）仍可接收原生标题更新，但不会将提示词外发到第三方自动标题模型 API。
 
 不指定工作区（客户端的「None」选项）时省略 `workspace`，改传 `"scratchWorkspace": true`：后端为该对话创建 `$TODEX_AGENTD_DATA_DIR/workspace/<conversationId>` 并把它作为 workspace，返回的 manifest 带 `"scratchWorkspace": true`（为 `false` 时省略），`workspace` 是新目录的规范路径，`workspaceId` 照常按路径生成，因此每个对话各不相同，不会出现在 `/v2/workspaces` 中。`scratchWorkspace` 与 `workspace` 同时提供或都不提供时返回 `400 INVALID_REQUEST`。删除对话不会删除该目录。
 
@@ -862,6 +865,33 @@ daemon 按文件修改时间重新加载 key，修改无需重启就会生效。
 
 `POST /v2/transcriptions`（需要设备认证）请求体为一段 16-bit PCM WAV 原始字节（单声道或双声道，≤ 8 MiB），返回 `{ "text", "provider", "durationMs" }`；没有听到语音时 `text` 可能为空。错误：未选择服务、缺少密钥或服务拒绝密钥返回 409 `CONFLICT`；音频不是 16-bit PCM WAV 或为空返回 400；超过大小或时长上限返回 413 `PAYLOAD_TOO_LARGE`；服务限流返回 429 `RATE_LIMITED`；服务不可用或超时（120 秒）返回 503 `PROVIDER_UNAVAILABLE`。
 
+### 自动对话标题
+
+后端可自动为新对话获取简洁标题：一方面监听底层 Agent 原生推送的会话标题（ACP `session_info_update`、Codex `thread/name/updated`、Claude `ai-title`/`custom-title`）；另一方面支持调用用户配置的轻量模型 API（OpenAI、Gemini、DeepSeek 或自定义 OpenAI-compatible 端点）在首个 prompt 开始后异步总结标题。服务密钥保存在 `$DATA_DIR/auto-title.json`（0600，原子替换，`version: 1`），不下发给客户端；提示词与生成的标题不写日志。
+
+`GET /v2/auto-title/settings`（需要设备认证）与 `PUT /v2/auto-title/settings`（需要设备签名，`enable_auth = false` 时拒绝）返回：
+
+```json
+{
+  "enabled": true,
+  "provider": "openai",
+  "language": "",
+  "openai": { "apiKey": "__TODEX_MASKED__", "baseUrl": "", "model": "" },
+  "gemini": { "apiKey": "", "baseUrl": "", "model": "" },
+  "deepseek": { "apiKey": "", "baseUrl": "", "model": "" },
+  "openaiCompatible": { "apiKey": "", "baseUrl": "", "model": "" },
+  "ready": true
+}
+```
+
+- `enabled`：是否在新对话（创建时带 `autoTitle: true`）首条 prompt 发送后自动调用模型生成标题。
+- `provider`：`openai`、`gemini`、`deepseek`、`openai-compatible` 或 `null`。`ready` 只读，`PUT` 时不得携带；未知字段返回 400。
+- `apiKey` 掩码语义与「语音输入转写」相同：写回 `__TODEX_MASKED__` 仅在同端点下保留已存密钥，修改 `baseUrl` 时必须重新输入。
+- `baseUrl`、`model` 为空时的默认值：OpenAI `https://api.openai.com/v1` / `gpt-4o-mini`；Gemini `https://generativelanguage.googleapis.com/v1beta` / `gemini-2.5-flash`；DeepSeek `https://api.deepseek.com/v1` / `deepseek-chat`；`openai-compatible` 必须提供 `baseUrl` 与 `model`（`apiKey` 可选，便于本机免鉴权服务）。
+- 修改设置会写一条审计事件 `auto_title.audit`（只含 `enabled`、`provider`）。
+
+`POST /v2/conversations/{conversationId}/auto-title`（需要设备认证）手动为指定对话生成并写入新标题，可选请求体 `{ "prompt"?: "...", "reply"?: "..." }`（端到端加密对话因后端无法解密历史，调用方应经 transport v2 传入已解密的首条 prompt 文本），返回 `{ "title", "manifest" }`。旧版只读明文对话返回 409 `HISTORY_READ_ONLY`；未配置或未就绪返回 409 `CONFLICT`；缺少可用 `prompt` 返回 400 `INVALID_REQUEST`。
+
 ### 鉴权、隔离与 workspace 范围
 
 **鉴权：**
@@ -1014,7 +1044,7 @@ ok
 GET /v2/version
 ```
 
-该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`historyWrapsBatch`、`listEvents`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`、`uploadLink`、`transcription`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
+该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`historyWrapsBatch`、`listEvents`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`、`uploadLink`、`transcription`、`autoTitle`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
 
 响应字段：
 
@@ -1041,6 +1071,7 @@ GET /v2/version
 | `uploadReplace` | number | `PUT /v2/uploads` 支持 `replace=true` 原地替换上传内容（当前 `1`），见「上传 prompt 附件」；旧后端没有该字段 |
 | `uploadLink` | number | 调用者与 daemon 在同一台机器上，可用 `POST /v2/uploads/link` 登记本机文件（当前 `1`），见「登记本机文件」；其他调用者和旧后端没有该字段，此时客户端只对回环地址和 IPC 后端尝试登记 |
 | `transcription` | number | 支持语音输入转写（当前 `1`），见「语音输入转写」；旧后端没有该字段，客户端据此隐藏语音输入 |
+| `autoTitle` | number | 支持自动对话标题（当前 `1`），见「自动对话标题」；旧后端没有该字段，客户端据此隐藏自动标题配置与手动重新生成入口 |
 | `checkpoints` | number | 每个 turn 后拍工作区检查点，支持预览与 `conversation.rollback`（当前 `1`），见「工作区检查点」；关闭、非 Unix 主机或旧后端没有该字段 |
 
 ## 本机 IPC 与本地管理 API

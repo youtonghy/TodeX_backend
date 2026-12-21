@@ -7,6 +7,7 @@ mod agent_presets;
 mod agent_providers;
 mod api_keys;
 mod app_state;
+mod auto_title;
 mod autostart;
 mod camera;
 mod catalog;
