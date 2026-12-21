@@ -112,6 +112,7 @@ impl ConversationStore {
                 flush_scheduled: false,
             },
         );
+        self.note_manifest_changed(manifest);
     }
 
     /// Manifests of every private conversation (for the list).

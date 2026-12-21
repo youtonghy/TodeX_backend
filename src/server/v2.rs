@@ -297,12 +297,22 @@ fn json_with_etag<T: Serialize>(
         let _ = write!(&mut etag, "{byte:02x}");
     }
     etag.push('"');
+    cached_json_with_etag(headers, &etag, std::sync::Arc::from(bytes))
+}
+
+/// Serves a pre-serialized JSON body and ETag, returning `304 Not Modified`
+/// immediately when `If-None-Match` matches.
+fn cached_json_with_etag(
+    headers: &HeaderMap,
+    etag: &str,
+    body: std::sync::Arc<[u8]>,
+) -> Result<axum::response::Response, AppError> {
     let matched = headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| etag_matches(raw, &etag));
+        .is_some_and(|raw| etag_matches(raw, etag));
     let etag_value =
-        axum::http::HeaderValue::from_str(&etag).map_err(|error| AppError::Anyhow(error.into()))?;
+        axum::http::HeaderValue::from_str(etag).map_err(|error| AppError::Anyhow(error.into()))?;
     if matched {
         return axum::response::Response::builder()
             .status(axum::http::StatusCode::NOT_MODIFIED)
@@ -314,7 +324,7 @@ fn json_with_etag<T: Serialize>(
         .status(axum::http::StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .header(axum::http::header::ETAG, etag_value)
-        .body(axum::body::Body::from(bytes))
+        .body(axum::body::Body::from(axum::body::Bytes::from_owner(body)))
         .map_err(|error| AppError::Anyhow(error.into()))
 }
 

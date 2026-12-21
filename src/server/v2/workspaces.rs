@@ -5,8 +5,7 @@ use crate::workspace_paths::{
 use crate::workspace_store::{RejectedWorkspace, WorkspaceRecord};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
-use std::fs::FileType;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tracing::warn;
@@ -183,12 +182,18 @@ pub(super) async fn workspace_entries(
 ) -> Result<Json<WorkspaceEntriesResponse>, AppError> {
     require_auth(&state, &headers)?;
 
-    let cwd =
-        validate_workspace_directory_text(&state.config.workspace_access_roots(), &query.cwd)?;
-
     let raw_query = query.query.as_deref().unwrap_or("");
     let relative_query = normalize_relative_query(raw_query)?;
-    let roots = canonical_workspace_roots(&state.config.workspace_access_roots());
+    let access_roots = state.config.workspace_access_roots();
+    let cwd_text = query.cwd;
+    let (roots, cwd) = tokio::task::spawn_blocking(move || {
+        let cwd = validate_workspace_directory_text(&access_roots, &cwd_text)?;
+        let roots = canonical_workspace_roots(&access_roots);
+        Ok::<_, AppError>((roots, cwd))
+    })
+    .await
+    .map_err(|error| AppError::Anyhow(error.into()))??;
+
     let entries = list_workspace_entries(
         &roots,
         &cwd,
@@ -208,19 +213,25 @@ pub(super) async fn workspace_directories(
 ) -> Result<Json<WorkspaceDirectoriesResponse>, AppError> {
     require_auth(&state, &headers)?;
 
-    let roots = canonical_workspace_roots(&state.config.workspace_roots);
-    let current = match query
+    let configured_roots = state.config.workspace_roots.clone();
+    let requested_path = query
         .path
         .as_deref()
         .map(str::trim)
         .filter(|path| !path.is_empty())
-    {
-        Some(path) => validate_workspace_directory_text(&state.config.workspace_roots, path)?,
-        None => roots
-            .first()
-            .cloned()
-            .ok_or_else(|| AppError::InvalidRequest("workspace root is unavailable".to_owned()))?,
-    };
+        .map(str::to_owned);
+    let (roots, current) = tokio::task::spawn_blocking(move || {
+        let roots = canonical_workspace_roots(&configured_roots);
+        let current = match requested_path {
+            Some(path) => validate_workspace_directory_text(&configured_roots, &path)?,
+            None => roots.first().cloned().ok_or_else(|| {
+                AppError::InvalidRequest("workspace root is unavailable".to_owned())
+            })?,
+        };
+        Ok::<_, AppError>((roots, current))
+    })
+    .await
+    .map_err(|error| AppError::Anyhow(error.into()))??;
     let limit = query.limit.unwrap_or(100).clamp(1, 300);
     workspace_directories_response(roots, current, limit)
         .await
@@ -764,6 +775,110 @@ pub(in crate::server) fn mime_for_name(name: &str) -> String {
     .to_owned()
 }
 
+/// Max-heap item ordered identically to the legacy workspace entry sort (directories
+/// before files, then ASCII-lowercased sort key ascending, then discovery
+/// order) so a bounded `BinaryHeap` keeps the exact smallest `K` items in
+/// `O(M log K)` time and `O(K)` memory.
+struct RankedItem<T> {
+    priority: u8,
+    lower_key: String,
+    seq: usize,
+    value: T,
+}
+
+impl<T> PartialEq for RankedItem<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority
+            && self.lower_key == other.lower_key
+            && self.seq == other.seq
+    }
+}
+
+impl<T> Eq for RankedItem<T> {}
+
+impl<T> PartialOrd for RankedItem<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for RankedItem<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| self.lower_key.cmp(&other.lower_key))
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct BoundedTopK<T> {
+    limit: usize,
+    next_seq: usize,
+    heap: BinaryHeap<RankedItem<T>>,
+}
+
+impl<T> BoundedTopK<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            next_seq: 0,
+            heap: BinaryHeap::with_capacity(limit.min(256)),
+        }
+    }
+
+    /// Returns whether a candidate with `(priority, lower_key)` can enter the
+    /// current top-K set, letting callers skip allocating the value when not.
+    fn would_accept(&self, priority: u8, lower_key: &str) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        if self.heap.len() < self.limit {
+            return true;
+        }
+        self.heap
+            .peek()
+            .is_some_and(|worst| (priority, lower_key) < (worst.priority, worst.lower_key.as_str()))
+    }
+
+    fn push(&mut self, priority: u8, lower_key: String, value: T) {
+        if self.limit == 0 {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.heap.len() < self.limit {
+            self.heap.push(RankedItem {
+                priority,
+                lower_key,
+                seq,
+                value,
+            });
+            return;
+        }
+        if let Some(worst) = self.heap.peek() {
+            if (priority, lower_key.as_str(), seq)
+                < (worst.priority, worst.lower_key.as_str(), worst.seq)
+            {
+                self.heap.pop();
+                self.heap.push(RankedItem {
+                    priority,
+                    lower_key,
+                    seq,
+                    value,
+                });
+            }
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<T> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|item| item.value)
+            .collect()
+    }
+}
+
 /// Lists entries under `cwd` matching the query. Directory entries are read
 /// without following symlinks; a queried directory path may pass through a
 /// symlink, so it is listed only when its canonical target stays inside one of
@@ -783,13 +898,16 @@ pub(super) async fn list_workspace_entries(
     let include_hidden = query_includes_hidden_path(&query_text);
     if trailing_slash_query {
         let directory = cwd.join(relative_query);
-        if !directory.exists() || !directory.is_dir() {
+        let is_dir = tokio::fs::metadata(&directory)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        if !is_dir {
             return Ok(vec![]);
         }
         return list_direct_workspace_entries(roots, cwd, relative_query, "", limit).await;
     }
 
-    let mut entries = Vec::new();
+    let mut top = BoundedTopK::new(limit);
     let mut queue = VecDeque::from([PathBuf::new()]);
     let query = query_text.to_ascii_lowercase();
     if canonical_listing_directory(roots, cwd).await?.is_none() {
@@ -812,24 +930,39 @@ pub(super) async fn list_workspace_entries(
             }
 
             let file_type = entry.file_type().await?;
-            if !file_type.is_dir() && !file_type.is_file() {
+            let is_dir = file_type.is_dir();
+            if !is_dir && !file_type.is_file() {
                 continue;
             }
 
             let relative_path = directory_query.join(&file_name);
-            let relative_path_text = slash_path(&relative_path);
-            if relative_path_text
-                .to_ascii_lowercase()
-                .contains(query.as_str())
-            {
-                entries.push(workspace_entry(
-                    file_name.clone(),
-                    &relative_path,
-                    &file_type,
-                ));
+            let mut relative_path_text = slash_path(&relative_path);
+            let mut lower_path = relative_path_text.to_ascii_lowercase();
+            if lower_path.contains(query.as_str()) {
+                let priority = u8::from(!is_dir);
+                if is_dir {
+                    lower_path.push('/');
+                }
+                if top.would_accept(priority, &lower_path) {
+                    let kind = if is_dir {
+                        relative_path_text.push('/');
+                        WorkspaceEntryKind::Directory
+                    } else {
+                        WorkspaceEntryKind::File
+                    };
+                    top.push(
+                        priority,
+                        lower_path,
+                        WorkspaceEntry {
+                            name: file_name.clone(),
+                            path: relative_path_text,
+                            kind,
+                        },
+                    );
+                }
             }
 
-            if file_type.is_dir()
+            if is_dir
                 && should_descend_workspace_directory(&file_name, include_hidden, query.as_str())
             {
                 queue.push_back(relative_path);
@@ -837,9 +970,7 @@ pub(super) async fn list_workspace_entries(
         }
     }
 
-    sort_workspace_entries(&mut entries);
-    entries.truncate(limit);
-    Ok(entries)
+    Ok(top.into_sorted_vec())
 }
 
 pub(super) async fn list_direct_workspace_entries(
@@ -854,7 +985,7 @@ pub(super) async fn list_direct_workspace_entries(
         return Ok(vec![]);
     };
 
-    let mut entries = Vec::new();
+    let mut top = BoundedTopK::new(limit);
     let filter = filter.to_ascii_lowercase();
     let include_hidden = filter.starts_with('.');
     let mut read_dir = tokio::fs::read_dir(&directory).await?;
@@ -868,17 +999,37 @@ pub(super) async fn list_direct_workspace_entries(
         }
 
         let file_type = entry.file_type().await?;
-        if !file_type.is_dir() && !file_type.is_file() {
+        let is_dir = file_type.is_dir();
+        if !is_dir && !file_type.is_file() {
             continue;
         }
 
         let relative_path = directory_query.join(&file_name);
-        entries.push(workspace_entry(file_name, &relative_path, &file_type));
+        let mut path = slash_path(&relative_path);
+        if is_dir {
+            path.push('/');
+        }
+        let lower_path = path.to_ascii_lowercase();
+        let priority = u8::from(!is_dir);
+        if top.would_accept(priority, &lower_path) {
+            let kind = if is_dir {
+                WorkspaceEntryKind::Directory
+            } else {
+                WorkspaceEntryKind::File
+            };
+            top.push(
+                priority,
+                lower_path,
+                WorkspaceEntry {
+                    name: file_name,
+                    path,
+                    kind,
+                },
+            );
+        }
     }
 
-    sort_workspace_entries(&mut entries);
-    entries.truncate(limit);
-    Ok(entries)
+    Ok(top.into_sorted_vec())
 }
 
 /// The canonical form of `directory` when it is an existing directory inside
@@ -902,7 +1053,10 @@ pub(super) async fn canonical_listing_directory(
         }
         Err(error) => return Err(error.into()),
     };
-    if containing_workspace_root(roots, &canonical).is_none() || !canonical.is_dir() {
+    let is_dir = tokio::fs::metadata(&canonical)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
+    if containing_workspace_root(roots, &canonical).is_none() || !is_dir {
         return Ok(None);
     }
     Ok(Some(canonical))
@@ -914,7 +1068,7 @@ pub(super) async fn list_workspace_directories(
     limit: usize,
 ) -> Result<Vec<WorkspaceDirectory>, AppError> {
     let current = tokio::fs::canonicalize(current).await?;
-    let mut entries = Vec::new();
+    let mut top = BoundedTopK::new(limit);
     let mut read_dir = tokio::fs::read_dir(&current).await?;
     while let Some(entry) = read_dir.next_entry().await? {
         let file_name = entry.file_name().to_string_lossy().to_string();
@@ -940,46 +1094,21 @@ pub(super) async fn list_workspace_directories(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        entries.push(WorkspaceDirectory {
-            name: file_name,
-            path: canonical.display().to_string(),
-            kind: WorkspaceEntryKind::Directory,
-        });
+        let lower_name = file_name.to_ascii_lowercase();
+        if top.would_accept(0, &lower_name) {
+            top.push(
+                0,
+                lower_name,
+                WorkspaceDirectory {
+                    name: file_name,
+                    path: canonical.display().to_string(),
+                    kind: WorkspaceEntryKind::Directory,
+                },
+            );
+        }
     }
 
-    entries.sort_by(|left, right| {
-        left.name
-            .to_ascii_lowercase()
-            .cmp(&right.name.to_ascii_lowercase())
-    });
-    entries.truncate(limit);
-    Ok(entries)
-}
-
-pub(super) fn workspace_entry(
-    name: String,
-    relative_path: &Path,
-    file_type: &FileType,
-) -> WorkspaceEntry {
-    let mut path = slash_path(relative_path);
-    let kind = if file_type.is_dir() {
-        path.push('/');
-        WorkspaceEntryKind::Directory
-    } else {
-        WorkspaceEntryKind::File
-    };
-    WorkspaceEntry { name, path, kind }
-}
-
-pub(super) fn sort_workspace_entries(entries: &mut [WorkspaceEntry]) {
-    entries.sort_by(|left, right| match (&left.kind, &right.kind) {
-        (WorkspaceEntryKind::Directory, WorkspaceEntryKind::File) => Ordering::Less,
-        (WorkspaceEntryKind::File, WorkspaceEntryKind::Directory) => Ordering::Greater,
-        _ => left
-            .path
-            .to_ascii_lowercase()
-            .cmp(&right.path.to_ascii_lowercase()),
-    });
+    Ok(top.into_sorted_vec())
 }
 
 pub(super) fn query_includes_hidden_path(query: &str) -> bool {

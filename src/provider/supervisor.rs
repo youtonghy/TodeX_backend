@@ -1602,13 +1602,18 @@ impl ConversationSupervisor {
 
     pub async fn list_owned(&self, owner_id: &str) -> Result<Vec<ConversationManifest>, AppError> {
         validate_owner_id(owner_id)?;
-        Ok(self
-            .store
-            .list()
-            .await?
-            .into_iter()
-            .filter(|manifest| manifest.owner_id == owner_id)
-            .collect())
+        self.store.list_owned(owner_id).await
+    }
+
+    pub async fn list_owned_snapshot(
+        &self,
+        owner_id: &str,
+        include_children: bool,
+    ) -> Result<crate::conversation::ConversationListSnapshot, AppError> {
+        validate_owner_id(owner_id)?;
+        self.store
+            .list_owned_snapshot(owner_id, include_children)
+            .await
     }
 
     pub async fn get(&self, conversation_id: &str) -> Result<ConversationManifest, AppError> {

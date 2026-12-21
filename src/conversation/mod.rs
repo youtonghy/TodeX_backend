@@ -26,7 +26,10 @@ pub use model::{
     MAX_EVENT_PAYLOAD_BYTES,
 };
 pub(crate) use record::{control_mac, encrypted_content};
-pub use store::{seal_request_snapshot, ConversationStore, ReplayDetail, UserMessagePage};
+pub use store::{
+    seal_request_snapshot, ConversationListSnapshot, ConversationStore, ReplayDetail,
+    UserMessagePage,
+};
 pub use summary::{
     event_frames, full_presentation_changes, present_event, summarize_event, RETRY_REQUEST_KEY,
 };

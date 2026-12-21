@@ -9793,3 +9793,140 @@ async fn prompt_options_unify_rest_ws_and_queue_conversion() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn conversation_list_index_invalidates_on_schedule_read_append_and_external_dir_changes() {
+    let env = V2TestEnv::builder("todex-v2-list-index")
+        .with_auth()
+        .build()
+        .await;
+    let store = env.state.conversations.store();
+
+    let mut parent = ConversationManifest::new(
+        ProviderKind::Codex,
+        env.workspace.clone(),
+        Some("Parent".to_owned()),
+        None,
+    );
+    parent.owner_id = "local".to_owned();
+    let parent = store.create(parent).await.unwrap();
+
+    let mut child = ConversationManifest::new(
+        ProviderKind::Codex,
+        env.workspace.clone(),
+        Some("Child".to_owned()),
+        None,
+    );
+    child.owner_id = "local".to_owned();
+    child.parent_conversation_id = Some(parent.id.clone());
+    let _child = store.create(child).await.unwrap();
+
+    let mut other = ConversationManifest::new(
+        ProviderKind::Codex,
+        env.workspace.clone(),
+        Some("Other Tenant".to_owned()),
+        None,
+    );
+    other.owner_id = "other-tenant".to_owned();
+    let other = store.create(other).await.unwrap();
+
+    // Separate cache slots for includeChildren=false vs true.
+    let snap_no_children = store.list_owned_snapshot("local", false).await.unwrap();
+    let snap_with_children = store.list_owned_snapshot("local", true).await.unwrap();
+    let v_no: Value = serde_json::from_slice(&snap_no_children.body).unwrap();
+    let v_with: Value = serde_json::from_slice(&snap_with_children.body).unwrap();
+    assert_eq!(v_no["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(v_with["conversations"].as_array().unwrap().len(), 2);
+    assert_ne!(snap_no_children.etag, snap_with_children.etag);
+
+    // Tenant isolation: mutating other-tenant does not change local's cached ETag.
+    let etag_before_other = snap_no_children.etag.clone();
+    store
+        .update_metadata(&other.id, Some(Some("Renamed".to_owned())), None)
+        .await
+        .unwrap();
+    let snap_after_other = store.list_owned_snapshot("local", false).await.unwrap();
+    assert_eq!(snap_after_other.etag, etag_before_other);
+
+    // set_schedule does NOT update updated_at, yet must invalidate the cached ETag.
+    store
+        .set_schedule(
+            &parent.id,
+            Some(crate::conversation::ConversationSchedule {
+                at: jiff::Timestamp::now(),
+                interrupted: false,
+            }),
+        )
+        .await
+        .unwrap();
+    let snap_scheduled = store.list_owned_snapshot("local", false).await.unwrap();
+    assert_ne!(snap_scheduled.etag, etag_before_other);
+
+    // Non-status append (debounced dirty cache) must invalidate ETag immediately.
+    store
+        .append(&parent.id, "message.created", json!({"text": "hello"}))
+        .await
+        .unwrap();
+    let snap_appended = store.list_owned_snapshot("local", false).await.unwrap();
+    assert_ne!(snap_appended.etag, snap_scheduled.etag);
+
+    // advance_read does NOT update updated_at, yet must invalidate ETag.
+    let (_, moved) = store.advance_read(&parent.id, 1).await.unwrap();
+    assert!(moved);
+    let snap_read = store.list_owned_snapshot("local", false).await.unwrap();
+    assert_ne!(snap_read.etag, snap_appended.etag);
+
+    // HTTP 304 fast path returns empty body with matching ETag.
+    let app = env.app();
+    let device = env.device.as_ref().unwrap();
+    let mut req = signed_request(device, "GET", "/v2/conversations", "");
+    req.headers_mut().insert(
+        axum::http::header::IF_NONE_MATCH,
+        axum::http::HeaderValue::from_str(&snap_read.etag).unwrap(),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn workspace_search_top_k_matches_full_sort_order_with_dirs_first_and_case_folding() {
+    let root = std::env::temp_dir().join(format!("todex-topk-search-{}", Uuid::new_v4()));
+    let workspace = root.join("workspace");
+    fs::create_dir_all(workspace.join("BetaDir")).unwrap();
+    fs::create_dir_all(workspace.join("alpha-dir")).unwrap();
+    fs::create_dir_all(workspace.join("alpha")).unwrap();
+    for name in [
+        "Z_item.rs",
+        "a_item.rs",
+        "B_item.rs",
+        "alpha/item_nested.rs",
+        "alpha-dir/item_dash.rs",
+        "BetaDir/item_beta.rs",
+    ] {
+        fs::write(workspace.join(name), b"").unwrap();
+    }
+    let canonical = fs::canonicalize(&workspace).unwrap();
+    let roots = vec![canonical.clone()];
+
+    // Full result vs truncated top-3 must be an exact prefix.
+    let all = list_workspace_entries(&roots, &canonical, Path::new("a"), false, 100)
+        .await
+        .unwrap();
+    let top3 = list_workspace_entries(&roots, &canonical, Path::new("a"), false, 3)
+        .await
+        .unwrap();
+    assert_eq!(top3.len(), 3);
+    assert_eq!(
+        top3.iter().map(|e| &e.path).collect::<Vec<_>>(),
+        all.iter().take(3).map(|e| &e.path).collect::<Vec<_>>()
+    );
+    // Directories always come before files, and '-' (45) < '/' (47) so "alpha-dir/" precedes "alpha/".
+    assert_eq!(all[0].path, "alpha-dir/");
+    assert_eq!(all[1].path, "alpha/");
+    assert_eq!(all[2].path, "BetaDir/");
+    assert!(matches!(all[0].kind, WorkspaceEntryKind::Directory));
+    assert!(matches!(all[3].kind, WorkspaceEntryKind::File));
+
+    let _ = fs::remove_dir_all(&root);
+}

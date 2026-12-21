@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -229,6 +229,9 @@ pub struct ConversationStore {
     /// conversation lock; loads on a cache miss take it too, so a stale disk
     /// read can never overwrite a newer entry or resurrect a deleted one.
     pub(super) manifests: Arc<DashMap<String, CachedManifest>>,
+    /// Per-tenant conversation membership and cached serialized list/ETag
+    /// snapshots, calibrated against `self.root` directory mtime.
+    list_index: Arc<std::sync::Mutex<ConversationListIndex>>,
     /// Private (RAM-only) conversations; see [`super::ephemeral`].
     pub(super) ephemeral: super::ephemeral::EphemeralTable,
     /// Whole-journal digests (see [`super::digest`]): the merge of every
@@ -298,6 +301,44 @@ pub(super) struct CachedManifest {
     pub(super) dirty: bool,
     /// A debounced flush timer is pending for this conversation.
     pub(super) flush_scheduled: bool,
+}
+
+/// Cached typed JSON serialization (`{"conversations":[...]}`) and content
+/// ETag for one tenant's conversation list view.
+#[derive(Clone, Debug)]
+pub struct ConversationListSnapshot {
+    pub etag: String,
+    pub body: Arc<[u8]>,
+}
+
+#[derive(Default)]
+struct TenantListState {
+    revision: u64,
+    ids: HashSet<String>,
+    /// `[0]` = `include_children = false`, `[1]` = `include_children = true`.
+    snapshots: [Option<(u64, ConversationListSnapshot)>; 2],
+}
+
+#[derive(Default)]
+struct ConversationListIndex {
+    hydrated: bool,
+    root_mtime: Option<std::time::SystemTime>,
+    tenants: HashMap<String, TenantListState>,
+    owners: HashMap<String, String>,
+    disk_ids: HashSet<String>,
+}
+
+fn content_etag(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut etag = String::with_capacity(38);
+    etag.push_str("\"v1-");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut etag, "{byte:02x}");
+    }
+    etag.push('"');
+    etag
 }
 
 struct StoreDelta {
@@ -651,6 +692,7 @@ impl ConversationStore {
             pending_deltas: Arc::new(DashMap::new()),
             delta_generation: Arc::new(AtomicU64::new(0)),
             manifests: Arc::new(DashMap::new()),
+            list_index: Arc::new(std::sync::Mutex::new(ConversationListIndex::default())),
             ephemeral: Arc::default(),
             digests: Arc::new(LruMap::new(DIGEST_CACHE_ENTRIES)),
             user_message_scans: Arc::new(LruMap::new(USER_MESSAGE_SCAN_ENTRIES)),
@@ -1291,6 +1333,8 @@ impl ConversationStore {
                 flush_scheduled: false,
             },
         );
+        self.note_manifest_changed(&manifest);
+        self.refresh_root_mtime_if_hydrated().await;
         if sealed > 0 {
             self.maintenance.request(&manifest.id);
         }
@@ -1319,21 +1363,90 @@ impl ConversationStore {
         self.get_unlocked(conversation_id).await
     }
 
-    /// The directory listing decides which conversations exist; only
-    /// manifests missing from the cache are read from disk, so a list costs
-    /// one `read_dir` instead of parsing every manifest.
-    pub async fn list(&self) -> Result<Vec<ConversationManifest>, AppError> {
-        Ok(self.list_counting_unreadable().await?.0)
+    fn lock_list_index(&self) -> std::sync::MutexGuard<'_, ConversationListIndex> {
+        self.list_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// [`Self::list`] and how many conversation directories it skipped
-    /// because their manifest could not be read.
-    pub async fn list_counting_unreadable(
-        &self,
-    ) -> Result<(Vec<ConversationManifest>, usize), AppError> {
+    /// Record a manifest insert or update in the per-tenant list index,
+    /// invalidating cached response snapshots for affected tenants.
+    pub(super) fn note_manifest_changed(&self, manifest: &ConversationManifest) {
+        let mut index = self.lock_list_index();
+        let prev_owner = index
+            .owners
+            .insert(manifest.id.clone(), manifest.owner_id.clone());
+        if let Some(prev) = prev_owner {
+            if prev != manifest.owner_id {
+                if let Some(old_tenant) = index.tenants.get_mut(&prev) {
+                    old_tenant.ids.remove(&manifest.id);
+                    old_tenant.revision = old_tenant.revision.wrapping_add(1);
+                    old_tenant.snapshots = [None, None];
+                }
+            }
+        }
+        if !manifest.ephemeral {
+            index.disk_ids.insert(manifest.id.clone());
+        }
+        let tenant = index.tenants.entry(manifest.owner_id.clone()).or_default();
+        tenant.ids.insert(manifest.id.clone());
+        tenant.revision = tenant.revision.wrapping_add(1);
+        tenant.snapshots = [None, None];
+    }
+
+    /// Record a manifest removal in the per-tenant list index.
+    fn note_manifest_removed(&self, conversation_id: &str) {
+        let mut index = self.lock_list_index();
+        index.disk_ids.remove(conversation_id);
+        if let Some(owner_id) = index.owners.remove(conversation_id) {
+            if let Some(tenant) = index.tenants.get_mut(&owner_id) {
+                tenant.ids.remove(conversation_id);
+                tenant.revision = tenant.revision.wrapping_add(1);
+                tenant.snapshots = [None, None];
+            }
+        }
+    }
+
+    async fn current_root_mtime(&self) -> Option<std::time::SystemTime> {
+        tokio::fs::metadata(&self.root)
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+    }
+
+    async fn refresh_root_mtime_if_hydrated(&self) {
+        let hydrated = self.lock_list_index().hydrated;
+        if !hydrated {
+            return;
+        }
+        let mtime = self.current_root_mtime().await;
+        let mut index = self.lock_list_index();
+        if index.hydrated {
+            index.root_mtime = mtime;
+        }
+    }
+
+    /// Ensure the per-tenant list index reflects the conversations on disk.
+    /// Warm calls whose `self.root` directory mtime has not changed cost a
+    /// single `stat` syscall.
+    async fn ensure_list_index(&self) -> Result<(), AppError> {
+        let mtime = self.current_root_mtime().await;
+        {
+            let index = self.lock_list_index();
+            if index.hydrated && index.root_mtime == mtime {
+                return Ok(());
+            }
+        }
+        self.reconcile_list_index().await?;
+        Ok(())
+    }
+
+    /// Full directory calibration: discovers externally added or removed
+    /// conversation folders under `self.root` and syncs the per-tenant index.
+    async fn reconcile_list_index(&self) -> Result<usize, AppError> {
+        let pre_mtime = self.current_root_mtime().await;
         let mut directory = tokio::fs::read_dir(&self.root).await?;
-        let mut manifests = Vec::new();
-        let mut unreadable = 0;
+        let mut disk_present = HashSet::new();
         while let Some(entry) = directory.next_entry().await? {
             if !entry.file_type().await?.is_dir() {
                 continue;
@@ -1342,15 +1455,215 @@ impl ConversationStore {
             if validate_id(&id).is_err() {
                 continue;
             }
-            match self.get(&id).await {
-                Ok(manifest) => manifests.push(manifest),
-                Err(error) => {
+            disk_present.insert(id);
+        }
+
+        let mut unreadable = 0usize;
+        for id in &disk_present {
+            if !self.manifests.contains_key(id) {
+                if let Err(error) = self.get(id).await {
                     unreadable += 1;
-                    tracing::warn!(conversation_id = %id, error = %error, "skipping unreadable conversation")
+                    tracing::warn!(
+                        conversation_id = %id,
+                        error = %error,
+                        "skipping unreadable conversation"
+                    );
                 }
             }
         }
-        manifests.extend(self.ephemeral_manifests());
+
+        let mut index = self.lock_list_index();
+        let removed: Vec<String> = index
+            .disk_ids
+            .iter()
+            .filter(|id| !disk_present.contains(*id))
+            .cloned()
+            .collect();
+        for id in removed {
+            index.disk_ids.remove(&id);
+            if !self.is_ephemeral(&id) {
+                self.manifests.remove(&id);
+                if let Some(owner_id) = index.owners.remove(&id) {
+                    if let Some(tenant) = index.tenants.get_mut(&owner_id) {
+                        if tenant.ids.remove(&id) {
+                            tenant.revision = tenant.revision.wrapping_add(1);
+                            tenant.snapshots = [None, None];
+                        }
+                    }
+                }
+            }
+        }
+
+        for id in &disk_present {
+            let Some(cached) = self.manifests.get(id) else {
+                continue;
+            };
+            let owner_id = cached.manifest.owner_id.clone();
+            drop(cached);
+            index.disk_ids.insert(id.clone());
+            let prev_owner = index.owners.insert(id.clone(), owner_id.clone());
+            if prev_owner.as_deref() != Some(owner_id.as_str()) {
+                if let Some(prev) = prev_owner {
+                    if let Some(old_tenant) = index.tenants.get_mut(&prev) {
+                        if old_tenant.ids.remove(id) {
+                            old_tenant.revision = old_tenant.revision.wrapping_add(1);
+                            old_tenant.snapshots = [None, None];
+                        }
+                    }
+                }
+                let tenant = index.tenants.entry(owner_id).or_default();
+                tenant.ids.insert(id.clone());
+                tenant.revision = tenant.revision.wrapping_add(1);
+                tenant.snapshots = [None, None];
+            } else if let Some(tenant) = index.tenants.get_mut(&owner_id) {
+                if tenant.ids.insert(id.clone()) {
+                    tenant.revision = tenant.revision.wrapping_add(1);
+                    tenant.snapshots = [None, None];
+                }
+            }
+        }
+
+        for manifest in self.ephemeral_manifests() {
+            let id = manifest.id;
+            let owner_id = manifest.owner_id;
+            let prev_owner = index.owners.insert(id.clone(), owner_id.clone());
+            if prev_owner.as_deref() != Some(owner_id.as_str()) {
+                if let Some(prev) = prev_owner {
+                    if let Some(old_tenant) = index.tenants.get_mut(&prev) {
+                        if old_tenant.ids.remove(&id) {
+                            old_tenant.revision = old_tenant.revision.wrapping_add(1);
+                            old_tenant.snapshots = [None, None];
+                        }
+                    }
+                }
+                let tenant = index.tenants.entry(owner_id).or_default();
+                tenant.ids.insert(id);
+                tenant.revision = tenant.revision.wrapping_add(1);
+                tenant.snapshots = [None, None];
+            }
+        }
+
+        index.hydrated = true;
+        index.root_mtime = pre_mtime;
+        Ok(unreadable)
+    }
+
+    /// Lists all conversations using the calibrated in-memory list index.
+    pub async fn list(&self) -> Result<Vec<ConversationManifest>, AppError> {
+        self.ensure_list_index().await?;
+        let ids: Vec<String> = {
+            let index = self.lock_list_index();
+            index.owners.keys().cloned().collect()
+        };
+        let mut manifests = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(cached) = self.manifests.get(&id) {
+                manifests.push(cached.manifest.clone());
+            }
+        }
+        manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.updated_at));
+        Ok(manifests)
+    }
+
+    /// Lists conversations belonging to `owner_id` using the per-tenant index.
+    pub async fn list_owned(&self, owner_id: &str) -> Result<Vec<ConversationManifest>, AppError> {
+        self.ensure_list_index().await?;
+        let ids: Vec<String> = {
+            let index = self.lock_list_index();
+            index
+                .tenants
+                .get(owner_id)
+                .map(|tenant| tenant.ids.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut manifests = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(cached) = self.manifests.get(&id) {
+                if cached.manifest.owner_id == owner_id {
+                    manifests.push(cached.manifest.clone());
+                }
+            }
+        }
+        manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.updated_at));
+        Ok(manifests)
+    }
+
+    /// Returns a cached typed JSON serialization (`{"conversations":[...]}`)
+    /// and content ETag for `owner_id`'s list view. Unchanged warm requests
+    /// skip sorting, cloning, JSON serialization and hashing completely.
+    pub async fn list_owned_snapshot(
+        &self,
+        owner_id: &str,
+        include_children: bool,
+    ) -> Result<ConversationListSnapshot, AppError> {
+        self.ensure_list_index().await?;
+        let slot = usize::from(include_children);
+        let (revision, ids) = {
+            let index = self.lock_list_index();
+            if let Some(tenant) = index.tenants.get(owner_id) {
+                if let Some((cached_rev, snapshot)) = &tenant.snapshots[slot] {
+                    if *cached_rev == tenant.revision {
+                        return Ok(snapshot.clone());
+                    }
+                }
+                (
+                    tenant.revision,
+                    tenant.ids.iter().cloned().collect::<Vec<_>>(),
+                )
+            } else {
+                (0u64, Vec::new())
+            }
+        };
+
+        let mut manifests = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(cached) = self.manifests.get(&id) {
+                let manifest = &cached.manifest;
+                if manifest.owner_id == owner_id
+                    && (include_children || manifest.parent_conversation_id.is_none())
+                {
+                    manifests.push(manifest.clone());
+                }
+            }
+        }
+        manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.updated_at));
+
+        #[derive(Serialize)]
+        struct ConversationsListBody<'a> {
+            conversations: &'a [ConversationManifest],
+        }
+        let bytes = serde_json::to_vec(&ConversationsListBody {
+            conversations: &manifests,
+        })?;
+        let snapshot = ConversationListSnapshot {
+            etag: content_etag(&bytes),
+            body: Arc::from(bytes),
+        };
+
+        let mut index = self.lock_list_index();
+        let tenant = index.tenants.entry(owner_id.to_owned()).or_default();
+        if tenant.revision == revision {
+            tenant.snapshots[slot] = Some((revision, snapshot.clone()));
+        }
+        Ok(snapshot)
+    }
+
+    /// [`Self::list`] and how many conversation directories it skipped
+    /// because their manifest could not be read.
+    pub async fn list_counting_unreadable(
+        &self,
+    ) -> Result<(Vec<ConversationManifest>, usize), AppError> {
+        let unreadable = self.reconcile_list_index().await?;
+        let ids: Vec<String> = {
+            let index = self.lock_list_index();
+            index.owners.keys().cloned().collect()
+        };
+        let mut manifests = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(cached) = self.manifests.get(&id) {
+                manifests.push(cached.manifest.clone());
+            }
+        }
         manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.updated_at));
         Ok((manifests, unreadable))
     }
@@ -1513,6 +1826,7 @@ impl ConversationStore {
         }
         tokio::fs::remove_dir_all(directory).await?;
         self.forget_locked(conversation_id);
+        self.refresh_root_mtime_if_hydrated().await;
         self.publish_list_updated("deleted", conversation_id, None, None, true)
             .await;
         Ok(())
@@ -1577,6 +1891,7 @@ impl ConversationStore {
         self.last_appends.remove(conversation_id);
         self.pending_deltas.remove(conversation_id);
         self.manifests.remove(conversation_id);
+        self.note_manifest_removed(conversation_id);
         self.digests.remove(conversation_id);
         self.user_message_scans.remove(conversation_id);
         self.reconciled.remove(conversation_id);
@@ -3522,6 +3837,7 @@ impl ConversationStore {
                 flush_scheduled: false,
             },
         );
+        self.note_manifest_changed(&manifest);
         Ok(manifest)
     }
 
@@ -3566,6 +3882,8 @@ impl ConversationStore {
             });
         cached.manifest = manifest.clone();
         cached.dirty = false;
+        drop(cached);
+        self.note_manifest_changed(manifest);
         Ok(())
     }
 
@@ -3585,14 +3903,18 @@ impl ConversationStore {
                 dirty: true,
                 flush_scheduled: false,
             });
-        cached.manifest = manifest;
+        cached.manifest = manifest.clone();
         cached.dirty = true;
-        if cached.flush_scheduled {
+        let already_scheduled = cached.flush_scheduled;
+        if !already_scheduled {
+            cached.flush_scheduled = true;
+        }
+        // Release the shard lock before updating index or spawning.
+        drop(cached);
+        self.note_manifest_changed(&manifest);
+        if already_scheduled {
             return;
         }
-        cached.flush_scheduled = true;
-        // Release the shard lock before spawning.
-        drop(cached);
         let store = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(MANIFEST_FLUSH_INTERVAL).await;

@@ -40,11 +40,11 @@ pub(super) async fn list_conversations(
     Query(query): Query<ListConversationsQuery>,
 ) -> Result<axum::response::Response, AppError> {
     let auth = require_auth(&state, &headers)?;
-    let mut conversations = state.conversations.list_owned(&auth.tenant_id).await?;
-    if !query.include_children {
-        conversations.retain(|manifest| manifest.parent_conversation_id.is_none());
-    }
-    json_with_etag(&headers, &json!({ "conversations": conversations }))
+    let snapshot = state
+        .conversations
+        .list_owned_snapshot(&auth.tenant_id, query.include_children)
+        .await?;
+    cached_json_with_etag(&headers, &snapshot.etag, snapshot.body)
 }
 
 pub(super) async fn create_conversation(
