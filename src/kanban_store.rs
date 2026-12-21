@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,9 +10,8 @@ use jiff::{
     SignedDuration, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 
-use crate::error::AppError;
+use crate::{error::AppError, secure_fs::AtomicJsonSnapshot};
 
 const KANBAN_TASKS_FILE: &str = "kanban_tasks.json";
 const KANBAN_TASK_TITLE_LIMIT: usize = 200;
@@ -161,8 +159,7 @@ pub struct DueKanbanSchedule {
 
 #[derive(Clone)]
 pub struct KanbanTaskStore {
-    path: Arc<PathBuf>,
-    inner: Arc<RwLock<KanbanTaskSnapshot>>,
+    snapshot: AtomicJsonSnapshot<KanbanTaskSnapshot>,
 }
 
 impl KanbanTaskStore {
@@ -171,15 +168,11 @@ impl KanbanTaskStore {
         let path = data_dir.join(KANBAN_TASKS_FILE);
         let snapshot = load_snapshot(&path).await?;
         Ok(Self {
-            path: Arc::new(path),
-            inner: Arc::new(RwLock::new(snapshot)),
+            snapshot: AtomicJsonSnapshot::new(path, snapshot),
         })
     }
 
-    /// Returns the tenant's records including tombstones: deletion only
-    /// propagates to other devices when `deletedAt` survives the round trip.
-    pub async fn snapshot_owned(&self, owner_id: &str) -> KanbanTaskSnapshot {
-        let snapshot = self.inner.read().await;
+    fn filter_owned(snapshot: &KanbanTaskSnapshot, owner_id: &str) -> KanbanTaskSnapshot {
         KanbanTaskSnapshot {
             tasks: snapshot
                 .tasks
@@ -189,6 +182,13 @@ impl KanbanTaskStore {
                 .collect(),
             updated_at: snapshot.updated_at,
         }
+    }
+
+    /// Returns the tenant's records including tombstones: deletion only
+    /// propagates to other devices when `deletedAt` survives the round trip.
+    pub async fn snapshot_owned(&self, owner_id: &str) -> KanbanTaskSnapshot {
+        let snapshot = self.snapshot.load();
+        Self::filter_owned(&snapshot, owner_id)
     }
 
     /// Upserts records by (tenant, id), keeping the write with the newest
@@ -202,52 +202,56 @@ impl KanbanTaskStore {
     ) -> Result<KanbanTaskSnapshot, AppError> {
         let incoming = normalize_tasks(tasks, owner_id)?;
         let now = now_millis();
-        let mut current = self.inner.write().await;
-        // Merge into a copy: a rejected or unwritten merge leaves the
-        // in-memory snapshot (every tenant's tasks) as it was.
-        let mut by_id = current
-            .tasks
-            .iter()
-            .cloned()
-            .map(|task| ((task.tenant_id.clone(), task.id.clone()), task))
-            .collect::<HashMap<_, _>>();
-        for task in incoming {
-            let key = (task.tenant_id.clone(), task.id.clone());
-            match by_id.get(&key) {
-                Some(existing) if existing.updated_at > task.updated_at => {}
-                Some(existing) => {
-                    let mut merged = merge_incoming(existing, task);
-                    settle_start_date(&mut merged);
-                    by_id.insert(key, merged);
+        let committed = self
+            .snapshot
+            .update(|current| {
+                let mut by_id = current
+                    .tasks
+                    .iter()
+                    .cloned()
+                    .map(|task| ((task.tenant_id.clone(), task.id.clone()), task))
+                    .collect::<HashMap<_, _>>();
+                for task in incoming {
+                    let key = (task.tenant_id.clone(), task.id.clone());
+                    match by_id.get(&key) {
+                        Some(existing) if existing.updated_at > task.updated_at => {}
+                        Some(existing) => {
+                            let mut merged = merge_incoming(existing, task);
+                            settle_start_date(&mut merged);
+                            by_id.insert(key, merged);
+                        }
+                        None => {
+                            let mut task = task;
+                            settle_start_date(&mut task);
+                            by_id.insert(key, task);
+                        }
+                    }
                 }
-                None => {
-                    let mut task = task;
-                    settle_start_date(&mut task);
-                    by_id.insert(key, task);
-                }
-            }
-        }
-        let mut tasks = by_id.into_values().collect::<Vec<_>>();
-        tasks.sort_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        prune_tombstones(&mut tasks, now);
-        enforce_task_limit(&tasks, owner_id)?;
-        let snapshot = KanbanTaskSnapshot {
-            tasks,
-            updated_at: now,
-        };
-        write_snapshot(&self.path, &snapshot).await?;
-        *current = snapshot;
-        drop(current);
-        Ok(self.snapshot_owned(owner_id).await)
+                let mut tasks = by_id.into_values().collect::<Vec<_>>();
+                tasks.sort_by(|left, right| {
+                    left.created_at
+                        .cmp(&right.created_at)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                prune_tombstones(&mut tasks, now);
+                enforce_task_limit(&tasks, owner_id)?;
+                Ok(Some((
+                    KanbanTaskSnapshot {
+                        tasks,
+                        updated_at: now,
+                    },
+                    (),
+                )))
+            })
+            .await?
+            .expect("merge always produces a snapshot")
+            .0;
+        Ok(Self::filter_owned(&committed, owner_id))
     }
 
     /// Pending schedules of live tasks whose time is at or before `now`.
     pub async fn due_schedules(&self, now: Timestamp) -> Vec<DueKanbanSchedule> {
-        let snapshot = self.inner.read().await;
+        let snapshot = self.snapshot.load();
         snapshot
             .tasks
             .iter()
@@ -270,7 +274,7 @@ impl KanbanTaskStore {
 
     /// Schedules a previous process claimed but never finished.
     pub async fn running_schedules(&self) -> Vec<(String, String, String)> {
-        let snapshot = self.inner.read().await;
+        let snapshot = self.snapshot.load();
         snapshot
             .tasks
             .iter()
@@ -298,34 +302,39 @@ impl KanbanTaskStore {
     where
         F: FnOnce(&mut KanbanTaskRecord) -> bool,
     {
-        let mut current = self.inner.write().await;
-        let Some(index) = current.tasks.iter().position(|task| {
-            task.tenant_id == tenant_id
-                && task.id == task_id
-                && task.deleted_at.is_none()
-                && task
-                    .schedule
-                    .as_ref()
-                    .is_some_and(|schedule| schedule.id == schedule_id)
-        }) else {
-            return Ok(None);
-        };
-        let mut task = current.tasks[index].clone();
-        if !update(&mut task) {
-            return Ok(Some(task));
-        }
-        // The loader validates every record; write nothing it would reject.
-        let mut task = normalize_tasks(vec![task], "")?
-            .pop()
-            .expect("one task in, one task out");
-        let now = now_millis();
-        task.updated_at = now.max(task.updated_at + 1);
-        let mut next = current.clone();
-        next.tasks[index] = task.clone();
-        next.updated_at = now;
-        write_snapshot(&self.path, &next).await?;
-        *current = next;
-        Ok(Some(task))
+        let mut unchanged_task = None;
+        let updated = self
+            .snapshot
+            .update(|current| {
+                let Some(index) = current.tasks.iter().position(|task| {
+                    task.tenant_id == tenant_id
+                        && task.id == task_id
+                        && task.deleted_at.is_none()
+                        && task
+                            .schedule
+                            .as_ref()
+                            .is_some_and(|schedule| schedule.id == schedule_id)
+                }) else {
+                    return Ok(None);
+                };
+                let mut task = current.tasks[index].clone();
+                if !update(&mut task) {
+                    unchanged_task = Some(task);
+                    return Ok(None);
+                }
+                // The loader validates every record; write nothing it would reject.
+                let mut task = normalize_tasks(vec![task], "")?
+                    .pop()
+                    .expect("one task in, one task out");
+                let now = now_millis();
+                task.updated_at = now.max(task.updated_at + 1);
+                let mut next = current.clone();
+                next.tasks[index] = task.clone();
+                next.updated_at = now;
+                Ok(Some((next, task)))
+            })
+            .await?;
+        Ok(updated.map(|(_, task)| task).or(unchanged_task))
     }
 }
 
@@ -463,18 +472,6 @@ async fn load_snapshot(path: &Path) -> Result<KanbanTaskSnapshot, AppError> {
     prune_tombstones(&mut tasks, now);
     snapshot.tasks = tasks;
     Ok(snapshot)
-}
-
-async fn write_snapshot(path: &Path, snapshot: &KanbanTaskSnapshot) -> Result<(), AppError> {
-    let mut bytes = serde_json::to_vec_pretty(snapshot)?;
-    bytes.push(b'\n');
-    crate::secure_fs::write_owner_only_atomic_async(
-        path,
-        bytes,
-        crate::secure_fs::ParentDir::Create,
-    )
-    .await?;
-    Ok(())
 }
 
 const VALID_STATUSES: [&str; 3] = ["planned", "in-progress", "done"];

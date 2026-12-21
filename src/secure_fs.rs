@@ -68,6 +68,80 @@ pub(crate) async fn write_owner_only_atomic_async(
         .map_err(io::Error::other)?
 }
 
+/// Serializes `value` as pretty JSON with a trailing newline and writes it
+/// durably and atomically (0600, parent directory synced) off the async
+/// runtime.
+pub(crate) async fn write_pretty_json_atomic_async<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    parent: ParentDir,
+) -> Result<(), crate::error::AppError> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    write_owner_only_atomic_async(path, bytes, parent).await?;
+    Ok(())
+}
+
+/// Shared JSON snapshot state with non-blocking immutable reads and serialized
+/// fail-safe atomic commits:
+/// - Readers call [`Self::load`] to clone an `Arc<T>` under a brief read lock
+///   that is never held across disk I/O.
+/// - Writers serialize on an async mutex so concurrent updates never overwrite
+///   each other, persist the candidate snapshot to disk before publishing, and
+///   leave the in-memory snapshot unchanged if persistence fails.
+#[derive(Clone)]
+pub(crate) struct AtomicJsonSnapshot<T> {
+    path: std::sync::Arc<PathBuf>,
+    current: std::sync::Arc<std::sync::RwLock<std::sync::Arc<T>>>,
+    write_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<T> AtomicJsonSnapshot<T> {
+    pub(crate) fn new(path: PathBuf, initial: T) -> Self {
+        Self {
+            path: std::sync::Arc::new(path),
+            current: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(initial))),
+            write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Returns the last durably committed snapshot without awaiting disk I/O.
+    pub(crate) fn load(&self) -> std::sync::Arc<T> {
+        std::sync::Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Serializes a state transition with other writers. `prepare` inspects
+    /// the current committed snapshot and returns `Ok(Some((next, out)))` to
+    /// persist and publish `next`, or `Ok(None)` when no write is needed.
+    /// Readers continue observing the previous committed snapshot while disk
+    /// I/O runs, and a write error never commits `next` into memory.
+    pub(crate) async fn update<R>(
+        &self,
+        prepare: impl FnOnce(&T) -> Result<Option<(T, R)>, crate::error::AppError>,
+    ) -> Result<Option<(std::sync::Arc<T>, R)>, crate::error::AppError>
+    where
+        T: serde::Serialize,
+    {
+        let _guard = self.write_lock.lock().await;
+        let current = self.load();
+        let Some((next, out)) = prepare(&current)? else {
+            return Ok(None);
+        };
+        write_pretty_json_atomic_async(&self.path, &next, ParentDir::Create).await?;
+        let published = std::sync::Arc::new(next);
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = std::sync::Arc::clone(&published);
+        Ok(Some((published, out)))
+    }
+}
+
 fn write_owner_only_durable(path: &Path, bytes: &[u8], parent_dir: ParentDir) -> io::Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -566,6 +640,39 @@ mod tests {
         let error = create_owner_only(&path, b"other").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"secret");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_json_snapshot_serializes_writes_and_preserves_state_on_disk_error() {
+        let dir = temp_dir("atomic-snapshot");
+        ensure_owner_only_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let cell = AtomicJsonSnapshot::new(path.clone(), 0u64);
+
+        // Concurrent writers must serialize without losing increments.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cell = cell.clone();
+            handles.push(tokio::spawn(async move {
+                cell.update(|current| Ok(Some((*current + 1, *current + 1))))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(*cell.load(), 8);
+
+        // Replace target file with a directory so atomic rename fails; in-memory
+        // snapshot must stay at 8 and never publish 99.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let err = cell.update(|_| Ok(Some((99u64, ())))).await;
+        assert!(err.is_err());
+        assert_eq!(*cell.load(), 8);
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

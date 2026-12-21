@@ -7,11 +7,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
 use tracing::warn;
 
 use crate::{
     error::AppError,
+    secure_fs::AtomicJsonSnapshot,
     workspace_paths::{canonical_workspace_roots, validate_workspace_directory_text_within},
 };
 
@@ -118,9 +118,8 @@ struct NormalizedWorkspaces {
 
 #[derive(Clone)]
 pub struct WorkspaceStore {
-    path: Arc<PathBuf>,
     workspace_roots: Arc<Vec<PathBuf>>,
-    inner: Arc<RwLock<WorkspaceSnapshot>>,
+    snapshot: AtomicJsonSnapshot<WorkspaceSnapshot>,
 }
 
 impl WorkspaceStore {
@@ -129,14 +128,12 @@ impl WorkspaceStore {
         let path = data_dir.join(WORKSPACES_FILE);
         let snapshot = load_snapshot(&path, &workspace_roots).await?;
         Ok(Self {
-            path: Arc::new(path),
             workspace_roots: Arc::new(workspace_roots),
-            inner: Arc::new(RwLock::new(snapshot)),
+            snapshot: AtomicJsonSnapshot::new(path, snapshot),
         })
     }
 
-    pub async fn snapshot_owned(&self, owner_id: &str) -> WorkspaceSnapshot {
-        let snapshot = self.inner.read().await;
+    fn filter_owned(snapshot: &WorkspaceSnapshot, owner_id: &str) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             workspaces: snapshot
                 .workspaces
@@ -154,14 +151,18 @@ impl WorkspaceStore {
         }
     }
 
+    pub async fn snapshot_owned(&self, owner_id: &str) -> WorkspaceSnapshot {
+        let snapshot = self.snapshot.load();
+        Self::filter_owned(&snapshot, owner_id)
+    }
+
     pub async fn get_owned(
         &self,
         owner_id: &str,
         workspace_id: &str,
     ) -> Result<WorkspaceRecord, AppError> {
-        self.inner
-            .read()
-            .await
+        self.snapshot
+            .load()
             .workspaces
             .iter()
             .find(|workspace| workspace.tenant_id == owner_id && workspace.id == workspace_id)
@@ -182,92 +183,100 @@ impl WorkspaceStore {
         })
         .await
         .map_err(|error| AppError::Anyhow(error.into()))?;
-        let mut current = self.inner.write().await;
-        // Merge into a copy: a merge that is not written leaves the
-        // in-memory snapshot (every tenant's records and tombstones) as is.
-        let mut by_id = current
-            .workspaces
-            .iter()
-            .cloned()
-            .map(|workspace| {
-                (
-                    (workspace.tenant_id.clone(), workspace.id.clone()),
-                    workspace,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let mut deleted = current.deleted.clone();
-        for workspace in normalized.workspaces {
-            let key = (workspace.tenant_id.clone(), workspace.id.clone());
-            // A client pushing an older copy (it has not pulled the newer one
-            // yet) does not undo the newer edit.
-            if by_id
-                .get(&key)
-                .is_some_and(|stored| stored.updated_at > workspace.updated_at)
-            {
-                continue;
-            }
-            // A copy of a deleted workspace not edited since stays deleted; a
-            // newer one (the workspace was added again) ends the tombstone.
-            if let Some(index) = deleted.iter().position(|tombstone| {
-                tombstone.tenant_id == workspace.tenant_id && tombstone.id == workspace.id
-            }) {
-                if workspace.updated_at <= deleted[index].deleted_at {
-                    continue;
+        let rejected = normalized.rejected;
+        let incoming = normalized.workspaces;
+        let committed = self
+            .snapshot
+            .update(|current| {
+                // Merge into a copy: a merge that is not written leaves the
+                // in-memory snapshot (every tenant's records and tombstones) as is.
+                let mut by_id = current
+                    .workspaces
+                    .iter()
+                    .cloned()
+                    .map(|workspace| {
+                        (
+                            (workspace.tenant_id.clone(), workspace.id.clone()),
+                            workspace,
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+                let mut deleted = current.deleted.clone();
+                for workspace in incoming {
+                    let key = (workspace.tenant_id.clone(), workspace.id.clone());
+                    // A client pushing an older copy (it has not pulled the newer one
+                    // yet) does not undo the newer edit.
+                    if by_id
+                        .get(&key)
+                        .is_some_and(|stored| stored.updated_at > workspace.updated_at)
+                    {
+                        continue;
+                    }
+                    // A copy of a deleted workspace not edited since stays deleted; a
+                    // newer one (the workspace was added again) ends the tombstone.
+                    if let Some(index) = deleted.iter().position(|tombstone| {
+                        tombstone.tenant_id == workspace.tenant_id && tombstone.id == workspace.id
+                    }) {
+                        if workspace.updated_at <= deleted[index].deleted_at {
+                            continue;
+                        }
+                        deleted.remove(index);
+                    }
+                    by_id.insert(key, workspace);
                 }
-                deleted.remove(index);
-            }
-            by_id.insert(key, workspace);
-        }
-        let mut workspaces = by_id.into_values().collect::<Vec<_>>();
-        workspaces.sort_by_key(|workspace| std::cmp::Reverse(workspace.updated_at));
-        let snapshot = WorkspaceSnapshot {
-            workspaces,
-            updated_at: now_millis(),
-            deleted,
-        };
-        write_snapshot(&self.path, &snapshot).await?;
-        *current = snapshot.clone();
-        drop(current);
+                let mut workspaces = by_id.into_values().collect::<Vec<_>>();
+                workspaces.sort_by_key(|workspace| std::cmp::Reverse(workspace.updated_at));
+                Ok(Some((
+                    WorkspaceSnapshot {
+                        workspaces,
+                        updated_at: now_millis(),
+                        deleted,
+                    },
+                    (),
+                )))
+            })
+            .await?
+            .expect("merge always produces a snapshot")
+            .0;
         Ok(WorkspaceMerge {
-            snapshot: self.snapshot_owned(owner_id).await,
-            rejected: normalized.rejected,
+            snapshot: Self::filter_owned(&committed, owner_id),
+            rejected,
         })
     }
 
     pub async fn delete_owned(&self, owner_id: &str, workspace_id: &str) -> Result<bool, AppError> {
-        let mut current = self.inner.write().await;
-        let Some(index) = current
-            .workspaces
-            .iter()
-            .position(|workspace| workspace.tenant_id == owner_id && workspace.id == workspace_id)
-        else {
-            return Ok(false);
-        };
-        // Changed on a copy and published only once written, so a failed
-        // write leaves the workspace in memory as it is on disk.
-        let mut next = current.clone();
-        let removed = next.workspaces.remove(index);
-        let now = now_millis();
-        next.deleted
-            .retain(|tombstone| tombstone.tenant_id != owner_id || tombstone.id != workspace_id);
-        // At least the record's own time, so a copy carrying it stays deleted
-        // even when this clock runs behind the client's.
-        next.deleted.push(WorkspaceTombstone {
-            id: removed.id,
-            path: removed.path,
-            tenant_id: removed.tenant_id,
-            deleted_at: now.max(removed.updated_at),
-        });
-        if next.deleted.len() > MAX_WORKSPACE_TOMBSTONES {
-            next.deleted
-                .sort_by_key(|tombstone| std::cmp::Reverse(tombstone.deleted_at));
-            next.deleted.truncate(MAX_WORKSPACE_TOMBSTONES);
-        }
-        next.updated_at = now;
-        write_snapshot(&self.path, &next).await?;
-        *current = next;
-        Ok(true)
+        let deleted = self
+            .snapshot
+            .update(|current| {
+                let Some(index) = current.workspaces.iter().position(|workspace| {
+                    workspace.tenant_id == owner_id && workspace.id == workspace_id
+                }) else {
+                    return Ok(None);
+                };
+                let mut next = current.clone();
+                let removed = next.workspaces.remove(index);
+                let now = now_millis();
+                next.deleted.retain(|tombstone| {
+                    tombstone.tenant_id != owner_id || tombstone.id != workspace_id
+                });
+                // At least the record's own time, so a copy carrying it stays deleted
+                // even when this clock runs behind the client's.
+                next.deleted.push(WorkspaceTombstone {
+                    id: removed.id,
+                    path: removed.path,
+                    tenant_id: removed.tenant_id,
+                    deleted_at: now.max(removed.updated_at),
+                });
+                if next.deleted.len() > MAX_WORKSPACE_TOMBSTONES {
+                    next.deleted
+                        .sort_by_key(|tombstone| std::cmp::Reverse(tombstone.deleted_at));
+                    next.deleted.truncate(MAX_WORKSPACE_TOMBSTONES);
+                }
+                next.updated_at = now;
+                Ok(Some((next, ())))
+            })
+            .await?;
+        Ok(deleted.is_some())
     }
 }
 
@@ -302,18 +311,6 @@ async fn load_snapshot(
         .workspaces
         .sort_by_key(|workspace| std::cmp::Reverse(workspace.updated_at));
     Ok(snapshot)
-}
-
-async fn write_snapshot(path: &Path, snapshot: &WorkspaceSnapshot) -> Result<(), AppError> {
-    let mut bytes = serde_json::to_vec_pretty(snapshot)?;
-    bytes.push(b'\n');
-    crate::secure_fs::write_owner_only_atomic_async(
-        path,
-        bytes,
-        crate::secure_fs::ParentDir::Create,
-    )
-    .await?;
-    Ok(())
 }
 
 fn normalize_workspaces(
