@@ -345,8 +345,12 @@ pub(super) async fn prompt_conversation(
     Json(request): Json<PromptRequest>,
 ) -> Result<Json<Value>, AppError> {
     let auth = require_auth(&state, &headers)?;
-    let seen =
-        read_positions::sequence_before_send(&state, &auth.tenant_id, &conversation_id).await;
+    let seen = read_positions::sequence_before_send(
+        &state.conversations,
+        &auth.tenant_id,
+        &conversation_id,
+    )
+    .await;
     let turn_id = state
         .conversations
         .prompt_owned(
@@ -357,7 +361,14 @@ pub(super) async fn prompt_conversation(
                 .into_prompt(request.client_request_id, request.text),
         )
         .await?;
-    read_positions::mark_sent(&state, &auth.tenant_id, &conversation_id, seen).await;
+    read_positions::mark_sent(
+        &state.conversations,
+        &state.events,
+        &auth.tenant_id,
+        &conversation_id,
+        seen,
+    )
+    .await;
     Ok(Json(
         json!({ "conversationId": conversation_id, "turnId": turn_id }),
     ))

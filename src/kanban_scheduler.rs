@@ -8,7 +8,7 @@
 //! `kanban-<scheduleId>`, so a run repeated after a crash returns the turn
 //! the first attempt started instead of sending twice.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use jiff::{tz::TimeZone, SignedDuration, Timestamp};
 use serde::Serialize;
@@ -16,14 +16,37 @@ use tokio::task::JoinHandle;
 
 use crate::{
     app_state::AppState,
+    config::Config,
     conversation::ProviderKind,
     error::AppError,
     kanban_store::{
         DueKanbanSchedule, KanbanScheduleAction, KanbanScheduleStatus, KanbanTaskRecord,
-        KanbanTaskSchedule,
+        KanbanTaskSchedule, KanbanTaskStore,
     },
-    provider::{ConversationPrompt, FollowUpAddOutcome},
+    provider::{ConversationPrompt, ConversationSupervisor, FollowUpAddOutcome},
+    workspace_store::WorkspaceStore,
 };
+
+/// Narrow dependency slice for the kanban scheduler instead of coupling its
+/// internal logic to the full `AppState`.
+#[derive(Clone)]
+pub(crate) struct KanbanSchedulerDeps {
+    pub(crate) config: Arc<Config>,
+    pub(crate) kanban_tasks: KanbanTaskStore,
+    pub(crate) workspaces: WorkspaceStore,
+    pub(crate) conversations: ConversationSupervisor,
+}
+
+impl From<&AppState> for KanbanSchedulerDeps {
+    fn from(state: &AppState) -> Self {
+        Self {
+            config: Arc::clone(&state.config),
+            kanban_tasks: state.kanban_tasks.clone(),
+            workspaces: state.workspaces.clone(),
+            conversations: state.conversations.clone(),
+        }
+    }
+}
 
 /// The longest wait between looks for due schedules; the scheduler wakes
 /// earlier when a schedule falls due sooner. Re-reading the wall clock on
@@ -58,12 +81,13 @@ pub fn backend_time_zone() -> BackendTimeZone {
 }
 
 pub fn spawn(state: AppState) -> JoinHandle<()> {
+    let deps = KanbanSchedulerDeps::from(&state);
     tokio::spawn(async move {
-        recover_interrupted(&state).await;
+        recover_interrupted(&deps).await;
         loop {
             let now = Timestamp::now();
-            run_due(&state, now).await;
-            let upcoming = state
+            run_due_with(&deps, now).await;
+            let upcoming = deps
                 .kanban_tasks
                 .due_schedules(now + SignedDuration::try_from(TICK).unwrap_or_default())
                 .await
@@ -97,9 +121,9 @@ fn next_wait(
 /// conversation is repeated (idempotent through the item id); one that may
 /// or may not have created its conversation is failed instead of risking a
 /// duplicate.
-async fn recover_interrupted(state: &AppState) {
-    for (tenant_id, task_id, schedule_id) in state.kanban_tasks.running_schedules().await {
-        let task = state
+async fn recover_interrupted(deps: &KanbanSchedulerDeps) {
+    for (tenant_id, task_id, schedule_id) in deps.kanban_tasks.running_schedules().await {
+        let task = deps
             .kanban_tasks
             .snapshot_owned(&tenant_id)
             .await
@@ -116,7 +140,7 @@ async fn recover_interrupted(state: &AppState) {
             && schedule.result_conversation_id.is_none()
         {
             finish(
-                state,
+                deps,
                 &tenant_id,
                 &task_id,
                 &schedule_id,
@@ -125,24 +149,30 @@ async fn recover_interrupted(state: &AppState) {
             .await;
             continue;
         }
-        let outcome = execute(state, &tenant_id, &task, &schedule).await;
-        finish(state, &tenant_id, &task_id, &schedule_id, outcome).await;
+        let outcome = execute(deps, &tenant_id, &task, &schedule).await;
+        finish(deps, &tenant_id, &task_id, &schedule_id, outcome).await;
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_due(state: &AppState, now: Timestamp) {
-    for due in state.kanban_tasks.due_schedules(now).await {
-        if state.conversations.is_shutting_down() {
+    let deps = KanbanSchedulerDeps::from(state);
+    run_due_with(&deps, now).await;
+}
+
+pub(crate) async fn run_due_with(deps: &KanbanSchedulerDeps, now: Timestamp) {
+    for due in deps.kanban_tasks.due_schedules(now).await {
+        if deps.conversations.is_shutting_down() {
             return;
         }
-        run_one(state, &due, now).await;
+        run_one(deps, &due, now).await;
     }
 }
 
-async fn run_one(state: &AppState, due: &DueKanbanSchedule, now: Timestamp) {
+async fn run_one(deps: &KanbanSchedulerDeps, due: &DueKanbanSchedule, now: Timestamp) {
     let missed = now.duration_since(due.due_at) > MISSED_AFTER;
     let fired_at = now.as_millisecond().max(0) as u64;
-    let claimed = state
+    let claimed = deps
         .kanban_tasks
         .update_schedule(&due.tenant_id, &due.task_id, &due.schedule_id, |task| {
             let Some(schedule) = task.schedule.as_mut() else {
@@ -179,9 +209,9 @@ async fn run_one(state: &AppState, due: &DueKanbanSchedule, now: Timestamp) {
         }
         return;
     }
-    let outcome = execute(state, &due.tenant_id, &task, &schedule).await;
+    let outcome = execute(deps, &due.tenant_id, &task, &schedule).await;
     finish(
-        state,
+        deps,
         &due.tenant_id,
         &due.task_id,
         &due.schedule_id,
@@ -196,7 +226,7 @@ struct RunOutcome {
 }
 
 async fn execute(
-    state: &AppState,
+    deps: &KanbanSchedulerDeps,
     tenant_id: &str,
     task: &KanbanTaskRecord,
     schedule: &KanbanTaskSchedule,
@@ -208,12 +238,12 @@ async fn execute(
             .ok_or_else(|| "send needs a conversation".to_owned())?,
         (KanbanScheduleAction::Start, Some(id)) => id.clone(),
         (KanbanScheduleAction::Start, None) => {
-            let id = start_conversation(state, tenant_id, task, schedule)
+            let id = start_conversation(deps, tenant_id, task, schedule)
                 .await
                 .map_err(|error| error.to_string())?;
             // Recorded before the prompt so a restart repeats the send into
             // this conversation instead of creating another.
-            let recorded = state
+            let recorded = deps
                 .kanban_tasks
                 .update_schedule(tenant_id, &task.id, &schedule.id, |task| {
                     let Some(schedule) = task.schedule.as_mut() else {
@@ -232,7 +262,7 @@ async fn execute(
     };
     // A schedule is a record on disk that outlives the client session; a
     // private conversation must not be driven by one.
-    let manifest = state
+    let manifest = deps
         .conversations
         .get_owned(tenant_id, &conversation_id)
         .await
@@ -254,7 +284,7 @@ async fn execute(
         after_plan: None,
         replan: None,
     };
-    let outcome = state
+    let outcome = deps
         .conversations
         .queue_add_owned(
             tenant_id,
@@ -276,23 +306,23 @@ async fn execute(
 }
 
 async fn start_conversation(
-    state: &AppState,
+    deps: &KanbanSchedulerDeps,
     tenant_id: &str,
     task: &KanbanTaskRecord,
     schedule: &KanbanTaskSchedule,
 ) -> Result<String, AppError> {
-    let workspace = state
+    let workspace = deps
         .workspaces
         .get_owned(tenant_id, &task.workspace_id)
         .await?;
     let provider = schedule
         .provider
         .as_deref()
-        .unwrap_or(&state.config.agent.default_agent)
+        .unwrap_or(&deps.config.agent.default_agent)
         .parse::<ProviderKind>()
         .map_err(AppError::InvalidRequest)?;
     let title = task.title.chars().take(TITLE_LIMIT).collect::<String>();
-    let manifest = state
+    let manifest = deps
         .conversations
         .create_owned(
             tenant_id,
@@ -306,7 +336,7 @@ async fn start_conversation(
 }
 
 async fn finish(
-    state: &AppState,
+    deps: &KanbanSchedulerDeps,
     tenant_id: &str,
     task_id: &str,
     schedule_id: &str,
@@ -315,7 +345,7 @@ async fn finish(
     if let Err(error) = &outcome {
         tracing::warn!(task = %task_id, error = %error, "kanban schedule failed");
     }
-    let result = state
+    let result = deps
         .kanban_tasks
         .update_schedule(tenant_id, task_id, schedule_id, |task| {
             let Some(schedule) = task.schedule.as_mut() else {

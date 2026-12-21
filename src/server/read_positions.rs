@@ -6,9 +6,9 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::event::EventRecord;
+use crate::event::{EventBus, EventRecord};
+use crate::provider::ConversationSupervisor;
 
 /// `readSync` in `/v2/version`.
 pub(super) const READ_SYNC_VERSION: u8 = 1;
@@ -26,31 +26,38 @@ struct ReadRequest {
 
 /// `conversation.read` → `{ conversationId, readSequence }`.
 pub(super) async fn command(
-    state: &AppState,
+    conversations: &ConversationSupervisor,
+    events: &EventBus,
     owner_id: &str,
     payload: &Value,
 ) -> Result<Value, AppError> {
     let request = ReadRequest::deserialize(payload)?;
-    let read = mark(state, owner_id, &request.conversation_id, request.sequence).await?;
+    let read = mark(
+        conversations,
+        events,
+        owner_id,
+        &request.conversation_id,
+        request.sequence,
+    )
+    .await?;
     Ok(json!({ "conversationId": request.conversation_id, "readSequence": read }))
 }
 
 /// Moves the read position forward and, when it moved, tells every
 /// connected device with a `conversation.read` event.
 async fn mark(
-    state: &AppState,
+    conversations: &ConversationSupervisor,
+    events: &EventBus,
     owner_id: &str,
     conversation_id: &str,
     sequence: Option<u64>,
 ) -> Result<u64, AppError> {
-    let (read, moved) = state
-        .conversations
+    let (read, moved) = conversations
         .mark_read_owned(owner_id, conversation_id, sequence)
         .await?;
     if moved {
         let payload = json!({ "conversationId": conversation_id, "readSequence": read });
-        state
-            .events
+        events
             .publish(EventRecord::new(READ_EVENT, None, None, None, payload))
             .await;
     }
@@ -61,12 +68,11 @@ async fn mark(
 /// has seen what came before it. `None` when the conversation cannot be read
 /// (the send itself then reports why).
 pub(super) async fn sequence_before_send(
-    state: &AppState,
+    conversations: &ConversationSupervisor,
     owner_id: &str,
     conversation_id: &str,
 ) -> Option<u64> {
-    state
-        .conversations
+    conversations
         .get_owned(owner_id, conversation_id)
         .await
         .ok()
@@ -77,13 +83,22 @@ pub(super) async fn sequence_before_send(
 /// stood before (`sequence_before_send`). Best effort: the message is sent
 /// either way, so a failure is only logged.
 pub(super) async fn mark_sent(
-    state: &AppState,
+    conversations: &ConversationSupervisor,
+    events: &EventBus,
     owner_id: &str,
     conversation_id: &str,
     sequence: Option<u64>,
 ) {
     let Some(sequence) = sequence else { return };
-    if let Err(error) = mark(state, owner_id, conversation_id, Some(sequence)).await {
+    if let Err(error) = mark(
+        conversations,
+        events,
+        owner_id,
+        conversation_id,
+        Some(sequence),
+    )
+    .await
+    {
         tracing::warn!(conversation_id, error = %error, "read position after a send was not saved");
     }
 }

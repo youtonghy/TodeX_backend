@@ -502,9 +502,12 @@ pub(super) async fn dispatch_lane_command(
                     "conversation.prompt requires text, content, or skills".to_owned(),
                 ));
             }
-            let seen =
-                read_positions::sequence_before_send(state, owner_id, &request.conversation_id)
-                    .await;
+            let seen = read_positions::sequence_before_send(
+                &state.conversations,
+                owner_id,
+                &request.conversation_id,
+            )
+            .await;
             let turn_id = state
                 .conversations
                 .prompt_owned(
@@ -513,7 +516,14 @@ pub(super) async fn dispatch_lane_command(
                     request.options.into_prompt(Some(command.id.clone()), text),
                 )
                 .await?;
-            read_positions::mark_sent(state, owner_id, &request.conversation_id, seen).await;
+            read_positions::mark_sent(
+                &state.conversations,
+                &state.events,
+                owner_id,
+                &request.conversation_id,
+                seen,
+            )
+            .await;
             Ok(json!({ "conversationId": request.conversation_id, "turnId": turn_id }))
         }
         "conversation.queue.add" => {
@@ -522,9 +532,12 @@ pub(super) async fn dispatch_lane_command(
                 .item_id
                 .clone()
                 .unwrap_or_else(|| command.id.clone());
-            let seen =
-                read_positions::sequence_before_send(state, owner_id, &request.conversation_id)
-                    .await;
+            let seen = read_positions::sequence_before_send(
+                &state.conversations,
+                owner_id,
+                &request.conversation_id,
+            )
+            .await;
             let outcome = state
                 .conversations
                 .queue_add_owned(
@@ -538,7 +551,14 @@ pub(super) async fn dispatch_lane_command(
                     request.paused,
                 )
                 .await?;
-            read_positions::mark_sent(state, owner_id, &request.conversation_id, seen).await;
+            read_positions::mark_sent(
+                &state.conversations,
+                &state.events,
+                owner_id,
+                &request.conversation_id,
+                seen,
+            )
+            .await;
             Ok(match outcome {
                 FollowUpAddOutcome::Queued => json!({
                     "conversationId": request.conversation_id, "itemId": item_id, "status": "queued",
@@ -603,7 +623,15 @@ pub(super) async fn dispatch_lane_command(
             };
             Ok(json!({ "conversationId": request.conversation_id, "queue": snapshot }))
         }
-        "conversation.read" => read_positions::command(state, owner_id, &command.payload).await,
+        "conversation.read" => {
+            read_positions::command(
+                &state.conversations,
+                &state.events,
+                owner_id,
+                &command.payload,
+            )
+            .await
+        }
         "conversation.schedule" => {
             let request: ScheduleRequest = Deserialize::deserialize(&command.payload)?;
             let (queue, schedule) = state
