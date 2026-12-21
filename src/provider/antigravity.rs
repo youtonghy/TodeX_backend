@@ -232,7 +232,7 @@ impl AntigravityDriver {
         Self {
             binary: config.antigravity_bin.clone(),
             env_allowlist: config.antigravity_env_allowlist.clone(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Antigravity, PROFILE.discovery_cache_ttl),
             sessions: ResidentSessions::new(&PROFILE, "Antigravity")
                 .with_idle_timeout(config.provider_keepalive()),
             legacy_integration: (!cfg!(test)).then(integration::config_dir),
@@ -1014,7 +1014,7 @@ gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
                 let driver = AntigravityDriver {
                     binary: binary.to_string_lossy().into_owned(),
                     env_allowlist: Vec::new(),
-                    models: CatalogCache::new(None),
+                    models: CatalogCache::new(ProviderKind::Antigravity, None),
                     sessions: ResidentSessions::new(&PROFILE, "Antigravity"),
                     legacy_integration: Some(root.join("gemini-config")),
                     legacy_removed: tokio::sync::OnceCell::new(),

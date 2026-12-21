@@ -151,7 +151,7 @@ struct PiSessionHandle {
     agent_mcp: Option<crate::agent_mcp::AgentMcpLaunch>,
     /// Managed config revision when this process was spawned (`None` when
     /// pinned/private so its in-memory context is never discarded).
-    config_revision: Option<u64>,
+    config_revision: Option<(u64, u64)>,
 }
 
 /// A spawn in progress. Closing paths record their reason here and wait
@@ -371,7 +371,8 @@ impl PiDriver {
             background: background.clone(),
             runtime_id,
             agent_mcp,
-            config_revision: (!pinned).then(crate::agent_providers::config_revision),
+            config_revision: (!pinned)
+                .then(|| crate::agent_providers::config_revision_for(ProviderKind::Pi)),
         };
         tokio::spawn(pi_session_worker(
             process,
@@ -419,8 +420,8 @@ impl PiDriver {
             background_hold: MAX_BACKGROUND_HOLD,
             #[cfg(test)]
             spawn_gate: None,
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
-            commands: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Pi, PROFILE.discovery_cache_ttl),
+            commands: CatalogCache::new(ProviderKind::Pi, PROFILE.discovery_cache_ttl),
         }
     }
 
@@ -908,10 +909,9 @@ impl ProviderDriver for PiDriver {
                     continue;
                 }
                 Slot::Running(handle)
-                    if handle
-                        .config_revision
-                        .is_some_and(|rev| rev != crate::agent_providers::config_revision())
-                        && !adopt
+                    if handle.config_revision.is_some_and(|rev| {
+                        rev != crate::agent_providers::config_revision_for(ProviderKind::Pi)
+                    }) && !adopt
                         && !handle.background.load(Ordering::Acquire) =>
                 {
                     // Managed provider/account config changed since this
@@ -4070,8 +4070,8 @@ mod tests {
                     idle_timeout: SESSION_IDLE_TIMEOUT,
                     background_hold: MAX_BACKGROUND_HOLD,
                     spawn_gate: None,
-                    models: CatalogCache::new(None),
-                    commands: CatalogCache::new(None),
+                    models: CatalogCache::new(ProviderKind::Pi, None),
+                    commands: CatalogCache::new(ProviderKind::Pi, None),
                 }),
                 store,
                 manifest,
@@ -6370,7 +6370,24 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.launches().await, 1);
 
-        crate::agent_providers::bump_config_revision();
+        // An unrelated provider's config change must not restart Pi's resident process.
+        crate::agent_providers::bump_config_revision_for(ProviderKind::ClaudeCode);
+        let (ctx_unrelated, prompt_unrelated) = fixture.turn_parts("pure", "turn-unrelated").await;
+        let (_cu, cu) = watch::channel(false);
+        fixture
+            .driver
+            .run_turn(
+                ctx_unrelated,
+                prompt_unrelated,
+                make_sink("turn-unrelated"),
+                cu,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixture.launches().await, 1);
+
+        // Pi's own config revision change restarts its idle resident process.
+        crate::agent_providers::bump_config_revision_for(ProviderKind::Pi);
         let (ctx2, prompt2) = fixture.turn_parts("pure", "turn-2").await;
         let (_c2, c2) = watch::channel(false);
         fixture

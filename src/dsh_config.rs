@@ -602,7 +602,9 @@ pub(crate) fn edit_patch_at(
             return Ok(current);
         }
         write_file(path, text.as_bytes())?;
-        crate::agent_providers::bump_config_revision();
+        crate::agent_providers::bump_config_revision_for(
+            crate::conversation::ProviderKind::DeepseekHarness,
+        );
         PatchFile::read(path)
     })
 }

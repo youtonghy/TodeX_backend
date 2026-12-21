@@ -642,7 +642,7 @@ impl CatalogService {
     fn mcp_written(&self, provider: ProviderKind) {
         self.cache.invalidate();
         if provider == ProviderKind::Omp {
-            crate::agent_providers::bump_config_revision();
+            crate::agent_providers::bump_config_revision_for(ProviderKind::Omp);
         }
     }
 
@@ -3067,7 +3067,7 @@ mod tests {
         assert_eq!(by_name("docs").source, "omp-project");
 
         let github = by_name("github").resource_id.clone();
-        let revision = crate::agent_providers::config_revision();
+        let revision = crate::agent_providers::config_revision_for(ProviderKind::Omp);
         service
             .delete_mcp(ProviderKind::Omp, workspace.clone(), &github)
             .await
@@ -3078,7 +3078,7 @@ mod tests {
         assert!(rewritten["mcpServers"].get("github").is_none());
         assert!(rewritten["mcpServers"]["off"].is_object());
         // omp reads mcp.json at startup: its resident processes restart.
-        assert!(crate::agent_providers::config_revision() > revision);
+        assert!(crate::agent_providers::config_revision_for(ProviderKind::Omp) > revision);
         let _ = fs::remove_dir_all(root);
     }
 

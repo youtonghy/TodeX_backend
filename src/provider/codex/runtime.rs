@@ -1561,7 +1561,7 @@ done
             binary: script.display().to_string(),
             sessions: Sessions::new(),
             control_probe: ControlProbeCache::default(),
-            models: CatalogCache::new(None),
+            models: CatalogCache::new(crate::conversation::ProviderKind::Codex, None),
         });
         let prompt = DriverPrompt {
             turn_id: "local-turn".into(),

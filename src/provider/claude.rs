@@ -637,8 +637,8 @@ impl ClaudeDriver {
                     .max_sessions()
                     .expect("Claude declares a session limit"),
             ),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
-            probes: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::ClaudeCode, PROFILE.discovery_cache_ttl),
+            probes: CatalogCache::new(ProviderKind::ClaudeCode, PROFILE.discovery_cache_ttl),
         }
     }
 
@@ -2497,8 +2497,8 @@ mod tests {
             binary: binary.to_string_lossy().into_owned(),
             catalogs: Default::default(),
             sessions: super::runtime::Sessions::new(std::time::Duration::from_secs(30), 1),
-            models: super::CatalogCache::new(ttl),
-            probes: super::CatalogCache::new(ttl),
+            models: super::CatalogCache::new(ProviderKind::ClaudeCode, ttl),
+            probes: super::CatalogCache::new(ProviderKind::ClaudeCode, ttl),
         };
         (driver, root)
     }

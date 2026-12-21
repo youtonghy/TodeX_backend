@@ -147,9 +147,9 @@ impl ResidentSessions {
         self
     }
 
-    /// Starts a new process for the next turn when the managed config
-    /// revision moved since the running one started (see
-    /// [`crate::agent_providers::config_revision`]). The agent resumes its
+    /// Starts a new process for the next turn when this provider's managed
+    /// config revision moved since the running one started (see
+    /// [`crate::agent_providers::config_revision_for`]). The agent resumes its
     /// session, so the conversation continues with the new config.
     pub(super) fn with_config_restart(mut self) -> Self {
         self.restart_on_config_change = true;
@@ -360,7 +360,7 @@ impl ResidentSessions {
                 runtime,
                 warm_pending: warm_pending.clone(),
                 config_revision: (self.restart_on_config_change && !pinned)
-                    .then(crate::agent_providers::config_revision),
+                    .then(|| crate::agent_providers::config_revision_for(self.provider)),
             }
             .run(turn_rx, control_rx, shutdown_rx, stopped_tx),
         );
@@ -482,7 +482,7 @@ struct SessionActor {
     warm_pending: Arc<AtomicBool>,
     /// The managed config revision the running process started with, when
     /// config changes restart it.
-    config_revision: Option<u64>,
+    config_revision: Option<(u64, u64)>,
 }
 
 impl SessionActor {
@@ -596,7 +596,7 @@ impl SessionActor {
                 }
             }
             if let Some(started_with) = self.config_revision {
-                let current = crate::agent_providers::config_revision();
+                let current = crate::agent_providers::config_revision_for(self.provider);
                 if current != started_with {
                     // Turns run one at a time, so the process is idle here.
                     if let Some(mut stale) = process.take() {

@@ -150,7 +150,7 @@ impl CodexDriver {
             binary: config.codex_bin.clone(),
             sessions: runtime::Sessions::new(),
             control_probe: ControlProbeCache::default(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Codex, PROFILE.discovery_cache_ttl),
         }
     }
 }
@@ -2443,7 +2443,7 @@ done
             binary: script.display().to_string(),
             sessions: runtime::Sessions::new(),
             control_probe: ControlProbeCache::default(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Codex, PROFILE.discovery_cache_ttl),
         };
         let catalog = driver.discover_models(&root).await.unwrap();
         assert_eq!(catalog.len(), 2);
@@ -2509,7 +2509,7 @@ done
             binary: script.display().to_string(),
             sessions: runtime::Sessions::new(),
             control_probe: ControlProbeCache::default(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Codex, PROFILE.discovery_cache_ttl),
         };
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut provider_state = ProviderState::new(ProviderKind::Codex);
@@ -2559,7 +2559,7 @@ done
             binary: script.display().to_string(),
             sessions: runtime::Sessions::new(),
             control_probe: ControlProbeCache::default(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Codex, PROFILE.discovery_cache_ttl),
         };
         restarted
             .run_turn(

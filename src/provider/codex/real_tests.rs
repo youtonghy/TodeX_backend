@@ -238,7 +238,7 @@ async fn real_codex_driver_common_interfaces() {
             binary,
             sessions: runtime::Sessions::new(),
             control_probe: ControlProbeCache::default(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::Codex, PROFILE.discovery_cache_ttl),
         },
         store: ConversationStore::new(root.join("data")).await.unwrap(),
         hub: ConversationEventHub::default(),

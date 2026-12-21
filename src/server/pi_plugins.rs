@@ -286,7 +286,7 @@ async fn start_operation(
             PackageAction::Remove => "PI_PACKAGE_REMOVE_FAILED",
         });
         finish(&started.id, result);
-        crate::agent_providers::bump_config_revision();
+        crate::agent_providers::bump_config_revision_for(crate::conversation::ProviderKind::Pi);
         audit(
             &background,
             &auth,

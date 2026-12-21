@@ -335,15 +335,19 @@ impl DiscoverySnapshot {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct DiscoveryKey {
     workspace: PathBuf,
-    revision: u64,
+    revision: (u64, u64),
     cli: Option<ExecutableStamp>,
 }
 
 impl DiscoveryKey {
     /// The key for `binary` run in `workspace` under the current managed
-    /// configuration. Resolving the CLI walks PATH and stats the file, so it
-    /// runs on the blocking pool.
-    pub(super) async fn new(binary: &str, workspace: &Path) -> Self {
+    /// configuration for `provider`. Resolving the CLI walks PATH and stats
+    /// the file, so it runs on the blocking pool.
+    pub(super) async fn new(
+        provider: crate::conversation::ProviderKind,
+        binary: &str,
+        workspace: &Path,
+    ) -> Self {
         let program = binary.to_owned();
         let cli = tokio::task::spawn_blocking(move || super::process::executable_stamp(&program))
             .await
@@ -353,7 +357,7 @@ impl DiscoveryKey {
             });
         Self {
             workspace: workspace.to_path_buf(),
-            revision: crate::agent_providers::config_revision(),
+            revision: crate::agent_providers::config_revision_for(provider),
             cli,
         }
     }
@@ -363,13 +367,15 @@ impl DiscoveryKey {
 /// for the provider profile's `discovery_cache_ttl`; without a TTL every
 /// query fetches.
 pub(super) struct CatalogCache<V> {
+    provider: crate::conversation::ProviderKind,
     cache: DiscoveryCache<DiscoveryKey, V>,
     ttl: Option<Duration>,
 }
 
 impl<V: Clone> CatalogCache<V> {
-    pub(super) fn new(ttl: Option<Duration>) -> Self {
+    pub(super) fn new(provider: crate::conversation::ProviderKind, ttl: Option<Duration>) -> Self {
         Self {
+            provider,
             cache: DiscoveryCache::new(),
             ttl,
         }
@@ -386,9 +392,10 @@ impl<V: Clone> CatalogCache<V> {
             return fetch.await;
         };
         self.cache
-            .get_or_fetch(&DiscoveryKey::new(binary, workspace).await, || async move {
-                Ok((fetch.await?, ttl))
-            })
+            .get_or_fetch(
+                &DiscoveryKey::new(self.provider, binary, workspace).await,
+                || async move { Ok((fetch.await?, ttl)) },
+            )
             .await
     }
 
@@ -408,9 +415,10 @@ impl<V: Clone> CatalogCache<V> {
             return fetch.await;
         };
         self.cache
-            .get_or_refresh(&DiscoveryKey::new(binary, workspace).await, || async move {
-                Ok((fetch.await?, ttl))
-            })
+            .get_or_refresh(
+                &DiscoveryKey::new(self.provider, binary, workspace).await,
+                || async move { Ok((fetch.await?, ttl)) },
+            )
             .await
     }
 }
@@ -484,12 +492,27 @@ mod tests {
 
     #[tokio::test]
     async fn keys_follow_the_managed_config_revision() {
+        use crate::conversation::ProviderKind;
         let workspace = Path::new("/tmp");
-        let before = DiscoveryKey::new("/nonexistent/cli", workspace).await;
-        crate::agent_providers::bump_config_revision();
+        let codex_before =
+            DiscoveryKey::new(ProviderKind::Codex, "/nonexistent/cli", workspace).await;
+        let claude_before =
+            DiscoveryKey::new(ProviderKind::ClaudeCode, "/nonexistent/cli", workspace).await;
+        // Updating Claude's config must NOT invalidate Codex's discovery key.
+        crate::agent_providers::bump_config_revision_for(ProviderKind::ClaudeCode);
+        assert_eq!(
+            codex_before,
+            DiscoveryKey::new(ProviderKind::Codex, "/nonexistent/cli", workspace).await
+        );
         assert_ne!(
-            before,
-            DiscoveryKey::new("/nonexistent/cli", workspace).await
+            claude_before,
+            DiscoveryKey::new(ProviderKind::ClaudeCode, "/nonexistent/cli", workspace).await
+        );
+        // Updating the shared revision invalidates every provider.
+        crate::agent_providers::bump_shared_config_revision();
+        assert_ne!(
+            codex_before,
+            DiscoveryKey::new(ProviderKind::Codex, "/nonexistent/cli", workspace).await
         );
     }
 
@@ -662,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalogs_without_a_ttl_always_fetch() {
-        let uncached = CatalogCache::<u8>::new(None);
+        let uncached = CatalogCache::<u8>::new(crate::conversation::ProviderKind::Codex, None);
         let workspace = Path::new("/tmp");
         for expected in [1, 2] {
             let value = uncached
@@ -671,7 +694,10 @@ mod tests {
                 .unwrap();
             assert_eq!(value, expected);
         }
-        let cached = CatalogCache::<u8>::new(Some(Duration::from_secs(60)));
+        let cached = CatalogCache::<u8>::new(
+            crate::conversation::ProviderKind::Codex,
+            Some(Duration::from_secs(60)),
+        );
         for _ in 0..2 {
             let value = cached
                 .fetch("/nonexistent/cli", workspace, async { Ok(1) })

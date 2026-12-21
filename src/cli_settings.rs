@@ -267,7 +267,9 @@ pub(crate) fn replace_text(
         return crate::dsh_config::with_lock(&manifest, || {
             checked(file, expected_revision)?;
             let document = write(file, text.as_bytes())?;
-            crate::agent_providers::bump_config_revision();
+            crate::agent_providers::bump_config_revision_for(
+                crate::conversation::ProviderKind::DeepseekHarness,
+            );
             Ok(document)
         });
     }

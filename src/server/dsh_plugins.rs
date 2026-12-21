@@ -150,8 +150,10 @@ fn cache_key(state: &AppState) -> Result<String, AppError> {
             .unwrap_or_default()
     };
     Ok(format!(
-        "{}|{}|{}|{}|{:?}",
-        crate::agent_providers::config_revision(),
+        "{:?}|{}|{}|{}|{:?}",
+        crate::agent_providers::config_revision_for(
+            crate::conversation::ProviderKind::DeepseekHarness
+        ),
         PatchFile::read(&paths.profile_patch())?.revision,
         revision(&paths.home_patch()),
         revision(&paths.profile_manifest()),
@@ -510,7 +512,9 @@ async fn start_operation(
         let decision = if result.is_ok() { "success" } else { "failure" };
         let reason = result.is_err().then_some("DSH_PLUGIN_OPERATION_FAILED");
         finish(&started.id, result);
-        crate::agent_providers::bump_config_revision();
+        crate::agent_providers::bump_config_revision_for(
+            crate::conversation::ProviderKind::DeepseekHarness,
+        );
         audit(
             &background,
             &auth,

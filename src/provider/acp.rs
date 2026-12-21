@@ -4341,6 +4341,69 @@ fn jsonrpc_id(message: &Value) -> Option<&str> {
     message.get("id").and_then(Value::as_str)
 }
 
+/// Shared ACP probe helper: drains trailing `session/update` notifications
+/// after `session/new` until `drain` expires or an `available_commands_update`
+/// arrives, answering any unsupported server-initiated probe requests with
+/// JSON-RPC method-not-found (`-32601`).
+pub(super) async fn drain_probe_command_updates(
+    process: &mut JsonLineProcess,
+    drain: Duration,
+    updates: &mut Vec<Value>,
+) -> Result<(), AppError> {
+    let deadline = tokio::time::Instant::now() + drain;
+    loop {
+        let read = tokio::time::timeout_at(deadline, process.read()).await;
+        let Ok(Ok(Some(message))) = read else {
+            break;
+        };
+        if message.get("method").and_then(Value::as_str) == Some("session/update") {
+            let update = message.get("params").cloned().unwrap_or(Value::Null);
+            let is_commands = update
+                .pointer("/update/sessionUpdate")
+                .and_then(Value::as_str)
+                == Some("available_commands_update");
+            updates.push(update);
+            if is_commands {
+                break;
+            }
+        } else if let Some(request_id) = message
+            .get("id")
+            .filter(|_| message.get("method").is_some())
+        {
+            process
+                .send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "client capability is not supported during probe"
+                    }
+                }))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts the latest `availableCommands` catalog from ACP probe updates.
+pub(super) fn parse_probe_commands(
+    updates: &[Value],
+) -> Vec<super::types::ProviderCommandDescriptor> {
+    updates
+        .iter()
+        .rev()
+        .find_map(|update| {
+            update
+                .pointer("/update/availableCommands")
+                .filter(|commands| commands.is_array())
+                .cloned()
+        })
+        .map(|commands| {
+            super::grok::parse_commands(&json!({ "_meta": { "availableCommands": commands } }))
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

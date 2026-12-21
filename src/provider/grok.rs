@@ -136,8 +136,8 @@ impl GrokBuildDriver {
             sessions: ResidentSessions::new(&PROFILE, "Grok")
                 .with_idle_timeout(config.provider_keepalive())
                 .with_config_restart(),
-            models: CatalogCache::new(PROFILE.discovery_cache_ttl),
-            commands: CatalogCache::new(PROFILE.discovery_cache_ttl),
+            models: CatalogCache::new(ProviderKind::GrokBuild, PROFILE.discovery_cache_ttl),
+            commands: CatalogCache::new(ProviderKind::GrokBuild, PROFILE.discovery_cache_ttl),
         }
     }
 
@@ -359,8 +359,9 @@ async fn control_request(
 /// both catalogs at once; one spawn serves them for a short while, after
 /// which the last report is served while a background spawn refreshes it.
 const INSPECT_CACHE_TTL: Duration = Duration::from_secs(15);
-static INSPECT_CACHE: std::sync::LazyLock<CatalogCache<Value>> =
-    std::sync::LazyLock::new(|| CatalogCache::new(Some(INSPECT_CACHE_TTL)));
+static INSPECT_CACHE: std::sync::LazyLock<CatalogCache<Value>> = std::sync::LazyLock::new(|| {
+    CatalogCache::new(ProviderKind::GrokBuild, Some(INSPECT_CACHE_TTL))
+});
 
 /// `grok inspect --json` for `workspace`.
 pub(crate) async fn inspect_grok(
@@ -654,8 +655,8 @@ mod tests {
                 auth_method: None,
                 env_allowlist: vec![],
                 sessions: ResidentSessions::new(&PROFILE, "Grok"),
-                models: CatalogCache::new(None),
-                commands: CatalogCache::new(None),
+                models: CatalogCache::new(ProviderKind::GrokBuild, None),
+                commands: CatalogCache::new(ProviderKind::GrokBuild, None),
             });
             let store = crate::conversation::ConversationStore::new(root.join("data"))
                 .await

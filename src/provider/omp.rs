@@ -219,30 +219,8 @@ impl OmpDriver {
                 .ok_or_else(|| {
                     AppError::InvalidRequest("invalid omp session/new response".to_owned())
                 })?;
-            let deadline = tokio::time::Instant::now() + COMMAND_DRAIN;
-            loop {
-                let read = tokio::time::timeout_at(deadline, process.read()).await;
-                let Ok(Ok(Some(message))) = read else {
-                    break;
-                };
-                if message.get("method").and_then(Value::as_str) == Some("session/update") {
-                    let update = message.get("params").cloned().unwrap_or(Value::Null);
-                    let is_commands = update
-                        .pointer("/update/sessionUpdate")
-                        .and_then(Value::as_str)
-                        == Some("available_commands_update");
-                    updates.push(update);
-                    if is_commands {
-                        break;
-                    }
-                } else if let Some(request_id) =
-                    message.get("id").filter(|_| message.get("method").is_some())
-                {
-                    process
-                        .send(&json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"client capability is not supported during probe"}}))
-                        .await?;
-                }
-            }
+            super::acp::drain_probe_command_updates(&mut process, COMMAND_DRAIN, &mut updates)
+                .await?;
             Ok((response, updates))
         }
         .await;
@@ -257,7 +235,7 @@ impl OmpDriver {
 
     /// One cached probe per workspace yields both catalogs.
     async fn discovery_snapshot(&self, workspace: &Path) -> Result<DiscoverySnapshot, AppError> {
-        let key = DiscoveryKey::new(&self.binary, workspace).await;
+        let key = DiscoveryKey::new(ProviderKind::Omp, &self.binary, workspace).await;
         self.discovery
             .get_or_fetch(&key, || async {
                 let (mut process, session, updates) = self.session_probe(workspace).await?;
@@ -267,21 +245,7 @@ impl OmpDriver {
                     probe_efforts(&mut process, OMP_RPC, "thinking", &session, &mut models).await;
                 close_probe_session(&mut process, OMP_RPC, &session).await;
                 process.terminate().await;
-                let commands = updates
-                    .iter()
-                    .rev()
-                    .find_map(|update| {
-                        update
-                            .pointer("/update/availableCommands")
-                            .filter(|commands| commands.is_array())
-                            .cloned()
-                    })
-                    .map(|commands| {
-                        super::grok::parse_commands(
-                            &json!({ "_meta": { "availableCommands": commands } }),
-                        )
-                    })
-                    .unwrap_or_default();
+                let commands = super::acp::parse_probe_commands(&updates);
                 let snapshot = DiscoverySnapshot {
                     models,
                     commands,

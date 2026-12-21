@@ -100,14 +100,29 @@ impl AgentProviderStore {
         agent: ProviderKind,
         profile: AgentProviderProfile,
     ) -> Result<(), AppError> {
+        self.upsert_many(agent, vec![profile]).await
+    }
+
+    /// Upserts a batch of profiles for `agent` in one atomic disk write,
+    /// leaving in-memory state unchanged if persistence fails.
+    pub async fn upsert_many(
+        &self,
+        agent: ProviderKind,
+        profiles: Vec<AgentProviderProfile>,
+    ) -> Result<(), AppError> {
+        if profiles.is_empty() {
+            return Ok(());
+        }
         let mut snapshot = self.inner.write().await;
-        let bucket = snapshot
-            .agents
-            .entry(agent.as_str().to_owned())
-            .or_default();
-        bucket.providers.insert(profile.id.clone(), profile);
-        snapshot.updated_at = now_millis();
-        write_snapshot(&self.path, &snapshot).await
+        let mut next = snapshot.clone();
+        let bucket = next.agents.entry(agent.as_str().to_owned()).or_default();
+        for profile in profiles {
+            bucket.providers.insert(profile.id.clone(), profile);
+        }
+        next.updated_at = now_millis();
+        write_snapshot(&self.path, &next).await?;
+        *snapshot = next;
+        Ok(())
     }
 
     /// Rewrites only `settings_config` of an existing profile, preserving the
@@ -119,13 +134,14 @@ impl AgentProviderStore {
         settings_config: Value,
     ) -> Result<bool, AppError> {
         let mut snapshot = self.inner.write().await;
-        let Some(bucket) = snapshot.agents.get_mut(agent.as_str()) else {
+        let Some(existing) = snapshot
+            .agents
+            .get(agent.as_str())
+            .and_then(|bucket| bucket.providers.get(id))
+        else {
             return Ok(false);
         };
-        let Some(profile) = bucket.providers.get_mut(id) else {
-            return Ok(false);
-        };
-        if profile.settings_config == settings_config {
+        if existing.settings_config == settings_config {
             return Ok(true);
         }
         if serialized_len(&settings_config)? > MAX_PROVIDER_SETTINGS_BYTES {
@@ -135,10 +151,17 @@ impl AgentProviderStore {
                 MAX_PROVIDER_SETTINGS_BYTES
             )));
         }
+        let mut next = snapshot.clone();
+        let profile = next
+            .agents
+            .get_mut(agent.as_str())
+            .and_then(|bucket| bucket.providers.get_mut(id))
+            .expect("profile checked above");
         profile.settings_config = settings_config;
         profile.updated_at = now_millis();
-        snapshot.updated_at = now_millis();
-        write_snapshot(&self.path, &snapshot).await?;
+        next.updated_at = now_millis();
+        write_snapshot(&self.path, &next).await?;
+        *snapshot = next;
         Ok(true)
     }
 
@@ -148,17 +171,25 @@ impl AgentProviderStore {
         id: &str,
     ) -> Result<Option<AgentProviderProfile>, AppError> {
         let mut snapshot = self.inner.write().await;
-        let Some(bucket) = snapshot.agents.get_mut(agent.as_str()) else {
+        let exists = snapshot
+            .agents
+            .get(agent.as_str())
+            .is_some_and(|bucket| bucket.providers.contains_key(id));
+        if !exists {
             return Ok(None);
-        };
-        let removed = bucket.providers.remove(id);
-        if removed.is_some() {
-            if bucket.current_provider_id.as_deref() == Some(id) {
-                bucket.current_provider_id = None;
-            }
-            snapshot.updated_at = now_millis();
-            write_snapshot(&self.path, &snapshot).await?;
         }
+        let mut next = snapshot.clone();
+        let bucket = next
+            .agents
+            .get_mut(agent.as_str())
+            .expect("bucket checked above");
+        let removed = bucket.providers.remove(id);
+        if bucket.current_provider_id.as_deref() == Some(id) {
+            bucket.current_provider_id = None;
+        }
+        next.updated_at = now_millis();
+        write_snapshot(&self.path, &next).await?;
+        *snapshot = next;
         Ok(removed)
     }
 
@@ -168,16 +199,24 @@ impl AgentProviderStore {
         id: Option<String>,
     ) -> Result<(), AppError> {
         let mut snapshot = self.inner.write().await;
-        let bucket = snapshot
+        if snapshot
             .agents
-            .entry(agent.as_str().to_owned())
-            .or_default();
+            .get(agent.as_str())
+            .map(|bucket| &bucket.current_provider_id)
+            == Some(&id)
+        {
+            return Ok(());
+        }
+        let mut next = snapshot.clone();
+        let bucket = next.agents.entry(agent.as_str().to_owned()).or_default();
         if bucket.current_provider_id == id {
             return Ok(());
         }
         bucket.current_provider_id = id;
-        snapshot.updated_at = now_millis();
-        write_snapshot(&self.path, &snapshot).await
+        next.updated_at = now_millis();
+        write_snapshot(&self.path, &next).await?;
+        *snapshot = next;
+        Ok(())
     }
 }
 

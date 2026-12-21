@@ -68,32 +68,85 @@ pub const SUPPORTED_AGENTS: [ProviderKind; 7] = [
 /// carries this value keeps the previously stored secret.
 pub const MASKED_SECRET: &str = "__TODEX_MASKED__";
 
-/// Bumped whenever TodeX rewrites an agent's native config, so cached
-/// provider discovery (model catalogs, CLI inspection) keyed on it refreshes
-/// after an account or endpoint switch.
+/// Per-provider plus shared config revisions: editing one agent's native
+/// config only invalidates discovery caches and idle resident processes for
+/// that `ProviderKind`, while a shared revision bump still invalidates all.
+struct ConfigRevisions {
+    shared: AtomicU64,
+    per_provider: [AtomicU64; ProviderKind::ALL.len()],
+}
+
+impl ConfigRevisions {
+    const fn new() -> Self {
+        Self {
+            shared: AtomicU64::new(0),
+            per_provider: [const { AtomicU64::new(0) }; ProviderKind::ALL.len()],
+        }
+    }
+
+    fn slot(agent: ProviderKind) -> usize {
+        match agent {
+            ProviderKind::Acp => 0,
+            ProviderKind::Codex => 1,
+            ProviderKind::Pi => 2,
+            ProviderKind::ClaudeCode => 3,
+            ProviderKind::GrokBuild => 4,
+            ProviderKind::Devin => 5,
+            ProviderKind::Opencode => 6,
+            ProviderKind::Antigravity => 7,
+            ProviderKind::DeepseekHarness => 8,
+            ProviderKind::Omp => 9,
+        }
+    }
+
+    fn read(&self, agent: ProviderKind) -> (u64, u64) {
+        (
+            self.shared.load(Ordering::Acquire),
+            self.per_provider[Self::slot(agent)].load(Ordering::Acquire),
+        )
+    }
+
+    fn bump_provider(&self, agent: ProviderKind) {
+        self.per_provider[Self::slot(agent)].fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn bump_shared(&self) {
+        self.shared.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(not(test))]
-static CONFIG_REVISION: AtomicU64 = AtomicU64::new(0);
+static CONFIG_REVISIONS: ConfigRevisions = ConfigRevisions::new();
 // Per test thread, so tests writing provider configs in parallel do not
 // invalidate each other's discovery caches.
 #[cfg(test)]
 thread_local! {
-    static CONFIG_REVISION: AtomicU64 = const { AtomicU64::new(0) };
+    static CONFIG_REVISIONS: ConfigRevisions = const { ConfigRevisions::new() };
 }
 
-fn with_config_revision<R>(read: impl FnOnce(&AtomicU64) -> R) -> R {
+fn with_config_revisions<R>(read: impl FnOnce(&ConfigRevisions) -> R) -> R {
     #[cfg(not(test))]
-    return read(&CONFIG_REVISION);
+    return read(&CONFIG_REVISIONS);
     #[cfg(test)]
-    return CONFIG_REVISION.with(read);
+    return CONFIG_REVISIONS.with(read);
 }
 
-/// The current managed-config revision.
-pub(crate) fn config_revision() -> u64 {
-    with_config_revision(|revision| revision.load(Ordering::Acquire))
+/// The current `(shared, provider)` managed-config revision for `agent`.
+pub(crate) fn config_revision_for(agent: ProviderKind) -> (u64, u64) {
+    with_config_revisions(|revisions| revisions.read(agent))
 }
 
-pub(crate) fn bump_config_revision() {
-    with_config_revision(|revision| revision.fetch_add(1, Ordering::AcqRel));
+/// Bumps only `agent`'s config revision so unrelated providers keep their
+/// cached discovery snapshots and idle resident processes.
+pub(crate) fn bump_config_revision_for(agent: ProviderKind) {
+    with_config_revisions(|revisions| revisions.bump_provider(agent));
+}
+
+/// Bumps the shared config revision, invalidating every provider.
+#[cfg(test)]
+pub(crate) fn bump_shared_config_revision() {
+    with_config_revisions(ConfigRevisions::bump_shared);
 }
 
 /// Read one env value from the live Claude `settings.json`, so model
@@ -613,7 +666,7 @@ impl AgentProviderService {
             if bucket.current_provider_id.as_deref() == Some(id)
                 && exclusive(agent)?.release_live(&dirs, &known_settings(&bucket))?
             {
-                bump_config_revision();
+                bump_config_revision_for(agent);
             }
         }
         self.store.remove(agent, id).await.map(|_| ())
@@ -881,6 +934,8 @@ impl AgentProviderService {
                 )));
             }
         }
+        let _guard = self.lock_for(agent).lock().await;
+        let dirs = self.dirs();
         let bucket = self.bucket(agent).await;
         let added = ids
             .iter()
@@ -892,20 +947,61 @@ impl AgentProviderService {
                 agent.as_str()
             )));
         }
+
+        let now = now_millis();
+        let mut profiles = Vec::with_capacity(transfer.providers.len());
+        let mut live_changed = false;
+        let additive_mode = is_additive(agent);
+        let current_id = bucket.current_provider_id.clone();
+
         for item in transfer.providers {
-            let input = AgentProviderInput {
-                name: item.name,
-                settings_config: item.settings_config,
-                website_url: item.website_url,
-                category: item.category,
+            let existing = bucket.providers.get(&item.id);
+            let mut settings_config = item.settings_config;
+            if !additive_mode && current_id.as_deref() == Some(item.id.as_str()) {
+                if let Some(stored) = existing {
+                    carry_live_auth(&dirs, agent, &mut settings_config, &stored.settings_config)?;
+                }
+            }
+            let profile = AgentProviderProfile {
+                id: item.id,
+                name: item.name.trim().to_owned(),
+                settings_config,
+                website_url: optional_trimmed(item.website_url),
+                category: optional_trimmed(item.category),
                 notes: item.notes,
-                icon: item.icon,
-                icon_color: item.icon_color,
+                icon: optional_trimmed(item.icon),
+                icon_color: optional_trimmed(item.icon_color),
                 sort_index: item.sort_index,
+                created_at: existing.map(|p| p.created_at).unwrap_or(now),
+                updated_at: now,
             };
-            self.upsert(agent, &item.id, input).await?;
+            if additive_mode {
+                additive(agent)?.upsert_provider(&dirs, &profile.id, &profile.settings_config)?;
+                live_changed = true;
+            }
+            profiles.push(profile);
         }
-        self.agent_block(&self.dirs(), agent, &self.bucket(agent).await)
+
+        if !additive_mode {
+            if let Some(current_id) = current_id.as_deref() {
+                if let Some(current_profile) = profiles.iter().find(|p| p.id == current_id) {
+                    let known = known_settings(&bucket);
+                    exclusive(agent)?.project(
+                        &dirs,
+                        &current_profile.settings_config,
+                        false,
+                        &known,
+                    )?;
+                    live_changed = true;
+                }
+            }
+        }
+        if live_changed {
+            bump_config_revision_for(agent);
+        }
+
+        self.store.upsert_many(agent, profiles).await?;
+        self.agent_block(&dirs, agent, &self.bucket(agent).await)
     }
 
     /// Fetch the model catalog through the stored credentials (server-side).
@@ -1111,7 +1207,7 @@ fn project_live(
     known: &[&Value],
 ) -> Result<(), AppError> {
     exclusive(agent)?.project(dirs, settings, remove_auth, known)?;
-    bump_config_revision();
+    bump_config_revision_for(agent);
     Ok(())
 }
 
@@ -1135,13 +1231,13 @@ fn additive_upsert(
     node: &Value,
 ) -> Result<(), AppError> {
     additive(agent)?.upsert_provider(dirs, id, node)?;
-    bump_config_revision();
+    bump_config_revision_for(agent);
     Ok(())
 }
 
 fn additive_remove(dirs: &AgentDirs, agent: ProviderKind, id: &str) -> Result<(), AppError> {
     additive(agent)?.remove_provider(dirs, id)?;
-    bump_config_revision();
+    bump_config_revision_for(agent);
     Ok(())
 }
 
@@ -1152,7 +1248,7 @@ fn additive_set_default(
     model_id: &str,
 ) -> Result<(), AppError> {
     additive(agent)?.set_default(dirs, id, model_id)?;
-    bump_config_revision();
+    bump_config_revision_for(agent);
     Ok(())
 }
 

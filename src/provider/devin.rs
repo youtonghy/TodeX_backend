@@ -305,30 +305,8 @@ impl DevinDriver {
                     AppError::InvalidRequest("invalid Devin session/new response".to_owned())
                 })?;
             // Command and config announcements trail the session/new response.
-            let deadline = tokio::time::Instant::now() + COMMAND_DRAIN;
-            loop {
-                let read = tokio::time::timeout_at(deadline, process.read()).await;
-                let Ok(Ok(Some(message))) = read else {
-                    break;
-                };
-                if message.get("method").and_then(Value::as_str) == Some("session/update") {
-                    let update = message.get("params").cloned().unwrap_or(Value::Null);
-                    let is_commands = update
-                        .pointer("/update/sessionUpdate")
-                        .and_then(Value::as_str)
-                        == Some("available_commands_update");
-                    updates.push(update);
-                    if is_commands {
-                        break;
-                    }
-                } else if let Some(request_id) =
-                    message.get("id").filter(|_| message.get("method").is_some())
-                {
-                    process
-                        .send(&json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"client capability is not supported during probe"}}))
-                        .await?;
-                }
-            }
+            super::acp::drain_probe_command_updates(&mut process, COMMAND_DRAIN, &mut updates)
+                .await?;
             Ok((response, updates))
         }
         .await;
@@ -345,7 +323,7 @@ impl DevinDriver {
     /// catalog; reuse it briefly so independent client queries share a single
     /// spawn (and a single interactive authentication when no key is set).
     async fn discovery_snapshot(&self, workspace: &Path) -> Result<DiscoverySnapshot, AppError> {
-        let key = DiscoveryKey::new(&self.binary, workspace).await;
+        let key = DiscoveryKey::new(ProviderKind::Devin, &self.binary, workspace).await;
         self.discovery
             .get_or_fetch(&key, || async {
                 let (mut process, session, updates) = self.session_probe(workspace).await?;
@@ -363,7 +341,7 @@ impl DevinDriver {
                 process.terminate().await;
                 let snapshot = DiscoverySnapshot {
                     models,
-                    commands: parse_devin_commands(&updates),
+                    commands: super::acp::parse_probe_commands(&updates),
                     complete,
                 };
                 let ttl = snapshot.ttl(DISCOVERY_TTL);
@@ -926,22 +904,6 @@ fn cli_credentials_key(path: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_devin_commands(updates: &[Value]) -> Vec<ProviderCommandDescriptor> {
-    updates
-        .iter()
-        .rev()
-        .find_map(|update| {
-            update
-                .pointer("/update/availableCommands")
-                .filter(|commands| commands.is_array())
-                .cloned()
-        })
-        .map(|commands| {
-            super::grok::parse_commands(&json!({ "_meta": { "availableCommands": commands } }))
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,7 +1120,7 @@ mod tests {
             complete: false,
         };
         driver.discovery.insert(
-            &DiscoveryKey::new(&driver.binary, &workspace).await,
+            &DiscoveryKey::new(ProviderKind::Devin, &driver.binary, &workspace).await,
             snapshot,
             DISCOVERY_TTL,
         );
@@ -1268,7 +1230,7 @@ mod tests {
         }
         assert!(driver
             .discovery
-            .is_fresh(&DiscoveryKey::new(&driver.binary, &root).await));
+            .is_fresh(&DiscoveryKey::new(ProviderKind::Devin, &driver.binary, &root).await));
 
         assert_eq!(
             fixture_calls(&root, "session/new").len(),

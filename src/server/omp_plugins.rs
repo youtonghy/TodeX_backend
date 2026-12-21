@@ -290,7 +290,7 @@ async fn set_state(
         ));
     };
     let result = run(&state, &["plugin", verb, &name, "--json"], TOGGLE_TIMEOUT).await;
-    crate::agent_providers::bump_config_revision();
+    crate::agent_providers::bump_config_revision_for(crate::conversation::ProviderKind::Omp);
     audit(
         &state,
         &auth,
@@ -397,7 +397,7 @@ async fn start_operation(
         let decision = if result.is_ok() { "success" } else { "failure" };
         let reason = result.is_err().then_some("OMP_PLUGIN_OPERATION_FAILED");
         finish(&started.id, result);
-        crate::agent_providers::bump_config_revision();
+        crate::agent_providers::bump_config_revision_for(crate::conversation::ProviderKind::Omp);
         audit(
             &background,
             &auth,

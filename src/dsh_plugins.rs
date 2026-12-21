@@ -439,7 +439,9 @@ pub(crate) fn set_bundle_selected(
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(manifest))?;
         bytes.push(b'\n');
         crate::secure_fs::replace_keeping_mode(&manifest_path, &bytes)?;
-        crate::agent_providers::bump_config_revision();
+        crate::agent_providers::bump_config_revision_for(
+            crate::conversation::ProviderKind::DeepseekHarness,
+        );
         Ok(())
     })
 }

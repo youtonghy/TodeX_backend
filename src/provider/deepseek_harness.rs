@@ -222,7 +222,7 @@ impl DeepseekHarnessDriver {
         &self,
         workspace: &Path,
     ) -> Result<(DiscoverySnapshot, bool), AppError> {
-        let key = DiscoveryKey::new(&self.binary, workspace).await;
+        let key = DiscoveryKey::new(ProviderKind::DeepseekHarness, &self.binary, workspace).await;
         self.discovery
             .get_or_fetch(&key, || async {
                 let mut process = JsonLineProcess::spawn(&self.command_spec(workspace)?).await?;
@@ -1007,10 +1007,16 @@ mod tests {
         fixture.run("turn-1", "hello", None, None, None).await;
         fixture.run("turn-2", "again", None, None, None).await;
         assert_eq!(fixture.count("initialize"), 1);
+        // Unrelated provider edits do not restart dsh's resident process.
+        crate::agent_providers::bump_config_revision_for(ProviderKind::Pi);
+        fixture
+            .run("turn-unrelated", "still warm", None, None, None)
+            .await;
+        assert_eq!(fixture.count("initialize"), 1);
         // TodeX rewrote dsh's config (an account, plugin or MCP edit): dsh
         // reads it only at startup, so the next turn runs on a new process
         // that resumes the same session.
-        crate::agent_providers::bump_config_revision();
+        crate::agent_providers::bump_config_revision_for(ProviderKind::DeepseekHarness);
         fixture.run("turn-3", "after edit", None, None, None).await;
         assert_eq!(fixture.count("initialize"), 2);
         assert_eq!(fixture.count("session/new"), 1);
