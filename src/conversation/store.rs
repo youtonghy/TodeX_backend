@@ -467,15 +467,73 @@ fn valid_frame_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
-async fn read_copied_frame(directory: &Path, id: &str) -> Result<Option<Value>, AppError> {
-    if !valid_frame_id(id) {
-        return Ok(None);
+/// Per-page loader for a fork's copied sealed frames (`frames/<id>.json`).
+/// Tracks whether the conversation even has a `frames/` directory so regular
+/// conversations stay on the fast path, and caches missing ids per page so
+/// repeated references do not re-stat disk.
+struct CopiedFrameLoader {
+    frames_dir: PathBuf,
+    enabled: bool,
+    detail: ReplayDetail,
+    missing: HashSet<String>,
+}
+
+impl CopiedFrameLoader {
+    fn new(directory: &Path, enabled: bool, detail: ReplayDetail) -> Self {
+        Self {
+            frames_dir: directory.join(COPIED_FRAMES_DIR),
+            enabled,
+            detail,
+            missing: HashSet::new(),
+        }
     }
-    let path = directory.join(COPIED_FRAMES_DIR).join(format!("{id}.json"));
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+
+    /// Resolves the copied frame an event's `$enc.fr` refers to, if any, when
+    /// it is not already present in `frames`. Returns `(id, wire_value, bytes)`
+    /// so callers can charge its byte size to the page budget before admitting
+    /// the event.
+    fn resolve(
+        &mut self,
+        event: &ConversationEvent,
+        frames: &serde_json::Map<String, Value>,
+    ) -> Result<Option<(String, Value, u64)>, AppError> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let Some(reference) = encrypted_content(&event.payload)
+            .and_then(|encrypted| encrypted.get("fr"))
+            .and_then(Value::as_object)
+        else {
+            return Ok(None);
+        };
+        let keys = match self.detail {
+            ReplayDetail::Summary => ["s", "f"],
+            ReplayDetail::Full => ["f", "s"],
+        };
+        for id in keys.iter().filter_map(|key| reference.get(*key)?.as_str()) {
+            if frames.contains_key(id) {
+                return Ok(None);
+            }
+            if self.missing.contains(id) {
+                continue;
+            }
+            if !valid_frame_id(id) {
+                self.missing.insert(id.to_owned());
+                continue;
+            }
+            let path = self.frames_dir.join(format!("{id}.json"));
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let wire: Value = serde_json::from_slice(&bytes)?;
+                    return Ok(Some((id.to_owned(), wire, bytes.len() as u64)));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.missing.insert(id.to_owned());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -2964,6 +3022,10 @@ impl ConversationStore {
         if backward {
             slices.reverse();
         }
+        let has_copied_frames = tokio::fs::metadata(directory.join(COPIED_FRAMES_DIR))
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        let mut copied_frames = CopiedFrameLoader::new(directory, has_copied_frames, detail);
         let mut budget = PageBudget::new(MAX_REPLAY_PAGE_BYTES);
         let mut chunks: Vec<Vec<ConversationEvent>> = Vec::new();
         let mut read = 0usize;
@@ -2982,6 +3044,8 @@ impl ConversationStore {
                         &offsets,
                         backward,
                         &mut budget,
+                        &mut page.frames,
+                        &mut copied_frames,
                     )
                     .await
                     .map_err(PageError::Plain)?,
@@ -2990,7 +3054,6 @@ impl ConversationStore {
                     first,
                     last,
                 } => {
-                    let number = segment.number;
                     self.read_sealed_slice(
                         conversation_id,
                         directory,
@@ -3003,9 +3066,9 @@ impl ConversationStore {
                         },
                         &mut budget,
                         &mut page.frames,
+                        &mut copied_frames,
                     )
-                    .await
-                    .map_err(|error| PageError::Sealed(number, error))?
+                    .await?
                 }
             };
             read += events.len();
@@ -3018,11 +3081,6 @@ impl ConversationStore {
             chunks.reverse();
         }
         page.events = chunks.into_iter().flatten().collect();
-        // Forked copies of sealed records refer to frames the fork keeps
-        // beside its journal.
-        self.attach_copied_frames(directory, &page.events, detail, &mut page.frames)
-            .await
-            .map_err(PageError::Plain)?;
         if backward {
             page.from = to - read;
             page.to = to;
@@ -3032,44 +3090,12 @@ impl ConversationStore {
         Ok(page)
     }
 
-    /// Adds the frames of event-level `$enc.fr` references (a fork's copies
-    /// of sealed records, see [`Self::create_from_journal`]) from the
-    /// conversation's `frames/` directory: under `detail` the matching frame
-    /// when present, else the other.
-    async fn attach_copied_frames(
-        &self,
-        directory: &Path,
-        events: &[ConversationEvent],
-        detail: ReplayDetail,
-        frames: &mut serde_json::Map<String, Value>,
-    ) -> Result<(), AppError> {
-        for event in events {
-            let Some(reference) = encrypted_content(&event.payload)
-                .and_then(|encrypted| encrypted.get("fr"))
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-            let ids = match detail {
-                ReplayDetail::Summary => ["s", "f"],
-                ReplayDetail::Full => ["f", "s"],
-            };
-            for id in ids.iter().filter_map(|key| reference.get(*key)?.as_str()) {
-                if frames.contains_key(id) {
-                    break;
-                }
-                if let Some(frame) = read_copied_frame(directory, id).await? {
-                    frames.insert(id.to_owned(), frame);
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Read the plaintext records `offsets` (the first holding `first`)
     /// that fit the budget, from the start or (`backward`) the end, as one
     /// contiguous span. Returns the records in order and whether all fit.
+    /// When the conversation carries copied fork frames (`frames/`), each
+    /// referenced frame is resolved and charged once per page under the same
+    /// [`PageBudget`].
     #[allow(clippy::too_many_arguments)]
     async fn read_plain_slice(
         &self,
@@ -3080,43 +3106,106 @@ impl ConversationStore {
         offsets: &[(u64, u64)],
         backward: bool,
         budget: &mut PageBudget,
+        frames: &mut serde_json::Map<String, Value>,
+        copied_frames: &mut CopiedFrameLoader,
     ) -> Result<(Vec<ConversationEvent>, bool), AppError> {
-        let size = |(start, end): &(u64, u64)| end.saturating_sub(*start);
-        let (lo, hi) = if backward {
-            let mut lo = offsets.len();
-            while lo > 0 && budget.admit(size(&offsets[lo - 1])) {
-                lo -= 1;
+        if !copied_frames.enabled {
+            let size = |(start, end): &(u64, u64)| end.saturating_sub(*start);
+            let (lo, hi) = if backward {
+                let mut lo = offsets.len();
+                while lo > 0 && budget.admit(size(&offsets[lo - 1])) {
+                    lo -= 1;
+                }
+                (lo, offsets.len())
+            } else {
+                let mut hi = 0;
+                while hi < offsets.len() && budget.admit(size(&offsets[hi])) {
+                    hi += 1;
+                }
+                (0, hi)
+            };
+            let complete = lo == 0 && hi == offsets.len();
+            if lo == hi {
+                return Ok((Vec::new(), complete));
             }
-            (lo, offsets.len())
-        } else {
-            let mut hi = 0;
-            while hi < offsets.len() && budget.admit(size(&offsets[hi])) {
-                hi += 1;
-            }
-            (0, hi)
-        };
-        let complete = lo == 0 && hi == offsets.len();
-        if lo == hi {
-            return Ok((Vec::new(), complete));
+            // Reading and decoding a page (up to the page budget) is blocking
+            // work; the caller still holds the conversation lock.
+            let path = directory.join(name);
+            let offsets = offsets[lo..hi].to_vec();
+            let id = conversation_id.to_owned();
+            let events = tokio::task::spawn_blocking(move || {
+                read_plain_records(&path, &offsets, &id, first + lo as u64)
+            })
+            .await
+            .map_err(blocking_error)??;
+            return Ok((events, complete));
         }
-        // Reading and decoding a page (up to the page budget) is blocking
-        // work; the caller still holds the conversation lock.
+
+        if offsets.is_empty() {
+            return Ok((Vec::new(), true));
+        }
         let path = directory.join(name);
-        let offsets = offsets[lo..hi].to_vec();
+        let offsets = offsets.to_vec();
         let id = conversation_id.to_owned();
-        let events = tokio::task::spawn_blocking(move || {
-            read_plain_records(&path, &offsets, &id, first + lo as u64)
-        })
-        .await
-        .map_err(blocking_error)??;
+        let mut owned_budget = PageBudget::new(budget.limit);
+        owned_budget.used = budget.used;
+        owned_budget.admitted = budget.admitted;
+        let mut owned_frames = std::mem::take(frames);
+        let mut owned_loader = std::mem::replace(
+            copied_frames,
+            CopiedFrameLoader::new(directory, true, copied_frames.detail),
+        );
+        let (events, complete, owned_budget, owned_frames, owned_loader) =
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read as _, Seek as _};
+                let mut file = std::fs::File::open(&path)?;
+                let mut events = Vec::new();
+                let mut complete = true;
+                let mut buffer = Vec::new();
+                let indices: Box<dyn Iterator<Item = usize>> = if backward {
+                    Box::new((0..offsets.len()).rev())
+                } else {
+                    Box::new(0..offsets.len())
+                };
+                for index in indices {
+                    let (start, end) = offsets[index];
+                    let record_bytes = end.saturating_sub(start);
+                    buffer.resize(record_bytes as usize, 0);
+                    file.seek(std::io::SeekFrom::Start(start))?;
+                    file.read_exact(&mut buffer)?;
+                    let line = trim_ascii(&buffer);
+                    let event = decode_journal_record(line, &id)?;
+                    validate_event(&event, &id, first + index as u64)?;
+                    let resolved = owned_loader.resolve(&event, &owned_frames)?;
+                    let frame_bytes = resolved.as_ref().map_or(0, |(_, _, bytes)| *bytes);
+                    if !owned_budget.admit(record_bytes.saturating_add(frame_bytes)) {
+                        complete = false;
+                        break;
+                    }
+                    if let Some((frame_id, wire, _)) = resolved {
+                        owned_frames.insert(frame_id, wire);
+                    }
+                    events.push(event);
+                }
+                if backward {
+                    events.reverse();
+                }
+                Ok::<_, AppError>((events, complete, owned_budget, owned_frames, owned_loader))
+            })
+            .await
+            .map_err(blocking_error)??;
+        *budget = owned_budget;
+        *frames = owned_frames;
+        *copied_frames = owned_loader;
         Ok((events, complete))
     }
 
     /// Sealed counterpart of [`Self::read_plain_slice`] for sequences
     /// `first..=last` of `segment`; sizes are known only once a record is
     /// decoded, so the budget is applied as records are read. A sealed
-    /// frame counts once per page, when its first record is admitted, and
-    /// is added to `frames`.
+    /// frame (or a fork's copied frame referenced by a passthrough record)
+    /// counts once per page, when its first record is admitted, and is added
+    /// to `frames`.
     async fn read_sealed_slice(
         &self,
         conversation_id: &str,
@@ -3124,7 +3213,8 @@ impl ConversationStore {
         slice: SealedSlice,
         budget: &mut PageBudget,
         frames: &mut serde_json::Map<String, Value>,
-    ) -> Result<(Vec<ConversationEvent>, bool), AppError> {
+        copied_frames: &mut CopiedFrameLoader,
+    ) -> Result<(Vec<ConversationEvent>, bool), PageError> {
         let directory = directory.to_owned();
         let cache = self.frames.clone();
         let id = conversation_id.to_owned();
@@ -3132,7 +3222,13 @@ impl ConversationStore {
         owned_budget.used = budget.used;
         owned_budget.admitted = budget.admitted;
         let mut owned_frames = std::mem::take(frames);
-        let (events, complete, owned_budget, owned_frames) =
+        let enabled = copied_frames.enabled;
+        let detail = copied_frames.detail;
+        let mut owned_loader = std::mem::replace(
+            copied_frames,
+            CopiedFrameLoader::new(&directory, enabled, detail),
+        );
+        let (events, complete, owned_budget, owned_frames, owned_loader) =
             tokio::task::spawn_blocking(move || {
                 let SealedSlice {
                     segment,
@@ -3142,8 +3238,10 @@ impl ConversationStore {
                     detail,
                 } = slice;
                 let number = segment.number;
-                let mut reader = SegmentReader::open(&directory, &segment, &cache, &id)
-                    .map_err(|error| segment_error(&id, number, error))?;
+                let mut reader =
+                    SegmentReader::open(&directory, &segment, &cache, &id).map_err(|error| {
+                        PageError::Sealed(number, segment_error(&id, number, error))
+                    })?;
                 let mut events = Vec::new();
                 let mut complete = true;
                 let sequences: Box<dyn Iterator<Item = u64>> = if backward {
@@ -3154,36 +3252,52 @@ impl ConversationStore {
                 for sequence in sequences {
                     let record = reader
                         .record(sequence, detail == ReplayDetail::Summary)
-                        .map_err(|error| segment_error(&id, number, error))?;
+                        .map_err(|error| {
+                            PageError::Sealed(number, segment_error(&id, number, error))
+                        })?;
                     let new_frame = record
                         .frame
                         .as_ref()
                         .filter(|frame| !owned_frames.contains_key(&frame.id));
-                    let frame_bytes = new_frame.map_or(0, |frame: &FrameRef| {
-                        u64::from(frame.entry.len).div_ceil(3) * 4
-                    });
-                    if !owned_budget.admit(record.bytes + frame_bytes) {
+                    let copied = if record.frame.is_none() {
+                        owned_loader
+                            .resolve(&record.event, &owned_frames)
+                            .map_err(PageError::Plain)?
+                    } else {
+                        None
+                    };
+                    let frame_bytes = new_frame
+                        .map_or(0, |frame: &FrameRef| {
+                            u64::from(frame.entry.len).div_ceil(3) * 4
+                        })
+                        .saturating_add(copied.as_ref().map_or(0, |(_, _, bytes)| *bytes));
+                    if !owned_budget.admit(record.bytes.saturating_add(frame_bytes)) {
                         complete = false;
                         break;
                     }
                     if let Some(frame) = new_frame {
-                        let wire = reader
-                            .wire_frame(&frame.entry)
-                            .map_err(|error| segment_error(&id, number, error))?;
+                        let wire = reader.wire_frame(&frame.entry).map_err(|error| {
+                            PageError::Sealed(number, segment_error(&id, number, error))
+                        })?;
                         owned_frames.insert(frame.id.clone(), wire);
                     }
-                    validate_event(&record.event, &id, sequence)?;
+                    if let Some((frame_id, wire, _)) = copied {
+                        owned_frames.insert(frame_id, wire);
+                    }
+                    validate_event(&record.event, &id, sequence)
+                        .map_err(|error| PageError::Sealed(number, error))?;
                     events.push(record.event);
                 }
                 if backward {
                     events.reverse();
                 }
-                Ok::<_, AppError>((events, complete, owned_budget, owned_frames))
+                Ok::<_, PageError>((events, complete, owned_budget, owned_frames, owned_loader))
             })
             .await
-            .map_err(blocking_error)??;
+            .map_err(|error| PageError::Plain(blocking_error(error)))??;
         *budget = owned_budget;
         *frames = owned_frames;
+        *copied_frames = owned_loader;
         Ok((events, complete))
     }
 

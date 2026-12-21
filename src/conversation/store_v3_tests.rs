@@ -750,3 +750,214 @@ async fn read_position_only_moves_forward_and_keeps_the_list_order() {
     assert!(stored.last_sequence > last);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn copied_fork_frames_obey_page_budget_dedup_fallback_and_first_event_rule() {
+    let root = temp_dir("todex-v3-copied-frame-budget");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let manifest = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let id = manifest.id.clone();
+    let dir = store.directory(&id).unwrap();
+    let frames_dir = dir.join(COPIED_FRAMES_DIR);
+    fs::create_dir_all(&frames_dir).unwrap();
+
+    // 4 distinct 3 MiB copied frames (12 MiB total > 8 MiB page budget), plus
+    // 1 oversized 9 MiB frame to exercise the first-event-always-admitted rule,
+    // plus a summary-missing pair ("missing-s" absent, falls back to "fb-f").
+    let three_mib = "a".repeat(3 * 1024 * 1024);
+    for idx in 1..=4u64 {
+        let frame_id = format!("aaaa0000-{idx:04}");
+        let wire = json!({ "kid": "k1", "stream": 3, "counter": idx, "c": 0, "ct": three_mib });
+        fs::write(
+            frames_dir.join(format!("{frame_id}.json")),
+            serde_json::to_vec(&wire).unwrap(),
+        )
+        .unwrap();
+    }
+    let oversized_id = "bbbb0000-0001";
+    let oversized = json!({
+        "kid": "k1",
+        "stream": 3,
+        "counter": 99,
+        "c": 0,
+        "ct": "b".repeat(MAX_REPLAY_PAGE_BYTES as usize + 512 * 1024),
+    });
+    fs::write(
+        frames_dir.join(format!("{oversized_id}.json")),
+        serde_json::to_vec(&oversized).unwrap(),
+    )
+    .unwrap();
+    let fallback_id = "cccc0000-0001";
+    let fallback =
+        json!({ "kid": "k1", "stream": 3, "counter": 100, "c": 0, "ct": "small-fallback" });
+    fs::write(
+        frames_dir.join(format!("{fallback_id}.json")),
+        serde_json::to_vec(&fallback).unwrap(),
+    )
+    .unwrap();
+
+    // Sequences:
+    // 1, 2: share frame 1 (dedup: counted once per page)
+    // 3: frame 2 (total ~6 MiB <= 8 MiB, fits on page 1)
+    // 4: frame 3 (would push to ~9 MiB > 8 MiB -> starts page 2)
+    // 5: frame 4 (~6 MiB on page 2)
+    // 6: oversized frame (~8.5 MiB -> starts page 3, still admitted by first-event rule)
+    // 7, 8: summary missing "dddd0000-0001", falls back to fallback_id (cached missing + dedup)
+    let make_ref_payload = |s_id: &str, f_id: &str, idx: u64| {
+        json!({
+            "$enc": {
+                "v": 1,
+                "kid": "k1",
+                "c": id,
+                "n": idx,
+                "fr": { "s": s_id, "f": f_id, "i": 0 }
+            }
+        })
+    };
+    let payloads = vec![
+        make_ref_payload("aaaa0000-0001", "aaaa0000-0001", 1),
+        make_ref_payload("aaaa0000-0001", "aaaa0000-0001", 2),
+        make_ref_payload("aaaa0000-0002", "aaaa0000-0002", 3),
+        make_ref_payload("aaaa0000-0003", "aaaa0000-0003", 4),
+        make_ref_payload("aaaa0000-0004", "aaaa0000-0004", 5),
+        make_ref_payload(oversized_id, oversized_id, 6),
+        make_ref_payload("dddd0000-0001", fallback_id, 7),
+        make_ref_payload("dddd0000-0001", fallback_id, 8),
+    ];
+    // Write copied `$enc.fr` records directly (matching what `create_from_journal`
+    // writes into a fork's journal, bypassing `append`'s provider spoofing guard).
+    let mut journal_bytes = Vec::new();
+    for (idx, payload) in payloads.into_iter().enumerate() {
+        let event = ConversationEvent::new(&id, (idx + 1) as u64, "message.created", payload);
+        journal_bytes.extend_from_slice(&encode_record(&event).unwrap());
+        journal_bytes.push(b'\n');
+    }
+    fs::write(dir.join(EVENTS_FILE), &journal_bytes).unwrap();
+    let mut updated_manifest = manifest;
+    updated_manifest.last_sequence = 8;
+    fs::write(
+        dir.join(MANIFEST_FILE),
+        serde_json::to_vec(&updated_manifest).unwrap(),
+    )
+    .unwrap();
+    drop(store);
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+
+    let verify_paging = |store: ConversationStore, id: String| async move {
+        // Forward paging (Full)
+        let mut after = 0u64;
+        let mut forward_seqs = Vec::new();
+        let mut page_count = 0usize;
+        loop {
+            let page = store
+                .replay_detail(&id, after, 100, ReplayDetail::Full)
+                .await
+                .unwrap();
+            assert!(!page.events.is_empty());
+            page_count += 1;
+            let bytes = serde_json::to_vec(&page).unwrap().len() as u64;
+            if page.events.len() > 1 {
+                assert!(
+                    bytes <= MAX_REPLAY_PAGE_BYTES + 64 * 1024,
+                    "multi-event forward page exceeded budget: {bytes} bytes (seqs {:?})",
+                    page.events.iter().map(|e| e.sequence).collect::<Vec<_>>()
+                );
+            }
+            forward_seqs.extend(page.events.iter().map(|e| e.sequence));
+            after = page.next_sequence;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(forward_seqs, (1..=8).collect::<Vec<_>>());
+        assert!(
+            page_count >= 3,
+            "expected budget split, got {page_count} pages"
+        );
+
+        // Deduplication check: events 1, 2 (shared 3 MiB frame) and 3 (3 MiB frame) fit in page 1.
+        let p1 = store
+            .replay_detail(&id, 0, 100, ReplayDetail::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            p1.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(p1.frames.len(), 2);
+
+        // Oversized single event (seq 6) is still admitted alone.
+        let p_over = store
+            .replay_detail(&id, 5, 100, ReplayDetail::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            p_over.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![6]
+        );
+        assert!(p_over.frames.contains_key(oversized_id));
+
+        // Summary fallback check for seqs 7 & 8: missing "dddd0000-0001" falls back to fallback_id.
+        let p_sum = store
+            .replay_detail(&id, 6, 100, ReplayDetail::Summary)
+            .await
+            .unwrap();
+        assert_eq!(
+            p_sum.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![7, 8]
+        );
+        assert!(p_sum.frames.contains_key(fallback_id));
+        assert!(!p_sum.frames.contains_key("dddd0000-0001"));
+
+        // Backward paging (Full) must cover all 8 sequences with no gaps or duplicates.
+        let mut before = u64::MAX;
+        let mut backward_pages = Vec::new();
+        loop {
+            let page = store
+                .replay_before_detail(&id, before, 100, ReplayDetail::Full)
+                .await
+                .unwrap();
+            assert!(!page.events.is_empty());
+            let bytes = serde_json::to_vec(&page).unwrap().len() as u64;
+            if page.events.len() > 1 {
+                assert!(
+                    bytes <= MAX_REPLAY_PAGE_BYTES + 64 * 1024,
+                    "multi-event backward page exceeded budget: {bytes} bytes"
+                );
+            }
+            backward_pages.push(page.events.iter().map(|e| e.sequence).collect::<Vec<_>>());
+            if !page.has_more {
+                break;
+            }
+            before = page.from_sequence;
+        }
+        backward_pages.reverse();
+        let backward_seqs: Vec<u64> = backward_pages.into_iter().flatten().collect();
+        assert_eq!(backward_seqs, (1..=8).collect::<Vec<_>>());
+    };
+
+    // 1. Verify while records live in plaintext journal (PartSlice::Plain).
+    verify_paging(store.clone(), id.clone()).await;
+
+    // 2. Rotate & seal into a `.seg` (FrameGroup::Passthrough in PartSlice::Sealed) and re-verify.
+    {
+        let _guard = store.lock(&id).await;
+        let files = store.files_locked(&id, &dir).await.unwrap();
+        store
+            .rotate_active_locked(&id, &dir, files, true)
+            .await
+            .unwrap();
+    }
+    assert!(seal_all(&store, &id).await > 0);
+    verify_paging(store.clone(), id.clone()).await;
+
+    let _ = fs::remove_dir_all(root);
+}
