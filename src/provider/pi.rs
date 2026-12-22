@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,12 +19,13 @@ use super::profile::{
     SkillInjection, UserConfigFile,
 };
 use super::types::{
-    DriverContext, DriverEventSink, DriverPrompt, DriverTurnResult, ImageInputMode, LostWork,
-    PendingProviderControl, PermissionConfigCapabilities, PermissionOutcome,
+    AfterPlan, DriverContext, DriverEventSink, DriverPrompt, DriverTurnResult, ImageInputMode,
+    LostWork, PendingProviderControl, PermissionConfigCapabilities, PermissionOutcome,
     ProviderCommandDescriptor, ProviderControl, ProviderDescriptor, ProviderDriver,
-    ProviderPrewarm, ProviderSessionCommands, ProviderWork, ProviderWorkHandle,
+    ProviderPrewarm, ProviderSessionCommands, ProviderWork, ProviderWorkHandle, TurnModeHandle,
 };
 
+mod plan_mode;
 mod subagents;
 
 const MAX_PI_SESSIONS: usize = PROFILE.process_model.max_sessions().unwrap();
@@ -77,7 +78,12 @@ const PI_TOOL_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const PROFILE: ProviderProfile = ProviderProfile {
     kind: ProviderKind::Pi,
     display_name: "Pi",
-    permission_config: PermissionConfigCapabilities::unsupported(&["full-access"]),
+    permission_config: PermissionConfigCapabilities {
+        // TodeX's own extension keeps Pi read-only while it plans.
+        supports_plan: true,
+        description: "Pi runs its tools without approvals or a sandbox. Plan mode blocks tools that are not known to be read-only until the plan is approved.",
+        ..PermissionConfigCapabilities::unsupported(&["full-access"])
+    },
     native_fork: true,
     native_compact: true,
     native_resume: true,
@@ -117,6 +123,8 @@ pub(super) const PROFILE: ProviderProfile = ProviderProfile {
 
 pub struct PiDriver {
     binary: String,
+    /// TodeX's plan extension, loaded into every runtime (see [`plan_mode`]).
+    plan_extension: PathBuf,
     sessions: Arc<Mutex<HashMap<String, PiSessionHandle>>>,
     /// Conversations whose process is being spawned. Reserved under the
     /// sessions lock, so the spawn itself runs without holding it.
@@ -309,6 +317,12 @@ impl PiDriver {
             native_session_id,
             "--approve".to_owned(),
         ];
+        // Always loaded, so a resident process enters and leaves Plan mode
+        // without a restart.
+        plan_mode::write_extension(&self.plan_extension)?;
+        spec.args.push("-e".to_owned());
+        spec.args
+            .push(self.plan_extension.to_string_lossy().into_owned());
         if ephemeral {
             spec.private = true;
             spec.args.push("--no-session".to_owned());
@@ -411,9 +425,10 @@ impl PiDriver {
         Ok(handle)
     }
 
-    pub fn new(config: &AgentConfig) -> Self {
+    pub fn new(config: &AgentConfig, data_dir: &Path) -> Self {
         Self {
             binary: config.pi_bin.clone(),
+            plan_extension: plan_mode::extension_path(data_dir),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             starting: std::sync::Mutex::new(HashMap::new()),
             idle_timeout: config.provider_keepalive(),
@@ -1030,7 +1045,7 @@ async fn pi_commands(response: &Value) -> Result<Vec<ProviderCommandDescriptor>,
             .get("name")
             .and_then(Value::as_str)
             .map(|name| name.trim().trim_start_matches('/'))
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && *name != plan_mode::COMMAND)
         else {
             continue;
         };
@@ -1365,6 +1380,12 @@ async fn pi_session_worker(
                 result = run_pi_turn(&mut rpc, turn.context, turn.prompt, &sink, &mut controls, &mut requests, &mut queue, adopt) => result,
                 _ = shutdown.changed() => Err(AppError::TurnCancelled),
             };
+            // Runs Pi starts later belong to the implementation, not the plan.
+            if let (Some(after_plan), Some((_, settings))) =
+                (rpc.plan_exit.take(), provider_work.as_mut())
+            {
+                plan_mode::leave_plan(settings, after_plan.as_ref());
+            }
             // Text and tool progress streamed right before a cancel or failure
             // still belong to this turn.
             if let Err(error) = rpc.flush_streamed().await {
@@ -1792,6 +1813,13 @@ async fn run_pi_turn(
         .native_session_id
         .clone()
         .unwrap_or_else(|| context.manifest.id.clone());
+    let mode = context.handles.mode.clone();
+    if let Some(after_plan) = &prompt.after_plan {
+        validate_pi_config(
+            Some(&after_plan.model),
+            after_plan.reasoning_effort.as_deref(),
+        )?;
+    }
     if adopt {
         // Everything the adopted run says from here on is this turn's.
         rpc.activate_turn();
@@ -1836,6 +1864,12 @@ async fn run_pi_turn(
         state = rpc.wait_response("configured-state").await?;
         rpc.reusable = true;
     }
+    // An adopted run keeps the gate it started under.
+    if !adopt {
+        rpc.reusable = false;
+        plan_mode::set_gate(rpc, prompt.work_mode.as_deref() == Some("plan")).await?;
+        rpc.reusable = true;
+    }
     sink.emit("turn.configuration", pi_configuration(&state, &prompt))
         .await?;
     // Clients drop the plan when a turn starts; unfinished tasks carry over.
@@ -1854,6 +1888,7 @@ async fn run_pi_turn(
         return read_pi_turn(
             rpc,
             &prompt,
+            mode.as_ref(),
             sink,
             controls,
             requests,
@@ -1928,6 +1963,7 @@ async fn run_pi_turn(
     read_pi_turn(
         rpc,
         &prompt,
+        mode.as_ref(),
         sink,
         controls,
         requests,
@@ -1944,6 +1980,7 @@ async fn run_pi_turn(
 async fn read_pi_turn(
     rpc: &mut PiRpc<'_>,
     prompt: &DriverPrompt,
+    mode: Option<&TurnModeHandle>,
     sink: &DriverEventSink,
     controls: &mut mpsc::Receiver<PendingProviderControl>,
     requests: &mut mpsc::Receiver<PiSessionRequest>,
@@ -1951,6 +1988,13 @@ async fn read_pi_turn(
     mut provider_state: crate::conversation::ProviderState,
     handled: Option<Value>,
 ) -> Result<DriverTurnResult, AppError> {
+    // The settings in force: an approved plan moves them on to implementing.
+    let mut settings = DriverPrompt {
+        text: String::new(),
+        content: Vec::new(),
+        skills: Vec::new(),
+        ..prompt.clone()
+    };
     let mut stop_reason = "completed".to_owned();
     let mut terminal_error = None;
     let mut extension_error = None;
@@ -1960,7 +2004,7 @@ async fn read_pi_turn(
     loop {
         if let Some(accepted_state) = handled.as_ref().filter(|_| rpc.events.is_empty()) {
             rpc.close_dialogs().await;
-            save_pi_state(sink, &mut provider_state, accepted_state, prompt).await?;
+            save_pi_state(sink, &mut provider_state, accepted_state, &settings).await?;
             rpc.reusable = true;
             return pi_turn_result(
                 provider_state.native_session_id.clone(),
@@ -1982,7 +2026,7 @@ async fn read_pi_turn(
                     if control.expected_turn_id != prompt.turn_id || control.respond_to.is_closed() || rpc.events.iter().any(|event| event.get("type").and_then(Value::as_str) == Some("agent_settled")) {
                         let _ = control.respond_to.send(Err(AppError::Conflict("Pi live control targets a stale turn".to_owned())));
                     } else {
-                        let result = pi_control(rpc, prompt, sink, queue, &control.request_id, control.control).await;
+                        let result = pi_control(rpc, &settings, sink, queue, &control.request_id, control.control).await;
                         let uncertain = matches!(&result, Err(AppError::ProviderUnavailable(_) | AppError::Io(_) | AppError::StreamClosed | AppError::Anyhow(_)));
                         let _ = control.respond_to.send(result);
                         if uncertain { return Err(AppError::ProviderUnavailable("Pi live control outcome is unknown; the resident process was closed".to_owned())); }
@@ -2006,7 +2050,7 @@ async fn read_pi_turn(
                     .send(&json!({"id":"settled-state","type":"get_state"}))
                     .await?;
                 let state = rpc.wait_response("settled-state").await?;
-                save_pi_state(sink, &mut provider_state, &state, prompt).await?;
+                save_pi_state(sink, &mut provider_state, &state, &settings).await?;
                 // Pi may already be on a run of its own (a background
                 // subagent settled right after the turn and Pi started its
                 // report): its `agent_start` is among the frames held for the
@@ -2022,6 +2066,9 @@ async fn read_pi_turn(
                         terminal_error.or(extension_error)
                     },
                 );
+            }
+            Some(plan_mode::DECISION_FRAME) => {
+                plan_mode::apply_decision(rpc, &mut settings, sink, mode, &message).await?;
             }
             Some("queue_update") => {
                 reconcile_pi_queue(&message, queue);
@@ -2532,6 +2579,11 @@ struct PiRpc<'a> {
     /// `@tintinweb/pi-tasks` tasks, reported as `plan.updated`. They live as
     /// long as the runtime, across turns.
     tasks: super::plan::PiTasks,
+    /// Whether the plan extension holds this runtime to read-only tools.
+    plan_gate: bool,
+    /// Set when the turn's plan was approved and Pi went on to implement it,
+    /// with what it switched to.
+    plan_exit: Option<Option<AfterPlan>>,
 }
 
 /// Clients append `delta.delta` per block, so a merged fragment renders
@@ -2592,6 +2644,8 @@ impl<'a> PiRpc<'a> {
             streamed_text_blocks: Vec::new(),
             subagents: subagents::PiSubagents::default(),
             tasks: super::plan::PiTasks::default(),
+            plan_gate: false,
+            plan_exit: None,
         }
     }
 
@@ -2771,6 +2825,7 @@ impl<'a> PiRpc<'a> {
         while let Some(result) = self.dialogs.join_next().await {
             if let Ok(Ok(answer)) = result {
                 if !answer.is_null() {
+                    let answer = plan_mode::settle_unread(answer);
                     let _ = self.process.send(&answer).await;
                 }
             }
@@ -2783,6 +2838,7 @@ impl<'a> PiRpc<'a> {
         while let Some(result) = self.session_dialogs.join_next().await {
             if let Ok(Ok(answer)) = result {
                 if !answer.is_null() {
+                    let answer = plan_mode::settle_unread(answer);
                     let _ = self.process.send(&answer).await;
                 }
             }
@@ -2893,12 +2949,15 @@ impl<'a> PiRpc<'a> {
                 } => return Err(AppError::TurnCancelled),
                 answer = self.dialogs.join_next(), if !self.dialogs.is_empty() => {
                     let answer = answer.expect("nonempty dialog task set").map_err(|error| AppError::ProviderUnavailable(format!("Pi input task failed: {error}")))??;
-                    if !answer.is_null() { self.process.send(&answer).await?; }
+                    let decision = answer.get("type").and_then(Value::as_str) == Some(plan_mode::DECISION_FRAME);
+                    if !answer.is_null() && !decision { self.process.send(&answer).await?; }
                     if waiting_for_dialog {
                         let elapsed = started.elapsed();
                         self.dialog_wait += elapsed;
                         deadline = deadline.map(|deadline| deadline + elapsed);
                     }
+                    // The turn acts on a plan decision before Pi is answered.
+                    if decision { return Ok(answer); }
                     continue;
                 }
                 answer = self.session_dialogs.join_next(), if !self.session_dialogs.is_empty() => {
@@ -2950,7 +3009,23 @@ impl<'a> PiRpc<'a> {
                 self.subagents
                     .set_status(message.get("statusText").and_then(Value::as_str));
             }
-            if matches!(method.as_str(), "select" | "confirm" | "input" | "editor") {
+            if plan_mode::is_review(&message) {
+                match self.sink.as_ref().filter(|_| self.turn_active) {
+                    Some(sink) => {
+                        self.dialogs.spawn(plan_mode::review(
+                            message,
+                            sink.clone(),
+                            self.cancel.clone(),
+                            self.dialog_cancel.subscribe(),
+                        ));
+                    }
+                    None => {
+                        self.process
+                            .send(&plan_mode::refuse_between_turns(&message))
+                            .await?;
+                    }
+                }
+            } else if matches!(method.as_str(), "select" | "confirm" | "input" | "editor") {
                 if self.dialogs.len() + self.session_dialogs.len() >= 32 {
                     return Err(AppError::ProviderUnavailable(
                         "Pi exceeded the concurrent input dialog limit".to_owned(),
@@ -3535,6 +3610,10 @@ async fn emit_pi_idle_frame(rpc: &mut PiRpc<'_>, message: Value) -> Result<(), A
             emit_pi_compaction(&sink, None, &message).await?;
         }
         Some("response") | None => {}
+        // The turn it was meant for was cancelled.
+        Some(plan_mode::DECISION_FRAME) => {
+            rpc.process.send(&plan_mode::settle_unread(message)).await?;
+        }
         Some("entry_appended") if rpc.emit_subagent_record(&sink, &message).await? => {}
         Some(kind) => {
             sink.emit(
@@ -4061,10 +4140,12 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            let plan_extension = plan_mode::extension_path(&root.join("data"));
             Self {
                 root,
                 driver: Arc::new(PiDriver {
                     binary: script.display().to_string(),
+                    plan_extension,
                     sessions: Arc::new(Mutex::new(HashMap::new())),
                     starting: std::sync::Mutex::new(HashMap::new()),
                     idle_timeout: SESSION_IDLE_TIMEOUT,
@@ -6397,5 +6478,297 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.launches().await, 2);
         fixture.finish().await;
+    }
+
+    #[cfg(unix)]
+    impl Fixture {
+        /// Starts a Plan-mode turn planning with `fixture/planner`; an
+        /// approval goes on with `execute`.
+        async fn start_plan(
+            &self,
+            turn: &str,
+            execute: Option<&str>,
+        ) -> (
+            tokio::task::JoinHandle<Result<DriverTurnResult, AppError>>,
+            watch::Sender<bool>,
+        ) {
+            use crate::conversation::ConversationEventHub;
+            let (context, mut prompt) = self.turn_parts("plan", turn).await;
+            prompt.work_mode = Some("plan".to_owned());
+            prompt.model = Some("fixture/planner".to_owned());
+            prompt.reasoning_effort = Some("high".to_owned());
+            prompt.after_plan = execute.map(|model| AfterPlan {
+                model: model.to_owned(),
+                reasoning_effort: Some("low".to_owned()),
+                permission_mode: "full-access".to_owned(),
+            });
+            let sink = DriverEventSink::new(
+                self.store.clone(),
+                ConversationEventHub::default(),
+                self.permissions.clone(),
+                &self.manifest.id,
+            )
+            .with_turn_id(turn);
+            let (cancel, receiver) = watch::channel(false);
+            let driver = self.driver.clone();
+            let task =
+                tokio::spawn(async move { driver.run_turn(context, prompt, sink, receiver).await });
+            (task, cancel)
+        }
+
+        /// Answers the review of `plan` once it is asked for.
+        async fn review(&self, plan: &str, outcome: PermissionOutcome, data: Option<Value>) {
+            let event = self
+                .wait_event(|event| {
+                    event.event_type == "permission.requested"
+                        && event.payload["details"]["plan"] == plan
+                })
+                .await;
+            assert_eq!(event.payload["kind"], "plan");
+            assert_eq!(event.payload["options"][0]["id"], "approve");
+            self.permissions
+                .resolve(
+                    &self.manifest.id,
+                    event.payload["permissionId"].as_str().unwrap(),
+                    "test-device",
+                    super::super::types::PermissionDecision {
+                        outcome,
+                        option_id: None,
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        /// What the fixture was sent, in order: gate commands, prompts, model
+        /// and level switches, and answers to plan reviews.
+        async fn plan_exchange(&self) -> Vec<String> {
+            tokio::fs::read_to_string(self.root.join("pi-commands"))
+                .await
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter_map(|command| {
+                    let text = |key: &str| command[key].as_str().unwrap_or_default().to_owned();
+                    match command["type"].as_str()? {
+                        "prompt" => Some(text("message")),
+                        "set_model" => Some(format!("model {}", text("modelId"))),
+                        "set_thinking_level" => Some(format!("level {}", text("level"))),
+                        "extension_ui_response" => Some(
+                            serde_json::from_str::<Value>(&text("value"))
+                                .ok()
+                                .and_then(|answer| answer["decision"].as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "cancelled".to_owned()),
+                        ),
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+
+        async fn handoffs(&self) -> Vec<Value> {
+            self.store
+                .complete_history(&self.manifest.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.payload["providerMethod"] == "plan_handoff")
+                .map(|event| event.payload)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_approved_plan_switches_to_the_execute_model_before_pi_goes_on() {
+        let fixture = Fixture::new().await;
+        let (turn, _cancel) = fixture
+            .start_plan("plan-turn", Some("fixture/executor"))
+            .await;
+        fixture
+            .review(
+                "Plan v1",
+                PermissionOutcome::RejectOnce,
+                Some(json!({ "feedback": "Add tests" })),
+            )
+            .await;
+        fixture
+            .review("Plan v2", PermissionOutcome::AllowOnce, None)
+            .await;
+        turn.await.unwrap().unwrap();
+        assert_eq!(
+            fixture.plan_exchange().await,
+            [
+                "model planner",
+                "level high",
+                "/todex-plan on",
+                "plan",
+                "reject",
+                "model executor",
+                "level low",
+                "approve",
+            ]
+        );
+        let commands = tokio::fs::read_to_string(fixture.root.join("pi-commands"))
+            .await
+            .unwrap();
+        assert!(commands.contains("Add tests"));
+        let handoffs = fixture.handoffs().await;
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0]["provider"], "pi");
+        assert_eq!(handoffs[0]["turnId"], "plan-turn");
+        assert_eq!(handoffs[0]["metadata"]["applied"], "now", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["metadata"]["model"], "fixture/executor");
+        // The turn ends on the execute settings.
+        let configuration = fixture
+            .store
+            .complete_history(&fixture.manifest.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .rfind(|event| event.event_type == "turn.configuration")
+            .unwrap();
+        assert_eq!(
+            configuration.payload["requested"]["model"],
+            "fixture/executor"
+        );
+        assert_eq!(
+            configuration.payload["effective"]["model"],
+            "fixture/executor"
+        );
+        // The gate is already open, and the process is kept.
+        fixture.run("normal", "implement-turn").await.unwrap();
+        assert_eq!(fixture.plan_exchange().await.last().unwrap(), "normal");
+        assert_eq!(fixture.launches().await, 1);
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_refused_execute_model_leaves_the_implementation_to_the_next_prompt() {
+        let fixture = Fixture::new().await;
+        let (turn, _cancel) = fixture
+            .start_plan("plan-turn", Some("fixture/reject"))
+            .await;
+        fixture
+            .review("Plan v1", PermissionOutcome::AllowOnce, None)
+            .await;
+        turn.await.unwrap().unwrap();
+        let handoffs = fixture.handoffs().await;
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0]["metadata"]["applied"], "next_turn");
+        assert!(handoffs[0]["metadata"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("fixture rejected model"));
+        assert_eq!(
+            fixture.plan_exchange().await.last().unwrap(),
+            "approve_later"
+        );
+        fixture.run("normal", "implement-turn").await.unwrap();
+        assert!(fixture
+            .plan_exchange()
+            .await
+            .ends_with(&["/todex-plan off".to_owned(), "normal".to_owned()]));
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_plan_without_after_plan_goes_on_with_its_own_model() {
+        let fixture = Fixture::new().await;
+        let (turn, _cancel) = fixture.start_plan("plan-turn", None).await;
+        fixture
+            .review("Plan v1", PermissionOutcome::AllowOnce, None)
+            .await;
+        turn.await.unwrap().unwrap();
+        assert!(fixture.handoffs().await.is_empty());
+        assert_eq!(
+            fixture.plan_exchange().await,
+            [
+                "model planner",
+                "level high",
+                "/todex-plan on",
+                "plan",
+                "approve"
+            ]
+        );
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cancelling_a_turn_withdraws_its_plan_review() {
+        let fixture = Fixture::new().await;
+        let (turn, cancel) = fixture
+            .start_plan("plan-turn", Some("fixture/executor"))
+            .await;
+        fixture
+            .wait_event(|event| event.event_type == "permission.requested")
+            .await;
+        cancel.send_replace(true);
+        let result = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(result.cancelled);
+        fixture
+            .wait_event(|event| event.event_type == "permission.resolved")
+            .await;
+        assert!(fixture.handoffs().await.is_empty());
+        assert!(fixture
+            .plan_exchange()
+            .await
+            .contains(&"cancelled".to_owned()));
+        // The next plan turn finds the gate still closed.
+        let (turn, _cancel) = fixture.start_plan("second-plan", None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fixture
+            .wait_event(|event| {
+                event.event_type == "permission.requested"
+                    && event.payload["turnId"] == "second-plan"
+            })
+            .await;
+        turn.abort();
+        let gates = fixture.plan_exchange().await;
+        assert_eq!(
+            gates
+                .iter()
+                .filter(|line| line.starts_with("/todex-plan"))
+                .count(),
+            1
+        );
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_plan_prompt_is_not_sent_without_the_plan_extension() {
+        let fixture = Fixture::new().await;
+        tokio::fs::write(fixture.root.join("pi-no-plan-extension"), b"")
+            .await
+            .unwrap();
+        let (turn, _cancel) = fixture.start_plan("plan-turn", None).await;
+        let error = turn.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("plan extension"), "{error}");
+        assert_eq!(
+            fixture.plan_exchange().await,
+            ["model planner", "level high"]
+        );
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_plan_command_stays_out_of_the_catalog() {
+        let commands = pi_commands(&json!({"data":{"commands":[
+            {"name":"todex-plan","source":"extension"},
+            {"name":"review","source":"extension"},
+        ]}}))
+        .await
+        .unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "review");
     }
 }

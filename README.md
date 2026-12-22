@@ -33,7 +33,7 @@ Codex, Claude Code, Pi, Grok Build, Devin, OpenCode, Antigravity, DeepSeek Harne
 - Streamed answers, tool calls, file edits and commands, with approval requests sent to every paired device.
 - Models, reasoning effort, slash commands, skills and MCP servers read live from each installed agent.
 - Conversations that survive restarts and resume where they left off; forks, queued messages, plans, goals and background tasks.
-- Work modes including Plan and Smart (plan with one model, then execute the approved plan with another).
+- Work modes including Plan and Smart (plan with one model, then execute the approved plan with another; Claude Code and Pi).
 - **Private conversations** that live only in memory and are never written to history, and **scheduled conversations** that start at a time you choose.
 - A per-workspace task board, pinned to the conversations that work on each task.
 

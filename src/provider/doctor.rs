@@ -115,7 +115,7 @@ async fn inspect_provider(
     };
     let driver: Box<dyn ProviderDriver> = match provider {
         ProviderKind::Codex => Box::new(CodexDriver::new(&config.agent)),
-        ProviderKind::Pi => Box::new(PiDriver::new(&config.agent)),
+        ProviderKind::Pi => Box::new(PiDriver::new(&config.agent, &config.data_dir)),
         ProviderKind::Opencode => Box::new(OpencodeDriver::new(&config.agent)),
         ProviderKind::Omp => Box::new(OmpDriver::new(&config.agent, &config.data_dir)),
         _ => unreachable!("provider was validated by inspect_providers"),

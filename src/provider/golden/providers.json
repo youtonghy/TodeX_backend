@@ -133,12 +133,12 @@
           "full-access"
         ],
         "defaultMode": "full-access",
-        "supportsPlan": false,
+        "supportsPlan": true,
         "sandboxModes": [],
         "approvalPolicies": [],
         "permissionProfiles": [],
         "enforcement": "unsupported",
-        "description": "This provider does not expose sandbox or approval overrides through its active protocol."
+        "description": "Pi runs its tools without approvals or a sandbox. Plan mode blocks tools that are not known to be read-only until the plan is approved."
       },
       "nativeFork": true,
       "nativeCompact": true,

@@ -289,7 +289,7 @@ pub struct ConversationPrompt {
     pub permission_profile: Option<String>,
     pub sandbox_mode: Option<String>,
     pub approval_policy: Option<String>,
-    /// Plan-mode Claude prompts: what to switch to once the plan is approved.
+    /// Plan-mode Claude and Pi prompts: what to switch to once the plan is approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_plan: Option<super::types::AfterPlan>,
     /// Implement-mode Claude prompts: the plan settings Claude switches to if
@@ -337,7 +337,7 @@ impl DriverRegistry {
             ),
             (
                 ProviderKind::Pi,
-                Arc::new(PiDriver::new(&config.agent)) as Arc<dyn ProviderDriver>,
+                Arc::new(PiDriver::new(&config.agent, &config.data_dir)) as Arc<dyn ProviderDriver>,
             ),
             (
                 ProviderKind::ClaudeCode,

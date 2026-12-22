@@ -3185,7 +3185,7 @@ async fn a_refused_switch_still_approves_the_plan_and_applies_next_turn() {
 }
 
 #[tokio::test]
-async fn after_plan_needs_a_claude_prompt_in_plan_mode() {
+async fn after_plan_needs_a_supported_provider_in_plan_mode() {
     let (root, _store, supervisor, workspace) =
         control_fixture("todex-after-plan-validation").await;
     let claude = supervisor
@@ -3219,7 +3219,7 @@ async fn after_plan_needs_a_claude_prompt_in_plan_mode() {
         "afterPlan.permissionMode",
     );
     let codex = supervisor
-        .create(ProviderKind::Codex, workspace, None, None)
+        .create(ProviderKind::Codex, workspace.clone(), None, None)
         .await
         .unwrap();
     let mut codex_prompt = plan_prompt(Some("plan"));
@@ -3230,6 +3230,17 @@ async fn after_plan_needs_a_claude_prompt_in_plan_mode() {
             .prompt_owned("local", &codex.id, codex_prompt)
             .await,
         "claude-code",
+    );
+    // Pi hands off as well, into the only permission mode it has.
+    let pi = supervisor
+        .create(ProviderKind::Pi, workspace, None, None)
+        .await
+        .unwrap();
+    let mut pi_prompt = plan_prompt(Some("plan"));
+    pi_prompt.permission_mode = Some("full-access".to_owned());
+    reject(
+        supervisor.prompt_owned("local", &pi.id, pi_prompt).await,
+        "afterPlan.permissionMode must be one of full-access",
     );
     assert!(!supervisor.has_active_turns());
     fs::remove_dir_all(root).unwrap();

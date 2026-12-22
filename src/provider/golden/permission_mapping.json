@@ -407,16 +407,22 @@
       "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=- work=plan profile=- sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "permissionMode": "full-access",
+      "workMode": "plan",
+      "approvalsReviewer": null,
+      "sandboxMode": null,
+      "approvalPolicy": null,
+      "providerMode": null,
+      "source": "provider-default"
     },
     "mode=- work=plan profile=read-only sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=- work=plan profile=- sandbox=workspace-write approval=never": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=- work=plan profile=- sandbox=danger-full-access approval=on-request": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=ask work=- profile=- sandbox=- approval=-": {
       "error": "unsupported capability: pi does not support permission mode ask"
@@ -431,16 +437,16 @@
       "error": "unsupported capability: pi does not support permission mode ask"
     },
     "mode=ask work=plan profile=- sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode ask"
     },
     "mode=ask work=plan profile=read-only sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode ask"
     },
     "mode=ask work=plan profile=- sandbox=workspace-write approval=never": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode ask"
     },
     "mode=ask work=plan profile=- sandbox=danger-full-access approval=on-request": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode ask"
     },
     "mode=accept-edits work=- profile=- sandbox=- approval=-": {
       "error": "unsupported capability: pi does not support permission mode accept-edits"
@@ -455,16 +461,16 @@
       "error": "unsupported capability: pi does not support permission mode accept-edits"
     },
     "mode=accept-edits work=plan profile=- sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode accept-edits"
     },
     "mode=accept-edits work=plan profile=read-only sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode accept-edits"
     },
     "mode=accept-edits work=plan profile=- sandbox=workspace-write approval=never": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode accept-edits"
     },
     "mode=accept-edits work=plan profile=- sandbox=danger-full-access approval=on-request": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode accept-edits"
     },
     "mode=auto work=- profile=- sandbox=- approval=-": {
       "error": "unsupported capability: pi does not support permission mode auto"
@@ -479,16 +485,16 @@
       "error": "unsupported capability: pi does not support permission mode auto"
     },
     "mode=auto work=plan profile=- sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode auto"
     },
     "mode=auto work=plan profile=read-only sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode auto"
     },
     "mode=auto work=plan profile=- sandbox=workspace-write approval=never": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode auto"
     },
     "mode=auto work=plan profile=- sandbox=danger-full-access approval=on-request": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode auto"
     },
     "mode=full-access work=- profile=- sandbox=- approval=-": {
       "permissionMode": "full-access",
@@ -509,16 +515,22 @@
       "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=full-access work=plan profile=- sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "permissionMode": "full-access",
+      "workMode": "plan",
+      "approvalsReviewer": null,
+      "sandboxMode": null,
+      "approvalPolicy": null,
+      "providerMode": null,
+      "source": "provider-default"
     },
     "mode=full-access work=plan profile=read-only sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=full-access work=plan profile=- sandbox=workspace-write approval=never": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=full-access work=plan profile=- sandbox=danger-full-access approval=on-request": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not expose sandbox or approval overrides"
     },
     "mode=bogus work=- profile=- sandbox=- approval=-": {
       "error": "unsupported capability: pi does not support permission mode bogus"
@@ -533,16 +545,16 @@
       "error": "unsupported capability: pi does not support permission mode bogus"
     },
     "mode=bogus work=plan profile=- sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode bogus"
     },
     "mode=bogus work=plan profile=read-only sandbox=- approval=-": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode bogus"
     },
     "mode=bogus work=plan profile=- sandbox=workspace-write approval=never": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode bogus"
     },
     "mode=bogus work=plan profile=- sandbox=danger-full-access approval=on-request": {
-      "error": "unsupported capability: pi does not support Plan mode"
+      "error": "unsupported capability: pi does not support permission mode bogus"
     }
   },
   "claude-code": {

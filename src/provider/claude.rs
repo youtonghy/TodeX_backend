@@ -25,9 +25,10 @@ use super::profile::{
     SkillInjection, UserConfigFile,
 };
 use super::types::{
-    DriverContext, DriverEventSink, DriverPrompt, DriverTurnResult, ImageInputMode,
-    PermissionConfigCapabilities, PermissionDecision, PermissionOutcome, ProviderCommandDescriptor,
-    ProviderDescriptor, ProviderDriver, ProviderSessionCommands,
+    plan_rejection_message, plan_review_options, DriverContext, DriverEventSink, DriverPrompt,
+    DriverTurnResult, ImageInputMode, PermissionConfigCapabilities, PermissionDecision,
+    PermissionOutcome, ProviderCommandDescriptor, ProviderDescriptor, ProviderDriver,
+    ProviderSessionCommands,
 };
 
 /// What Claude Code supports and how TodeX adapts to it.
@@ -1363,7 +1364,7 @@ mod tests {
 
     #[test]
     fn exit_plan_mode_is_a_plan_review() {
-        use super::{claude_plan_details, claude_plan_options, claude_plan_rejection};
+        use super::{claude_plan_details, claude_plan_rejection, plan_review_options};
         let request = json!({
             "subtype": "can_use_tool",
             "tool_name": "ExitPlanMode",
@@ -1372,7 +1373,7 @@ mod tests {
         let details = claude_plan_details(&request);
         assert_eq!(details["plan"], "1. Split\n2. Test");
         assert_eq!(details["tool_name"], "ExitPlanMode");
-        let kinds = claude_plan_options()
+        let kinds = plan_review_options()
             .as_array()
             .unwrap()
             .iter()
@@ -5639,7 +5640,7 @@ async fn tool_permission_response(
             "plan",
             "Approve Claude's plan?",
             claude_plan_details(request),
-            claude_plan_options(),
+            plan_review_options(),
             cancel,
         )
         .await?
@@ -5684,31 +5685,10 @@ fn claude_plan_details(request: &Value) -> Value {
     details
 }
 
-/// A plan review's options, named like the other providers' plan reviews.
-fn claude_plan_options() -> Value {
-    json!([
-        { "id": "approve", "kind": "allow_once", "name": "Approve" },
-        { "id": "request_changes", "kind": "reject_once", "name": "Request changes" }
-    ])
-}
-
-/// Denies `ExitPlanMode`, passing the person's requested changes (`data.feedback`)
-/// on to Claude so it keeps planning with them.
+/// Denies `ExitPlanMode`, passing the person's requested changes on to Claude
+/// so it keeps planning with them.
 fn claude_plan_rejection(decision: &PermissionDecision) -> Value {
-    let feedback = decision
-        .data
-        .as_ref()
-        .and_then(|data| data.get("feedback"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|feedback| !feedback.is_empty());
-    let message = match feedback {
-        Some(feedback) => format!(
-            "The user did not approve the plan and asked for these changes. Stay in plan mode and revise the plan:\n\n{feedback}"
-        ),
-        None => "The user did not approve the plan. Stay in plan mode and ask what they want changed.".to_owned(),
-    };
-    json!({ "behavior": "deny", "message": message })
+    json!({ "behavior": "deny", "message": plan_rejection_message(decision) })
 }
 
 /// The options of a Claude tool approval; "Allow for session" only when a

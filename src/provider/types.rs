@@ -506,8 +506,34 @@ impl TurnModeHandle {
     }
 }
 
+/// The options of a plan review (`permission.requested`, `kind: "plan"`).
+pub fn plan_review_options() -> Value {
+    json!([
+        { "id": "approve", "kind": "allow_once", "name": "Approve" },
+        { "id": "request_changes", "kind": "reject_once", "name": "Request changes" }
+    ])
+}
+
+/// What an agent is told when its plan was not approved, with the person's
+/// requested changes (`data.feedback`).
+pub fn plan_rejection_message(decision: &PermissionDecision) -> String {
+    let feedback = decision
+        .data
+        .as_ref()
+        .and_then(|data| data.get("feedback"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|feedback| !feedback.is_empty());
+    match feedback {
+        Some(feedback) => format!(
+            "The user did not approve the plan and asked for these changes. Stay in plan mode and revise the plan:\n\n{feedback}"
+        ),
+        None => "The user did not approve the plan. Stay in plan mode and ask what they want changed.".to_owned(),
+    }
+}
+
 /// What a Plan-mode prompt switches to once the user approves the plan
-/// (Claude's `ExitPlanMode`): the execute model, effort and TodeX permission
+/// (`ExitPlanMode`): the execute model, effort and TodeX permission
 /// mode, applied to the running process within the same turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -519,15 +545,15 @@ pub struct AfterPlan {
 }
 
 /// Checks a prompt's `afterPlan` against its provider and effective work
-/// mode: only a Claude Code prompt in Plan mode hands off.
+/// mode: only a Claude Code or Pi prompt in Plan mode hands off.
 pub fn validate_after_plan(
     provider: ProviderKind,
     after_plan: &AfterPlan,
     effective: &EffectivePermissionConfig,
 ) -> Result<(), AppError> {
-    if provider != ProviderKind::ClaudeCode {
+    if !matches!(provider, ProviderKind::ClaudeCode | ProviderKind::Pi) {
         return Err(AppError::InvalidRequest(format!(
-            "afterPlan is only supported for claude-code, not {}",
+            "afterPlan is only supported for claude-code and pi, not {}",
             provider.as_str()
         )));
     }
@@ -2485,7 +2511,8 @@ mod tests {
         assert!(config(ProviderKind::Pi, "full-access", "implement").is_ok());
         assert!(config(ProviderKind::Pi, "auto", "implement").is_err());
         assert!(config(ProviderKind::Pi, "ask", "implement").is_err());
-        assert!(config(ProviderKind::Pi, "full-access", "plan").is_err());
+        assert!(config(ProviderKind::Pi, "full-access", "plan").is_ok());
+        assert!(config(ProviderKind::Pi, "auto", "plan").is_err());
         // Devin offers only manual approval and full access; a stale `auto`
         // selection degrades to `ask` instead of erroring.
         let stale_auto = config(ProviderKind::Devin, "auto", "implement").unwrap();

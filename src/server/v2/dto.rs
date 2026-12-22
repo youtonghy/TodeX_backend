@@ -338,7 +338,7 @@ pub(super) struct PromptOptions {
     pub(super) sandbox_mode: Option<String>,
     #[serde(default)]
     pub(super) approval_policy: Option<String>,
-    /// Plan-mode Claude prompts: the settings to switch to once the plan is approved.
+    /// Plan-mode Claude and Pi prompts: the settings to switch to once the plan is approved.
     #[serde(default)]
     pub(super) after_plan: Option<AfterPlan>,
     /// Implement-mode Claude prompts: the plan settings Claude switches to if

@@ -237,6 +237,12 @@ def finish_own_report():
     out({'type': 'agent_end'})
     out({'type': 'agent_settled'})
 
+def submit_plan(version):
+    # TodeX's plan extension: ExitPlanMode waits in an editor dialog.
+    args = {'plan': 'Plan v%d' % version}
+    out({'type': 'tool_execution_start', 'toolCallId': 'plan-call-%d' % version, 'toolName': 'ExitPlanMode', 'args': args})
+    ui('editor', id='plan-review-%d' % version, title='todex:plan-review', prefill=args['plan'])
+
 def update_queue():
     out({'type': 'queue_update', 'steering': steering[:], 'followUp': queue[:]})
 
@@ -254,7 +260,8 @@ for line in sys.stdin:
         if scenario == 'stall-catalog':
             ui('confirm', id='catalog-confirm', title='Catalog is stalled')
             continue
-        ack(cmd, {'commands': [{'name': 'fixture-report', 'description': 'fixture command', 'source': 'extension', 'sourceInfo': {'path': os.path.join(os.getcwd(), 'pi.py'), 'origin': 'top-level', 'scope': 'user', 'source': 'npm:fixture-plugin'}}]})
+        plan = [{'name': 'todex-plan', 'source': 'extension'}] if any(arg.endswith('todex-plan.mjs') for arg in args) and not os.path.exists('pi-no-plan-extension') else []
+        ack(cmd, {'commands': plan + [{'name': 'fixture-report', 'description': 'fixture command', 'source': 'extension', 'sourceInfo': {'path': os.path.join(os.getcwd(), 'pi.py'), 'origin': 'top-level', 'scope': 'user', 'source': 'npm:fixture-plugin'}}]})
     elif kind == 'get_state':
         if cmd.get('id') == 'settled-state' and scenario == 'subagents-during-state':
             settle_background()
@@ -280,6 +287,8 @@ for line in sys.stdin:
                     out({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': reason, 'content': [{'type': 'text', 'text': 'part'}]}})
                 streaming = False
                 out({'type': 'agent_settled'})
+            elif scenario == 'plan':
+                submit_plan(1)
             elif scenario == 'stream':
                 stream_with_tool()
             elif scenario in ['subagents', 'subagents-during-state']:
@@ -311,6 +320,8 @@ for line in sys.stdin:
     elif kind == 'set_thinking_level':
         level = 'high' if cmd['level'] == 'max' else cmd['level']
         ack(cmd)
+    elif kind == 'prompt' and cmd['message'].startswith('/todex-plan '):
+        ack(cmd, {'disposition': 'handled'})
     elif kind == 'prompt' and cmd.get('streamingBehavior') == 'followUp':
         queue.append(cmd['message'])
         ack(cmd, {'disposition': 'queued'})
@@ -419,5 +430,14 @@ for line in sys.stdin:
     elif kind == 'extension_ui_response':
         if cmd.get('id') == 'idle-confirm':
             ui('notify', message='idle answer: ' + str(cmd.get('confirmed', 'cancelled')), notifyType='info')
+        elif cmd['id'].startswith('plan-review-') and not cmd.get('cancelled'):
+            version = int(cmd['id'].rsplit('-', 1)[1])
+            decision = json.loads(cmd['value'])['decision']
+            out({'type': 'tool_execution_end', 'toolCallId': 'plan-call-%d' % version, 'toolName': 'ExitPlanMode',
+                 'isError': decision == 'reject', 'result': {'content': [{'type': 'text', 'text': decision}]}})
+            if decision == 'reject':
+                submit_plan(version + 1)
+            else:
+                finish()
     else:
         out({'type': 'response', 'id': cmd.get('id'), 'success': False, 'error': 'unexpected command ' + kind})

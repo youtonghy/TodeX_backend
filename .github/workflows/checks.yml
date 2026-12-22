@@ -37,6 +37,10 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      # The gate that keeps Pi read-only in Plan mode; plain Node, no packages.
+      - name: Test the Pi plan extension
+        run: node --test "tests/js/*.test.mjs"
+
   # RustSec advisories and dependency sources for every release target
   # (deny.toml). It fetches the current advisory database on each run, so a
   # new advisory fails it even without a code change.
