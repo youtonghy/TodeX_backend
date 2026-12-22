@@ -46,6 +46,10 @@ pub const TERMINAL_REPLAY_VERSION: u8 = 1;
 /// Advertised as `terminalSnapshot`: an attach that cannot continue from the
 /// client's `seq` gets the screen as a snapshot (`snapshot: true`).
 pub const TERMINAL_SNAPSHOT_VERSION: u8 = 1;
+/// Advertised as `terminalFlow`: `terminal.pause` exists, and `flow: 1` on
+/// `terminal.start` / `terminal.attach` drops `terminal.input.accepted` for
+/// that connection.
+pub const TERMINAL_FLOW_VERSION: u8 = 1;
 /// How long `terminal.exited` waits for the reader to reach end of output.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
@@ -810,6 +814,11 @@ impl LocalTerminalManager {
             ))
             .await;
         Ok(())
+    }
+
+    /// Errors unless the terminal runs for this tenant.
+    pub fn ensure_running(&self, terminal_id: &str, tenant_id: &str) -> Result<(), AppError> {
+        self.authorized_handle(terminal_id, tenant_id).map(|_| ())
     }
 
     fn authorized_handle(

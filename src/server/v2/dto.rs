@@ -44,6 +44,9 @@ pub(in crate::server) struct VersionResponse {
     /// Attach sends a screen snapshot when it cannot continue from `since`.
     #[serde(rename = "terminalSnapshot")]
     pub(super) terminal_snapshot: u8,
+    /// `terminal.pause` and the `flow` field of `terminal.start` / `.attach`.
+    #[serde(rename = "terminalFlow")]
+    pub(super) terminal_flow: u8,
     /// Device groups (docs/mesh-v1.md); absent without device auth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) mesh: Option<u8>,

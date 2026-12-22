@@ -1051,7 +1051,7 @@ ok
 GET /v2/version
 ```
 
-该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`historyWrapsBatch`、`listEvents`、`terminalReplay`、`terminalSnapshot`、`readSync`、`checkpoints`、`uploadReplace`、`uploadLink`、`transcription`、`autoTitle`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
+该端点与 `/health` 一样不需要认证，供 daemon 自检、客户端连接卡片轮询和客户端版本一致性检测（开发构建 `DEV0.0.0`/`0.0.0` 不参与比较）。匿名调用只返回 `name`、`version`、`deployment`、`historyEncryption`、`historyWrapsBatch`、`listEvents`、`terminalReplay`、`terminalSnapshot`、`terminalFlow`、`readSync`、`checkpoints`、`uploadReplace`、`uploadLink`、`transcription`、`autoTitle`；`data_dir`、`workspace_root`、`workspace_roots`、`pathMappings` 仅在请求带有效设备签名（与其他接口相同的签名方式）时返回，`enable_auth = false` 时仅在请求满足上述本地 `Host`/`Origin` 条件时返回。签名无效或 nonce 重放不会报错，只按匿名处理，便于配对前探测。
 
 响应字段：
 
@@ -1071,6 +1071,7 @@ GET /v2/version
 | `listEvents` | number | 支持全局轻量推送事件 `conversation.list.updated`（当前 `1`，`{ reason, conversationId, status?, updatedAt?, deleted? }`，不含明文标题与内容），并配合 `GET /v2/conversations`、`/v2/workspaces`、`/v2/kanban/tasks` 的 `ETag` / `If-None-Match`（`304 Not Modified`）使用；旧后端没有该字段 |
 | `terminalReplay` | number | 终端输出序号与 `terminal.attach` / `terminal.clear` 的协议版本（当前 `1`），见「终端」；旧后端没有该字段 |
 | `terminalSnapshot` | number | `terminal.attach` 无法衔接时发送屏幕快照（当前 `1`），见「终端」；旧后端没有该字段 |
+| `terminalFlow` | number | 支持 `terminal.pause` 与 `terminal.start` / `terminal.attach` 的 `flow` 字段（当前 `1`），见「终端」中的「流控」；旧后端没有该字段 |
 | `mesh` | number | 设备组协议版本（当前 `1`），见「设备组」；`enable_auth = false` 或旧后端没有该字段，客户端据此隐藏设备组功能 |
 | `nodeId` | string | 本后端在设备组中的节点 id（`node_…`），与 `mesh` 同时出现；中继据此确认地址后面是目标后端而不是别的后端。旧后端没有该字段 |
 | `meshHub` | boolean | 与 `mesh` 同时出现，值为 `true`：本后端支持中心节点（mesh-v1.md「Hub」）。旧后端没有该字段，客户端据此禁用中心节点设置 |
@@ -1544,7 +1545,7 @@ Content-Type: application/json
 
 Git 进程不经过 shell，stdin 关闭并设置 `GIT_TERMINAL_PROMPT=0`；子进程只继承必要的基础运行环境，不继承 `TODEX_AGENTD_*` 或 `GIT_DIR`/`GIT_WORK_TREE` 等路径覆盖变量。所有命令显式关闭 fsmonitor 与 untracked cache，差异统计禁用 external diff/textconv。写操作会再次确认 worktree、git-dir 和 git-common-dir 全部位于 `workspace_roots` 内，拒绝写入相关 Git 元数据树中的符号链接和 object alternates，并使用 daemon 管理的空 hooks 目录、关闭 commit/push 签名和 `ext`/`file` transport；local 与 worktree 级配置都会展开 `include` 后检查，包含 clean/process filter、askpass、local credential helper、`core.sshCommand`、自定义 GPG program、自定义 remote helper 或仓库级 URL 重写时直接拒绝。推送（`push`、`commit-push` 及工作区 Git 操作的 push）固定传入 `-c submodule.recurse=false` 与 `--recurse-submodules=no`，不会递归推送子模块；仓库级配置含 `push.recurseSubmodules` 或 `submodule.recurse`（要求递归推送）时拒绝推送；`git submodule init` 写入的 `submodule.<name>.*` 等普通条目不影响推送（`INVALID_REQUEST`，提示移除该设置或在终端推送），提交等其他写操作不受影响。上游远端名只接受 `[A-Za-z0-9._/-]` 字符，不能以 `-` 开头，按 `/` 分隔的每一段不能为空或以 `.` 开头（允许 `upstream/fork`，拒绝 `..`）。所有写操作都拒绝选择自定义 transport 的远端 URL（`<helper>::…`、未知 scheme）与仓库级 URL 重写。会联系远端的操作（`push`、`commit-push` 及工作区 Git 操作的 push）还要求仓库的每个远端只使用 HTTP(S)、SSH、Git URL 与 SCP-like SSH 写法：远端指向本地路径或 `file://` 时返回 `400 INVALID_REQUEST`，信息为 `remote '<name>' points to a local path; TodeX does not push to local-path remotes (push from a terminal, or point the remote at an http(s), ssh or git URL)`；`commit-push` 在提交之前就做此检查，因此不会只提交不推送。不联系远端的写操作（`initial`、`commit`、init、创建/切换分支、创建/删除 worktree）在这类仓库中照常可用，只读接口同样不受此限制。daemon 账户自己的全局 credential/SSH 配置仍可用于正常的非本地远端推送。同一 daemon 内的 Git 写操作串行执行，排队超过 2 秒返回 `409 CONFLICT`，单次写请求总计超过 120 秒返回 `GIT_PARTIAL_SUCCESS`，提醒客户端状态可能已改变、刷新后再决定后续动作。每条命令 15 秒超时；超时、输出超限或外层请求取消都会终止 Git 进程组并回收直接子进程。完整进程组清理依赖 Unix，因此非 Unix 平台的 Git 写 API 返回 `501 UNSUPPORTED`；Git 扫描仍可使用。
 
-会改变仓库的 Git 请求（`/v2/git/run` 与 `/v2/git/operation`）通过认证、schema 与路径校验并进入 Git 执行阶段后，会尝试写入 `$TODEX_AGENTD_DATA_DIR/audit/audit.jsonl` 的 `git.audit` 事件；只读接口（scan、status、log、workspace、diff、pull-request）不写审计。审计记录只包含动作、路径、结果码和输出长度，不记录提交说明。无效 token、无效 JSON/action 和路径校验失败发生在审计事件创建之前。Git 副作用完成后的审计 I/O 失败会记录 daemon 警告，但不会把已经成功的操作伪装成失败响应。`audit.jsonl`（0600）由 daemon 常驻句柄追加并逐条 fsync，超过 16 MiB 时轮转为 `audit.jsonl.1`…`.3`（最多保留 3 份旧文件；先把活动文件移开再依次后移旧文件，轮转失败时记录 warn 并继续追加到活动文件，约 60 秒后重试，不会让写入失败或删除旧轮转文件）；审计记录只写文件，不进入 WebSocket 事件流。终端审计（`terminal.audit`，每条 `terminal.start` / `input` / `resize` / `stop` / `status` 一条）写入独立的 `audit-terminal.jsonl`，按同样规则独立轮转与计额，无法挤掉 `audit.jsonl` 中的 Git、Codex 等审计；允许的 `terminal.input` / `terminal.resize` 记录批量写入，最多每 250 ms fsync 一次；批量写入失败时记录 warn，未写入的记录按原顺序放回队首（积压上限 10000 条，超出时丢弃最旧的并记录 warn），此后每条批量记录对应的终端操作都会被拒绝，并每 250 ms 重试一次写入；直到某次重试或一次逐条写入成功后才恢复（fail-closed 最多滞后一个批次间隔）。其余终端审计记录仍逐条 fsync 且 fail-closed（写入失败则拒绝该终端操作），写入前先写出排队的批量记录以保持顺序。
+会改变仓库的 Git 请求（`/v2/git/run` 与 `/v2/git/operation`）通过认证、schema 与路径校验并进入 Git 执行阶段后，会尝试写入 `$TODEX_AGENTD_DATA_DIR/audit/audit.jsonl` 的 `git.audit` 事件；只读接口（scan、status、log、workspace、diff、pull-request）不写审计。审计记录只包含动作、路径、结果码和输出长度，不记录提交说明。无效 token、无效 JSON/action 和路径校验失败发生在审计事件创建之前。Git 副作用完成后的审计 I/O 失败会记录 daemon 警告，但不会把已经成功的操作伪装成失败响应。`audit.jsonl`（0600）由 daemon 常驻句柄追加并逐条 fsync，超过 16 MiB 时轮转为 `audit.jsonl.1`…`.3`（最多保留 3 份旧文件；先把活动文件移开再依次后移旧文件，轮转失败时记录 warn 并继续追加到活动文件，约 60 秒后重试，不会让写入失败或删除旧轮转文件）；审计记录只写文件，不进入 WebSocket 事件流。终端审计（`terminal.audit`，每条 `terminal.start` / `input` / `resize` / `stop` / `status` / `pause` 一条）写入独立的 `audit-terminal.jsonl`，按同样规则独立轮转与计额，无法挤掉 `audit.jsonl` 中的 Git、Codex 等审计；允许的 `terminal.input` / `terminal.resize` 记录批量写入，最多每 250 ms fsync 一次；批量写入失败时记录 warn，未写入的记录按原顺序放回队首（积压上限 10000 条，超出时丢弃最旧的并记录 warn），此后每条批量记录对应的终端操作都会被拒绝，并每 250 ms 重试一次写入；直到某次重试或一次逐条写入成功后才恢复（fail-closed 最多滞后一个批次间隔）。其余终端审计记录仍逐条 fsync 且 fail-closed（写入失败则拒绝该终端操作），写入前先写出排队的批量记录以保持顺序。
 
 Git API 使用以下错误码（均为统一 JSON 错误 envelope 的 `code` 字段）：`GIT_UNAVAILABLE`、`GIT_REPOSITORY_NOT_FOUND`、`GIT_COMMAND_FAILED`、`GIT_PARTIAL_SUCCESS`、`GIT_COMMAND_TIMED_OUT`、`GIT_OUTPUT_LIMIT_EXCEEDED`、`GIT_PROCESS_ERROR`、`GIT_SCAN_LIMIT_EXCEEDED`、`UNSUPPORTED`。`GIT_COMMAND_FAILED`（HTTP 422）表示 Git 命令以非零状态退出且可以确定没有改变状态：本地操作（init、创建/切换分支、创建/删除 worktree 等）失败，或 push 确定没有更新任何远端 ref——push 以 `--porcelain` 运行，只有被拒绝（`!`）或已是最新（`=`）的 ref 行，或在与远端交换 ref 之前就失败（主机密钥校验失败、`Permission denied (publickey)`、无法解析主机、连接被拒绝/超时、认证失败、仓库不存在等）；主机密钥校验失败时 `detail` 末尾附带提示 `Connect to the host once in a terminal to confirm its host key.`。`GIT_PARTIAL_SUCCESS`（HTTP 502）表示 `commit-push` 已创建本地提交但后续 push 失败，或写请求触及总时限、Git 进程被终止或超时、push 结果无法判定（例如部分 ref 已更新，或传输中途断开）而无法证明仓库/远端完全未变；客户端必须刷新仓库状态且不得自动重试提交。路径越界仍返回通用的 `WORKSPACE_PATH_OUTSIDE_ROOT`。
 
@@ -1919,13 +1920,14 @@ TUI 配对二维码只携带后端地址（`{"kind":"todex-pairing-link","versio
 
 | 命令 | payload | 说明 |
 |---|---|---|
-| `terminal.start` | `terminalId?`、`cwd`、`shell?`、`rows?`、`cols?`、`workspaceId?`、`ssh?` | 启动 shell（或 SSH，见「SSH 终端」）。`terminalId` 已在运行时报错。行列限制在 8–200 × 20–400。 |
+| `terminal.start` | `terminalId?`、`cwd`、`shell?`、`rows?`、`cols?`、`workspaceId?`、`ssh?`、`flow?` | 启动 shell（或 SSH，见「SSH 终端」）。`terminalId` 已在运行时报错。行列限制在 8–200 × 20–400。`flow` 见下文「流控」。 |
 | `terminal.input` | `terminalId`、`data` | 写入 PTY。输入队列（256 条）已满时不等待，直接返回错误，提示程序没有读取输入。 |
 | `terminal.resize` | `terminalId`、`rows?`、`cols?` | 调整 PTY 窗口。 |
 | `terminal.stop` | `terminalId`、`force?` | `force` 杀进程，否则向 shell 写入 `exit`。 |
 | `terminal.status` | `terminalId?`、`workspaceId?` | 返回 `terminal.status { terminalId, terminals: [...] }`，只列仍在运行的终端；客户端据此把没有列出的 `terminalId` 视为已结束。 |
-| `terminal.attach` | `terminalId`、`since?`、`rows?`、`cols?` | 重新接入终端，见下文。 |
+| `terminal.attach` | `terminalId`、`since?`、`rows?`、`cols?`、`flow?` | 重新接入终端，见下文。 |
 | `terminal.clear` | `terminalId` | 丢弃 daemon 保留的输出（之后的 attach 不再回放），发布 `terminal.cleared { terminalId, seq }`。 |
+| `terminal.pause` | `terminalId` | 当前连接暂停接收该终端的 `terminal.output`，直到它自己再发 `terminal.attach` 或 `terminal.start`；见下文「流控」。终端未运行时报错。 |
 
 事件：`terminal.started`、`terminal.output`、`terminal.input.accepted`、`terminal.resized`、`terminal.stopping`、`terminal.exited`、`terminal.error`、`terminal.status`、`terminal.attached`、`terminal.cleared`。终端命令失败时返回的 `error` 事件带 `pane_id` = `terminalId`，payload 额外带 `requestId` 与 `terminalId`（`terminal.start` 未给 id、`terminal.status` 未指定终端时除外）。
 
@@ -1954,6 +1956,8 @@ TUI 配对二维码只携带后端地址（`{"kind":"todex-pairing-link","versio
 - 连接落后导致事件流 `EVENT_STREAM_LAGGED` 时，终端输出不会自动补发；客户端应对仍在运行的终端用最后的 `seq` 再次 attach。看到 `seq` 不连续时同理。
 
 `GET /v2/version` 返回 `terminalReplay: 1` 表示支持上述 `seq`、`terminal.attach` 与 `terminal.clear`，`terminalSnapshot: 1` 表示无法衔接时发送屏幕快照；旧 daemon 没有该字段，客户端应回退到 `terminal.status` + `terminal.start`。
+
+**流控。** 终端本身从不因客户端变慢而减速：PTY、保留输出与镜像照常推进。客户端解析跟不上时（例如 `cat` 大文件），可以丢弃积压、发 `terminal.pause`，等已收到的输出解析完后再发不带 `since` 的 `terminal.attach` 拿当前屏幕的快照（`reset: true`），中间那段输出在这个窗口里被跳过（其中的 OSC 133 标记也随之丢失），其他连接不受影响。暂停只针对发出它的连接：别的连接的 `terminal.attach` 不会恢复它，`terminal.attached`、`terminal.exited` 等其他事件照常送达；连接断开后暂停随之消失。`terminal.start` / `terminal.attach` 带 `flow: 1` 时，该连接此后不再收到 `terminal.input.accepted`（按键确认），其他连接照旧。`GET /v2/version` 返回 `terminalFlow: 1` 表示支持这些。
 
 ## codex.local 请求
 

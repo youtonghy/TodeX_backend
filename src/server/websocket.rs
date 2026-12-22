@@ -53,6 +53,11 @@ pub struct AuthContext {
 pub(super) struct LegacyEventScope {
     codex_sessions: HashSet<String>,
     terminals: HashSet<String>,
+    /// Terminals whose `terminal.output` this connection skips until it
+    /// attaches again (`terminal.pause`); a subset of `terminals`.
+    paused_terminals: HashSet<String>,
+    /// The client declared `flow: 1`: it needs no `terminal.input.accepted`.
+    terminal_flow: bool,
     delivered_cursors: std::collections::BTreeMap<String, u64>,
 }
 
@@ -113,6 +118,7 @@ fn terminal_error_context(message: &ClientMessage) -> Option<(String, String)> {
         ClientMessageKind::TerminalStatus(payload) => payload.terminal_id.clone()?,
         ClientMessageKind::TerminalAttach(payload) => payload.terminal_id.clone(),
         ClientMessageKind::TerminalClear(payload) => payload.terminal_id.clone(),
+        ClientMessageKind::TerminalPause(payload) => payload.terminal_id.clone(),
         _ => return None,
     };
     Some((message.id.clone(), terminal_id))
@@ -157,18 +163,59 @@ async fn dispatch_parsed_scoped_message(
         }
     }
 
-    let registration = if legacy_scope_candidate_is_authorized(&candidate, state, auth) {
+    let authorized = legacy_scope_candidate_is_authorized(&candidate, state, auth);
+    let registration = if authorized {
         register_scope_candidate(event_scope, &candidate).await?
     } else {
         LegacyScopeRegistration::default()
     };
+    if authorized {
+        resume_terminal_output(event_scope, &message.kind).await;
+    }
+    let paused = match &message.kind {
+        ClientMessageKind::TerminalPause(payload) if authorized => {
+            Some(payload.terminal_id.clone())
+        }
+        _ => None,
+    };
 
     match dispatch(message, state, auth).await {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(terminal_id) = paused {
+                let mut scope = event_scope.write().await;
+                if scope.terminals.contains(&terminal_id) {
+                    scope.paused_terminals.insert(terminal_id);
+                }
+            }
+            Ok(())
+        }
         Err(error) => {
             rollback_scope_registration(event_scope, registration).await;
             Err(error)
         }
+    }
+}
+
+/// A start or attach brings the terminal's output back to this connection,
+/// before it is handled: output published after its `terminal.attached`
+/// must not be skipped. `flow: 1` stays declared for the connection.
+async fn resume_terminal_output(
+    event_scope: &tokio::sync::RwLock<LegacyEventScope>,
+    kind: &ClientMessageKind,
+) {
+    let (terminal_id, flow) = match kind {
+        ClientMessageKind::TerminalStart(payload) => (payload.terminal_id.as_deref(), payload.flow),
+        ClientMessageKind::TerminalAttach(payload) => {
+            (Some(payload.terminal_id.as_str()), payload.flow)
+        }
+        _ => return,
+    };
+    let mut scope = event_scope.write().await;
+    if let Some(terminal_id) = terminal_id {
+        scope.paused_terminals.remove(terminal_id);
+    }
+    if flow.is_some_and(|flow| flow >= 1) {
+        scope.terminal_flow = true;
     }
 }
 
@@ -259,6 +306,9 @@ fn legacy_scope_candidate(message: &ClientMessage) -> LegacyScopeCandidate {
             terminal(&payload.tenant_id, Some(&payload.terminal_id))
         }
         ClientMessageKind::TerminalClear(payload) => {
+            terminal(&payload.tenant_id, Some(&payload.terminal_id))
+        }
+        ClientMessageKind::TerminalPause(payload) => {
             terminal(&payload.tenant_id, Some(&payload.terminal_id))
         }
         ClientMessageKind::CodexThreadStart(payload)
@@ -575,9 +625,14 @@ pub(super) fn legacy_event_is_visible(event: &PublishedEvent, scope: &LegacyEven
             .is_some_and(|id| scope.codex_sessions.contains(id));
     }
     if event.event_type.starts_with("terminal.") {
-        return event
-            .scope_id()
-            .is_some_and(|id| scope.terminals.contains(id));
+        let Some(id) = event.scope_id().filter(|id| scope.terminals.contains(*id)) else {
+            return false;
+        };
+        return match event.event_type.as_str() {
+            "terminal.output" => !scope.paused_terminals.contains(id),
+            "terminal.input.accepted" => !scope.terminal_flow,
+            _ => true,
+        };
     }
     true
 }
@@ -1294,6 +1349,20 @@ async fn dispatch(
                     tenant_id: payload.tenant_id,
                 })
                 .await?;
+        }
+        ClientMessageKind::TerminalPause(payload) => {
+            authorize_terminal_request(
+                &message.id,
+                &payload.tenant_id,
+                "terminal.pause",
+                auth,
+                state,
+            )
+            .await?;
+            // The pause itself is this connection's scope, set by the caller.
+            state
+                .local_terminals
+                .ensure_running(&payload.terminal_id, &payload.tenant_id)?;
         }
         ClientMessageKind::CodexThreadStart(payload) => {
             handle_codex_lifecycle(
@@ -2270,6 +2339,122 @@ mod tests {
         assert_eq!(attached.payload["running"], false);
         assert_eq!(attached.payload["requestId"], "attach-missing");
         assert!(legacy_event_is_visible(&attached, &*scope.read().await));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paused_terminal_output_skips_only_this_connection_until_it_attaches() {
+        let state = test_state().await;
+        let auth = AuthContext {
+            principal_id: "device".to_owned(),
+            tenant_id: "local".to_owned(),
+            token_id: "device".to_owned(),
+        };
+        let flowing = tokio::sync::RwLock::new(LegacyEventScope::default());
+        let other = tokio::sync::RwLock::new(LegacyEventScope::default());
+        let send = |scope: &'static str, frame: Value| {
+            let state = state.clone();
+            let auth = auth.clone();
+            let scope = if scope == "flowing" { &flowing } else { &other };
+            async move { super::dispatch_scoped_client_message(frame, &state, Some(&auth), scope).await }
+        };
+        send(
+            "flowing",
+            json!({
+                "id": "start", "type": "terminal.start",
+                "payload": {
+                    "terminalId": "term-flow", "tenantId": "local",
+                    "cwd": std::env::temp_dir().display().to_string(), "shell": "/bin/sh", "flow": 1
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        send(
+            "other",
+            json!({
+                "id": "attach-other", "type": "terminal.attach",
+                "payload": { "terminalId": "term-flow", "tenantId": "local" }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let event = |event_type: &str| {
+            PublishedEvent::new(EventRecord::new(
+                event_type,
+                None,
+                None,
+                Some("term-flow".to_owned()),
+                json!({ "terminalId": "term-flow" }),
+            ))
+        };
+        let output = event("terminal.output");
+        let accepted = event("terminal.input.accepted");
+        // `flow: 1` drops input acknowledgements for that connection only.
+        assert!(!legacy_event_is_visible(&accepted, &*flowing.read().await));
+        assert!(legacy_event_is_visible(&accepted, &*other.read().await));
+        assert!(legacy_event_is_visible(&output, &*flowing.read().await));
+
+        send(
+            "flowing",
+            json!({
+                "id": "pause", "type": "terminal.pause",
+                "payload": { "terminalId": "term-flow", "tenantId": "local" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!legacy_event_is_visible(&output, &*flowing.read().await));
+        assert!(legacy_event_is_visible(
+            &event("terminal.exited"),
+            &*flowing.read().await
+        ));
+        assert!(legacy_event_is_visible(&output, &*other.read().await));
+
+        // Another connection's attach does not resume this one; its own does.
+        send(
+            "other",
+            json!({
+                "id": "attach-other-2", "type": "terminal.attach",
+                "payload": { "terminalId": "term-flow", "tenantId": "local" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!legacy_event_is_visible(&output, &*flowing.read().await));
+        send(
+            "flowing",
+            json!({
+                "id": "attach", "type": "terminal.attach",
+                "payload": { "terminalId": "term-flow", "tenantId": "local", "flow": 1 }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(legacy_event_is_visible(&output, &*flowing.read().await));
+
+        let missing = send(
+            "flowing",
+            json!({
+                "id": "pause-missing", "type": "terminal.pause",
+                "payload": { "terminalId": "term-missing", "tenantId": "local" }
+            }),
+        )
+        .await
+        .unwrap_err();
+        let missing = serde_json::to_value(missing).unwrap();
+        assert_eq!(missing["payload"]["terminalId"], "term-missing");
+
+        send(
+            "flowing",
+            json!({
+                "id": "stop", "type": "terminal.stop",
+                "payload": { "terminalId": "term-flow", "tenantId": "local", "force": true }
+            }),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -508,6 +508,8 @@ pub enum ClientMessageKind {
     TerminalAttach(TerminalAttachRequest),
     #[serde(rename = "terminal.clear")]
     TerminalClear(TerminalClearRequest),
+    #[serde(rename = "terminal.pause")]
+    TerminalPause(TerminalPauseRequest),
     #[serde(rename = "codex.thread.start")]
     CodexThreadStart(CodexLifecycleRequest),
     #[serde(rename = "codex.turn.start")]
@@ -736,6 +738,10 @@ pub struct TerminalStartRequest {
     /// Load the TodeX shell integration into a local bash, zsh or fish.
     #[serde(default)]
     pub shell_integration: bool,
+    /// `1`: this connection follows terminal flow control (`terminalFlow`)
+    /// and needs no `terminal.input.accepted`.
+    #[serde(default)]
+    pub flow: Option<u8>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -799,11 +805,24 @@ pub struct TerminalAttachRequest {
     pub rows: Option<u16>,
     #[serde(default)]
     pub cols: Option<u16>,
+    /// As on `terminal.start`.
+    #[serde(default)]
+    pub flow: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalClearRequest {
+    pub terminal_id: String,
+    pub tenant_id: String,
+}
+
+/// Stops this connection's `terminal.output` for the terminal until its next
+/// `terminal.attach` (or `terminal.start`) for it: a client that fell behind
+/// skips ahead to a snapshot instead of receiving what it would drop.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalPauseRequest {
     pub terminal_id: String,
     pub tenant_id: String,
 }
@@ -1330,6 +1349,26 @@ mod tests {
             "payload": { "terminalId": "term-1", "tenantId": "local" }
         }));
         assert!(matches!(clear.kind, ClientMessageKind::TerminalClear(_)));
+
+        let pause = parse_message(json!({
+            "id": "terminal-pause-1",
+            "type": "terminal.pause",
+            "payload": { "terminalId": "term-1", "tenantId": "local" }
+        }));
+        match pause.kind {
+            ClientMessageKind::TerminalPause(payload) => assert_eq!(payload.terminal_id, "term-1"),
+            other => panic!("unexpected message kind: {other:?}"),
+        }
+
+        let flow_attach = parse_message(json!({
+            "id": "terminal-attach-2",
+            "type": "terminal.attach",
+            "payload": { "terminalId": "term-1", "tenantId": "local", "flow": 1 }
+        }));
+        match flow_attach.kind {
+            ClientMessageKind::TerminalAttach(payload) => assert_eq!(payload.flow, Some(1)),
+            other => panic!("unexpected message kind: {other:?}"),
+        }
     }
 
     #[test]

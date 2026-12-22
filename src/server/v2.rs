@@ -258,6 +258,7 @@ pub(super) async fn version(
         list_events: LIST_EVENTS_VERSION,
         terminal_replay: crate::local_terminal::TERMINAL_REPLAY_VERSION,
         terminal_snapshot: crate::local_terminal::TERMINAL_SNAPSHOT_VERSION,
+        terminal_flow: crate::local_terminal::TERMINAL_FLOW_VERSION,
         mesh: state.mesh.as_ref().map(|_| super::mesh::MESH_VERSION),
         node_id: state.mesh.as_ref().map(|mesh| mesh.node_id().to_owned()),
         mesh_hub: state.mesh.as_ref().map(|_| true),
