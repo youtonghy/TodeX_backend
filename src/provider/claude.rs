@@ -1699,6 +1699,40 @@ mod tests {
     }
 
     #[test]
+    fn heartbeats_tick_their_own_call_instead_of_opening_a_subagent() {
+        let mut tools = ClaudeToolCalls::default();
+        tools.record(
+            &json!({ "type": "tool_use", "id": "toolu_1", "name": "Bash",
+                "input": { "command": "sleep 70" } }),
+            None,
+        );
+        let heartbeat = |call: &str, n: u32| {
+            json!({ "type": "tool_progress", "tool_use_id": format!("{call}-heartbeat-{n}"),
+                "tool_name": "Bash", "parent_tool_use_id": call, "heartbeat": true })
+        };
+        for n in 0..2 {
+            let id = tools.progress(&heartbeat("toolu_1", n)).unwrap();
+            assert_eq!(id, "toolu_1");
+            let payload = tools.payload(&id, "turn-1", "delta");
+            assert_eq!(payload["arguments"]["command"], "sleep 70");
+            assert!(payload["subagentId"].is_null());
+        }
+        assert!(tools.progress(&heartbeat("toolu_unseen", 0)).is_none());
+        assert_eq!(tools.0.len(), 1);
+
+        // Any other progress frame still names its call and its subagent.
+        let inner = tools
+            .progress(
+                &json!({ "type": "tool_progress", "tool_use_id": "toolu_inner",
+                "tool_name": "Read", "parent_tool_use_id": "toolu_task" }),
+            )
+            .unwrap();
+        let payload = tools.payload(&inner, "turn-1", "delta");
+        assert_eq!(payload["toolName"], "Read");
+        assert_eq!(payload["subagentId"], "toolu_task");
+    }
+
+    #[test]
     fn ask_user_question_maps_to_the_shared_user_input_shape() {
         let details = claude_question_details(&ask_user_question_input()).unwrap();
         assert_eq!(details["questions"][0]["id"], "q0");
@@ -3791,10 +3825,8 @@ async fn read_claude_turn(
             }
             Some("tool_progress") => {
                 saw_output = true;
-                let subagent = message.get("parent_tool_use_id").and_then(Value::as_str);
-                if let Some(id) = message.get("tool_use_id").and_then(Value::as_str) {
-                    tools.name_if_unknown(id, message.get("tool_name"), subagent);
-                    sink.emit("tool.updated", tools.payload(id, &prompt.turn_id, "delta"))
+                if let Some(id) = tools.progress(&message) {
+                    sink.emit("tool.updated", tools.payload(&id, &prompt.turn_id, "delta"))
                         .await?;
                 }
             }
@@ -5085,6 +5117,22 @@ impl ClaudeToolCalls {
             call.input = input.clone();
         }
         Some(id)
+    }
+
+    /// The call a `tool_progress` frame reports on. Heartbeats of a
+    /// long-running call carry a made-up id (`<call>-heartbeat-<n>`) and name
+    /// the call itself, not a subagent, as `parent_tool_use_id`: they tick that
+    /// call and never open one of their own.
+    fn progress(&mut self, message: &Value) -> Option<String> {
+        let id = message.get("tool_use_id").and_then(Value::as_str)?;
+        let parent = message.get("parent_tool_use_id").and_then(Value::as_str);
+        if message.get("heartbeat").and_then(Value::as_bool) == Some(true) {
+            return parent
+                .filter(|parent| self.0.contains_key(*parent))
+                .map(str::to_owned);
+        }
+        self.name_if_unknown(id, message.get("tool_name"), parent);
+        Some(id.to_owned())
     }
 
     fn name_if_unknown(&mut self, id: &str, name: Option<&Value>, subagent: Option<&str>) {
