@@ -21,7 +21,7 @@ mod opencode;
 pub(crate) mod pi;
 mod store;
 
-pub(crate) use model_fetch::http_client;
+pub(crate) use model_fetch::{http_client, model_listing_urls};
 pub use store::AgentProviderProfile;
 use store::{AgentProviderBucket, AgentProviderStore};
 
@@ -363,9 +363,12 @@ pub struct ActivateInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportLiveInput {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// One provider in an export file. Secrets are exported in clear so the file
@@ -752,26 +755,61 @@ impl AgentProviderService {
         self.agent_block(&dirs, agent, &self.bucket(agent).await)
     }
 
-    /// Capture the current live config as a stored profile.
+    /// Capture the current live config as a stored profile, or sync live
+    /// changes back into an existing profile when `overwrite` is set.
+    /// Exclusive agents may pass an empty `id` (with `overwrite: false`) to
+    /// allocate the next available `imported` / `imported-2`… id.
     pub async fn import_live(
         &self,
         agent: ProviderKind,
         input: ImportLiveInput,
     ) -> Result<Value, AppError> {
-        let id = input.id.trim();
-        validate_provider_id(id)?;
         let _guard = self.lock_for(agent).lock().await;
         let dirs = self.dirs();
-        if self.store.profile(agent, id).await.is_some() {
+        let bucket = self.bucket(agent).await;
+        let raw_id = input.id.trim();
+        let requested_name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let (id, auto_name) = if raw_id.is_empty() {
+            if input.overwrite {
+                return Err(AppError::InvalidRequest(
+                    "provider id is required when overwrite is true".to_owned(),
+                ));
+            }
+            if is_additive(agent) {
+                return Err(AppError::InvalidRequest(
+                    "provider id is required for additive agents".to_owned(),
+                ));
+            }
+            let (id, name) =
+                next_imported_id_and_name(&bucket, requested_name.unwrap_or(IMPORTED_NAME));
+            (id, Some(name))
+        } else {
+            validate_provider_id(raw_id)?;
+            (raw_id.to_owned(), None)
+        };
+
+        let existing = bucket.providers.get(&id).cloned();
+        if existing.is_some() && !input.overwrite {
             return Err(AppError::Conflict(format!(
                 "provider {id} already exists for {}",
+                agent.as_str()
+            )));
+        }
+        if existing.is_none() && input.overwrite {
+            return Err(AppError::NotFound(format!(
+                "provider {id} does not exist for {}",
                 agent.as_str()
             )));
         }
 
         let (settings_config, is_live) = if is_additive(agent) {
             let nodes = additive_nodes(&dirs, agent)?;
-            let node = nodes.get(id).cloned().ok_or_else(|| {
+            let node = nodes.get(&id).cloned().ok_or_else(|| {
                 AppError::NotFound(format!(
                     "no {id} provider in the live {} config",
                     agent.as_str()
@@ -780,32 +818,69 @@ impl AgentProviderService {
             let selected = additive_selection(&dirs, agent)?
                 .get("providerId")
                 .and_then(Value::as_str)
-                == Some(id);
+                == Some(id.as_str());
             (node, selected)
         } else {
             let live = read_live(&dirs, agent)?.ok_or_else(|| {
                 AppError::NotFound(format!("no live {} config to import", agent.as_str()))
             })?;
-            (exclusive(agent)?.owned_part(&live), true)
+            let projection = exclusive(agent)?;
+            let settings = match existing.as_ref() {
+                Some(stored) => projection.backfilled(&live, &stored.settings_config)?,
+                None => projection.owned_part(&live),
+            };
+            (settings, true)
         };
 
-        let name = input
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| id.to_owned());
+        if serde_json::to_vec(&settings_config)?.len() > MAX_PROVIDER_SETTINGS_BYTES {
+            return Err(AppError::InvalidRequest(format!(
+                "live config for {} exceeds the {MAX_PROVIDER_SETTINGS_BYTES} byte limit",
+                agent.as_str()
+            )));
+        }
+
+        let name = if let Some(stored) = existing.as_ref() {
+            requested_name
+                .map(str::to_owned)
+                .unwrap_or_else(|| stored.name.clone())
+        } else {
+            auto_name
+                .or_else(|| requested_name.map(str::to_owned))
+                .unwrap_or_else(|| id.clone())
+        };
         if name.chars().count() > MAX_PROVIDER_NAME_CHARS {
             return Err(AppError::InvalidRequest(format!(
                 "provider name must be 1-{MAX_PROVIDER_NAME_CHARS} characters"
             )));
         }
-        self.enforce_limit(agent, id).await?;
-        self.store_imported(agent, id, name, settings_config)
-            .await?;
+
+        if let Some(stored) = existing {
+            let now = now_millis();
+            self.store
+                .upsert(
+                    agent,
+                    AgentProviderProfile {
+                        id: stored.id,
+                        name,
+                        settings_config,
+                        website_url: stored.website_url,
+                        category: stored.category,
+                        notes: stored.notes,
+                        icon: stored.icon,
+                        icon_color: stored.icon_color,
+                        sort_index: stored.sort_index,
+                        created_at: stored.created_at,
+                        updated_at: now,
+                    },
+                )
+                .await?;
+        } else {
+            self.enforce_limit(agent, &id).await?;
+            self.store_imported(agent, &id, name, settings_config)
+                .await?;
+        }
         if is_live {
-            self.store.set_current(agent, Some(id.to_owned())).await?;
+            self.store.set_current(agent, Some(id)).await?;
         }
         self.agent_block(&dirs, agent, &self.bucket(agent).await)
     }
@@ -848,13 +923,7 @@ impl AgentProviderService {
         bucket: &AgentProviderBucket,
         settings_config: Value,
     ) -> Result<(), AppError> {
-        let (id, name) = (1..)
-            .map(|index: usize| match index {
-                1 => ("imported".to_owned(), IMPORTED_NAME.to_owned()),
-                n => (format!("imported-{n}"), format!("{IMPORTED_NAME} {n}")),
-            })
-            .find(|(id, _)| !bucket.providers.contains_key(id))
-            .expect("unbounded ids");
+        let (id, name) = next_imported_id_and_name(bucket, IMPORTED_NAME);
         match self.enforce_limit(agent, &id).await {
             Ok(()) => {}
             Err(AppError::ResourceExhausted(_)) => return Ok(()),
@@ -1209,6 +1278,16 @@ fn project_live(
     exclusive(agent)?.project(dirs, settings, remove_auth, known)?;
     bump_config_revision_for(agent);
     Ok(())
+}
+
+fn next_imported_id_and_name(bucket: &AgentProviderBucket, base_name: &str) -> (String, String) {
+    (1..)
+        .map(|index: usize| match index {
+            1 => ("imported".to_owned(), base_name.to_owned()),
+            n => (format!("imported-{n}"), format!("{base_name} {n}")),
+        })
+        .find(|(id, _)| !bucket.providers.contains_key(id))
+        .expect("unbounded ids")
 }
 
 /// Every stored profile's settings, for [`ExclusiveProjection::project`].
@@ -1908,6 +1987,7 @@ mod tests {
                 ImportLiveInput {
                     id: "sub".to_owned(),
                     name: Some("Subscription".to_owned()),
+                    overwrite: false,
                 },
             )
             .await
@@ -2202,6 +2282,7 @@ mod tests {
                 ImportLiveInput {
                     id: "imported".to_owned(),
                     name: Some("Imported".to_owned()),
+                    overwrite: false,
                 },
             )
             .await
@@ -2241,6 +2322,7 @@ mod tests {
                 ImportLiveInput {
                     id: "external".to_owned(),
                     name: None,
+                    overwrite: false,
                 },
             )
             .await

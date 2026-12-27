@@ -504,6 +504,7 @@ async fn import_live_captures_only_the_managed_keys() {
             ImportLiveInput {
                 id: "imported".into(),
                 name: None,
+                overwrite: false,
             },
         )
         .await
@@ -524,4 +525,122 @@ async fn import_live_captures_only_the_managed_keys() {
         "the outgoing profile's model is not left behind"
     );
     assert_eq!(stored_probe(&service, "imported").await, Probe::none());
+}
+
+#[tokio::test]
+async fn import_live_supports_auto_id_and_overwriting_existing_profile() {
+    let root = Root::new();
+    let service = service_in(&root.0).await;
+    let dirs = dirs_in(&root.0);
+    claude::write_live(
+        &dirs,
+        &json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "key-1",
+                "ANTHROPIC_MODEL": "deepseek-chat"
+            },
+            "hooks": {}
+        }),
+    )
+    .unwrap();
+    // First import takes `imported`.
+    service
+        .import_live(
+            ProviderKind::ClaudeCode,
+            ImportLiveInput {
+                id: String::new(),
+                name: Some("已导入".into()),
+                overwrite: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(stored(&service, "imported").await.is_some());
+
+    // Explicit duplicate without overwrite keeps the 409 Conflict contract.
+    let err = service
+        .import_live(
+            ProviderKind::ClaudeCode,
+            ImportLiveInput {
+                id: "imported".into(),
+                name: None,
+                overwrite: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+
+    // Modify live managed keys externally, then sync back into `imported`.
+    claude::write_live(
+        &dirs,
+        &json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "key-1",
+                "ANTHROPIC_MODEL": "deepseek-reasoner",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-chat"
+            },
+            "hooks": {}
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        service.live(ProviderKind::ClaudeCode).await.unwrap()["matchesCurrent"],
+        false
+    );
+    service
+        .import_live(
+            ProviderKind::ClaudeCode,
+            ImportLiveInput {
+                id: "imported".into(),
+                name: None,
+                overwrite: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&service, "imported").await.unwrap(),
+        json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "key-1",
+                "ANTHROPIC_MODEL": "deepseek-reasoner",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-chat"
+            }
+        })
+    );
+    assert_eq!(
+        service.live(ProviderKind::ClaudeCode).await.unwrap()["matchesCurrent"],
+        true
+    );
+
+    // Auto-id import allocates `imported-2` with numbered name.
+    service
+        .import_live(
+            ProviderKind::ClaudeCode,
+            ImportLiveInput {
+                id: String::new(),
+                name: Some("已导入".into()),
+                overwrite: false,
+            },
+        )
+        .await
+        .unwrap();
+    let second = service
+        .store
+        .profile(ProviderKind::ClaudeCode, "imported-2")
+        .await
+        .expect("imported-2 allocated");
+    assert_eq!(second.name, "已导入 2");
+    assert_eq!(
+        service
+            .bucket(ProviderKind::ClaudeCode)
+            .await
+            .current_provider_id
+            .as_deref(),
+        Some("imported-2")
+    );
 }

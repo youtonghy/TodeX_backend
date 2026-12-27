@@ -597,33 +597,37 @@ fn claude_discovery_env(key: &str) -> Option<String> {
     })
 }
 
-/// `{base}/v1/models`, or `None` when discovery must not send credentials
-/// there: anything but https is only allowed for a loopback gateway.
-fn claude_discovery_url(base: &str) -> Option<reqwest::Url> {
-    let url = match reqwest::Url::parse(&format!("{}/v1/models", base.trim().trim_end_matches('/')))
-    {
-        Ok(url) => url,
-        Err(error) => {
-            tracing::warn!(%error, "ignoring invalid ANTHROPIC_BASE_URL for model discovery");
-            return None;
-        }
-    };
-    let loopback = url
-        .host_str()
-        .is_some_and(crate::listen_addrs::is_loopback_host);
-    match url.scheme() {
-        "https" => Some(url),
-        "http" if loopback => Some(url),
-        scheme => {
-            // Host and scheme only: the URL itself may carry userinfo.
-            tracing::warn!(
-                scheme,
-                host = url.host_str().unwrap_or_default(),
-                "skipping Claude model discovery: a non-loopback ANTHROPIC_BASE_URL must use https"
-            );
-            None
-        }
-    }
+/// Candidate `/models` URLs for `ANTHROPIC_BASE_URL`, excluding any endpoint
+/// we must not send credentials to: plain `http` is allowed only on loopback.
+fn claude_discovery_urls(base: &str) -> Vec<reqwest::Url> {
+    crate::agent_providers::model_listing_urls(true, base)
+        .into_iter()
+        .filter_map(|candidate| {
+            let url = match reqwest::Url::parse(&candidate) {
+                Ok(url) => url,
+                Err(error) => {
+                    tracing::warn!(%error, "ignoring invalid ANTHROPIC_BASE_URL for model discovery");
+                    return None;
+                }
+            };
+            let loopback = url
+                .host_str()
+                .is_some_and(crate::listen_addrs::is_loopback_host);
+            match url.scheme() {
+                "https" => Some(url),
+                "http" if loopback => Some(url),
+                scheme => {
+                    // Host and scheme only: the URL itself may carry userinfo.
+                    tracing::warn!(
+                        scheme,
+                        host = url.host_str().unwrap_or_default(),
+                        "skipping Claude model discovery: a non-loopback ANTHROPIC_BASE_URL must use https"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 impl ClaudeDriver {
@@ -758,28 +762,51 @@ impl ProviderDriver for ClaudeDriver {
             return self.cli_models(workspace).await;
         };
         let fetch = async {
-            let Some(url) = claude_discovery_url(&base) else {
+            let urls = claude_discovery_urls(&base);
+            if urls.is_empty() {
+                return Ok(claude_model_aliases());
+            }
+            let client = crate::agent_providers::http_client()?;
+            let auth_token = claude_discovery_env("ANTHROPIC_AUTH_TOKEN");
+            let api_key = claude_discovery_env("ANTHROPIC_API_KEY");
+            let mut response = None;
+            for (index, url) in urls.iter().enumerate() {
+                super::claude_region::check_http(client, url).await?;
+                let request = client.get(url.clone()).timeout(CLAUDE_DISCOVERY_TIMEOUT);
+                // Same headers Claude Code itself sends: ANTHROPIC_AUTH_TOKEN as a
+                // bearer token, taking precedence over ANTHROPIC_API_KEY (x-api-key).
+                let request = if let Some(token) = auth_token.as_deref() {
+                    request.bearer_auth(token)
+                } else if let Some(key) = api_key.as_deref() {
+                    request.header("x-api-key", key)
+                } else {
+                    request
+                };
+                let resp = request
+                    .header("anthropic-version", "2023-06-01")
+                    .send()
+                    .await
+                    .map_err(|error| {
+                        AppError::ProviderUnavailable(format!(
+                            "Claude model discovery failed: {error}"
+                        ))
+                    })?;
+                let status = resp.status();
+                if status.is_success() {
+                    response = Some(resp);
+                    break;
+                }
+                let can_fallback = matches!(
+                    status,
+                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                ) && index + 1 < urls.len();
+                if !can_fallback {
+                    return Ok(claude_model_aliases());
+                }
+            }
+            let Some(response) = response else {
                 return Ok(claude_model_aliases());
             };
-            let client = crate::agent_providers::http_client()?;
-            super::claude_region::check_http(client, &url).await?;
-            let request = client.get(url).timeout(CLAUDE_DISCOVERY_TIMEOUT);
-            // Same headers Claude Code itself sends: ANTHROPIC_AUTH_TOKEN as a
-            // bearer token, taking precedence over ANTHROPIC_API_KEY (x-api-key).
-            let request = if let Some(token) = claude_discovery_env("ANTHROPIC_AUTH_TOKEN") {
-                request.bearer_auth(token)
-            } else if let Some(key) = claude_discovery_env("ANTHROPIC_API_KEY") {
-                request.header("x-api-key", key)
-            } else {
-                request
-            };
-            let response = request
-                .header("anthropic-version", "2023-06-01")
-                .send()
-                .await
-                .map_err(|error| {
-                    AppError::ProviderUnavailable(format!("Claude model discovery failed: {error}"))
-                })?;
             let payload: Value = response.json().await.map_err(|error| {
                 AppError::ProviderUnavailable(format!("Claude model catalog invalid: {error}"))
             })?;
@@ -1347,7 +1374,7 @@ mod tests {
     }
 
     use super::{
-        claude_cli_models, claude_command_catalog, claude_discovery_url, claude_frame_limit_reset,
+        claude_cli_models, claude_command_catalog, claude_discovery_urls, claude_frame_limit_reset,
         claude_frame_limit_window, claude_model_aliases, claude_model_family,
         claude_permission_details, claude_question_details, claude_question_response,
         claude_quota_event, claude_result_error, claude_transcript_loadable, claude_user_content,
@@ -1465,18 +1492,23 @@ mod tests {
 
     #[test]
     fn model_discovery_requires_https_except_on_loopback() {
+        let urls: Vec<String> = claude_discovery_urls("https://gw.example.com/")
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect();
         assert_eq!(
-            claude_discovery_url("https://gw.example.com/")
-                .unwrap()
-                .as_str(),
-            "https://gw.example.com/v1/models"
+            urls,
+            vec![
+                "https://gw.example.com/v1/models",
+                "https://gw.example.com/models",
+            ]
         );
         for base in [
             "http://127.0.0.1:8080",
             "http://localhost:4000",
             "http://[::1]:9",
         ] {
-            assert!(claude_discovery_url(base).is_some(), "{base}");
+            assert!(!claude_discovery_urls(base).is_empty(), "{base}");
         }
         for base in [
             "http://gw.example.com",
@@ -1484,7 +1516,7 @@ mod tests {
             "ftp://gw.example.com",
             "not a url",
         ] {
-            assert!(claude_discovery_url(base).is_none(), "{base}");
+            assert!(claude_discovery_urls(base).is_empty(), "{base}");
         }
     }
 

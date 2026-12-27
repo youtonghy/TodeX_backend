@@ -39,6 +39,9 @@ pub(super) struct CliEgress {
     bypass: Option<String>,
     extra_ca: Option<PathBuf>,
     check_account: bool,
+    /// Third-party endpoints and cloud platforms bypass the Anthropic
+    /// official-endpoint region preflight.
+    skip_region_check: bool,
     #[cfg(test)]
     test_workspace: Option<PathBuf>,
 }
@@ -124,22 +127,25 @@ impl CliEgress {
             }
         }
         let get = |key| settings.get(key).filter(|value| !value.trim().is_empty());
-        if [
+        let third_party_cloud = [
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY",
         ]
         .into_iter()
         .any(|key| get(key).is_some_and(|value| !matches!(value.as_str(), "0" | "false")))
-            || get("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some()
-        {
-            return Err(AppError::ClaudeRegionUnverified);
-        }
-        if let Some(base) = get("ANTHROPIC_BASE_URL") {
+            || get("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some();
+        let third_party_base = if let Some(base) = get("ANTHROPIC_BASE_URL") {
             let url = reqwest::Url::parse(base).map_err(unverified)?;
-            if !official_api(&url) {
-                return Err(AppError::ClaudeRegionUnverified);
-            }
+            !http_requires_region_check(&url)?
+        } else {
+            false
+        };
+        if third_party_cloud || third_party_base {
+            return Ok(Self {
+                skip_region_check: true,
+                ..Self::default()
+            });
         }
         Ok(Self {
             proxy: PROXY_KEYS.iter().find_map(|key| get(*key)).cloned(),
@@ -147,10 +153,14 @@ impl CliEgress {
             extra_ca: get("NODE_EXTRA_CA_CERTS").map(PathBuf::from),
             check_account: get("ANTHROPIC_API_KEY").is_none()
                 && get("ANTHROPIC_AUTH_TOKEN").is_none(),
+            skip_region_check: false,
         })
     }
 
     pub(super) async fn check(&self) -> Result<(), AppError> {
+        if self.skip_region_check {
+            return Ok(());
+        }
         if cfg!(test) {
             #[cfg(test)]
             if let Some(workspace) = &self.test_workspace {
@@ -219,7 +229,9 @@ pub(crate) async fn check_quota() -> Result<(), AppError> {
 }
 
 /// For daemon-owned HTTP requests, use the exact client sending the business
-/// request (its proxy resolver need not be the same as the CLI's).
+/// request (its proxy resolver need not be the same as the CLI's). Region
+/// verification applies only to official Anthropic endpoints; valid third-party
+/// API endpoints are allowed through directly.
 pub(crate) async fn check_http(
     client: &reqwest::Client,
     url: &reqwest::Url,
@@ -227,8 +239,8 @@ pub(crate) async fn check_http(
     if cfg!(test) {
         return Ok(());
     }
-    if !official_api(url) {
-        return Err(AppError::ClaudeRegionUnverified);
+    if !http_requires_region_check(url)? {
+        return Ok(());
     }
     tokio::time::timeout(BUDGET, async {
         let outlet = trace(client, "https://api.anthropic.com/cdn-cgi/trace", API).await?;
@@ -236,6 +248,29 @@ pub(crate) async fn check_http(
     })
     .await
     .map_err(unverified)?
+}
+
+/// Whether `url` targets an official Anthropic endpoint that requires region
+/// verification (`Ok(true)`), a valid third-party endpoint that bypasses it
+/// (`Ok(false)`), or an invalid/spoofed URL (`Err(ClaudeRegionUnverified)`).
+fn http_requires_region_check(url: &reqwest::Url) -> Result<bool, AppError> {
+    if official_api(url) {
+        return Ok(true);
+    }
+    if matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !is_anthropic_host(host))
+    {
+        return Ok(false);
+    }
+    Err(AppError::ClaudeRegionUnverified)
+}
+
+fn is_anthropic_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(host.as_str(), "anthropic.com" | "claude.ai" | "claude.com")
+        || host.ends_with(".anthropic.com")
+        || host.ends_with(".claude.ai")
+        || host.ends_with(".claude.com")
 }
 
 fn official_api(url: &reqwest::Url) -> bool {
@@ -569,5 +604,22 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         server.abort();
+    }
+
+    #[test]
+    fn region_check_applies_only_to_official_anthropic_hosts() {
+        let check = |raw: &str| http_requires_region_check(&reqwest::Url::parse(raw).unwrap());
+        assert_eq!(check("https://api.anthropic.com/v1/models").unwrap(), true);
+        assert_eq!(
+            check("https://api.deepseek.com/anthropic/v1/models").unwrap(),
+            false
+        );
+        assert_eq!(check("http://127.0.0.1:8080/v1/models").unwrap(), false);
+        assert!(check("http://api.anthropic.com/v1/models").is_err());
+        assert!(check("https://api.anthropic.com:8443/v1/models").is_err());
+        assert!(check("https://api.anthropic.com./v1/models").is_err());
+        assert!(check("https://claude.ai/api").is_err());
+        assert!(check("https://platform.claude.com/v1").is_err());
+        assert!(check("ftp://example.com/v1/models").is_err());
     }
 }
