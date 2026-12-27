@@ -149,24 +149,6 @@ pub(crate) fn bump_shared_config_revision() {
     with_config_revisions(ConfigRevisions::bump_shared);
 }
 
-/// Read one env value from the live Claude `settings.json`, so model
-/// discovery follows the currently activated provider rather than only the
-/// daemon's own process environment.
-pub(crate) fn claude_live_env(key: &str) -> Option<String> {
-    let dirs = AgentDirs::detect();
-    claude::read_live(&dirs)
-        .ok()
-        .flatten()
-        .and_then(|settings| {
-            settings
-                .get("env")
-                .and_then(|env| env.get(key))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .filter(|value| !value.trim().is_empty())
-}
-
 /// The config directory a spawned `claude` resolves sessions under:
 /// `$CLAUDE_CONFIG_DIR` (forwarded to the child) or `~/.claude`.
 pub(crate) fn claude_config_dir() -> PathBuf {

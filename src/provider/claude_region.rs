@@ -273,6 +273,12 @@ fn is_anthropic_host(host: &str) -> bool {
         || host.ends_with(".claude.com")
 }
 
+pub(crate) fn is_official_anthropic_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|url| official_api(&url))
+}
+
 fn official_api(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some(API)

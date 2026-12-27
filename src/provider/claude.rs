@@ -110,8 +110,11 @@ pub struct ClaudeDriver {
 #[derive(Clone)]
 struct ClaudeProbe {
     commands: Vec<ProviderCommandDescriptor>,
-    /// Empty when the CLI reports no usable model list.
+    /// Official catalog shaped with family aliases; empty when the CLI reports
+    /// no usable model list.
     models: Vec<super::types::ProviderModelDescriptor>,
+    /// Concrete models resolved from `initialize` for non-official setups.
+    non_official_models: Vec<super::types::ProviderModelDescriptor>,
 }
 
 /// Claude Code accepts both family aliases (`opus`) and concrete model ids
@@ -380,16 +383,14 @@ fn claude_model_aliases() -> Vec<super::types::ProviderModelDescriptor> {
     models
 }
 
-/// Effort rungs for a gateway-discovered id: pinned entries reuse their
-/// spec, and unknown ids in xhigh-capable families postdate the pinned list.
+/// Effort rungs for a gateway-discovered or configured custom id: pinned
+/// entries reuse their spec, and unknown ids match the effort tiers Claude Code
+/// reports for custom models.
 fn claude_discovered_efforts(id: &str) -> &'static [&'static str] {
     if let Some(spec) = CLAUDE_MODELS.iter().find(|entry| entry.0 == id) {
         return spec.3;
     }
-    match claude_model_family(id).as_deref() {
-        Some("opus") | Some("sonnet") | Some("fable") => CLAUDE_EFFORTS_ULTRACODE,
-        _ => CLAUDE_EFFORTS_MAX,
-    }
+    CLAUDE_EFFORTS_ULTRACODE
 }
 
 /// Maps a Claude model id to its picker family so discovered catalogs (for
@@ -583,18 +584,629 @@ fn claude_cli_models(initialize_response: &Value) -> Vec<super::types::ProviderM
     models
 }
 
+/// Concrete models extracted from `initialize` for non-official setups (e.g.
+/// Bedrock/Vertex/Foundry, or third-party gateways without `/v1/models`).
+/// Family aliases (`opus`/`sonnet`/`fable`/`haiku`) are expanded to their
+/// `resolvedModel` with the user-visible `displayName` so non-official models
+/// are never hidden behind official Claude family names.
+fn claude_cli_non_official_models(
+    initialize_response: &Value,
+) -> Vec<super::types::ProviderModelDescriptor> {
+    let entries = initialize_response
+        .pointer("/response/response/models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let value = item.get("value").and_then(Value::as_str)?.trim();
+            if value.is_empty() {
+                return None;
+            }
+            let resolved = item
+                .get("resolvedModel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|resolved| !resolved.is_empty())
+                .unwrap_or(value);
+            let display_name = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(resolved);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let efforts = if item.get("supportsEffort").and_then(Value::as_bool) == Some(false) {
+                Vec::new()
+            } else {
+                let mut efforts = item
+                    .get("supportedEffortLevels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if efforts.iter().any(|effort| effort == "xhigh")
+                    && !efforts.iter().any(|effort| effort == "ultracode")
+                {
+                    efforts.push("ultracode".to_owned());
+                }
+                if efforts.is_empty() {
+                    claude_discovered_efforts(resolved)
+                        .iter()
+                        .map(|effort| effort.to_string())
+                        .collect()
+                } else {
+                    efforts
+                }
+            };
+            Some((value, resolved, display_name, description, efforts))
+        })
+        .collect::<Vec<_>>();
+
+    let default_resolved = entries
+        .iter()
+        .find(|(value, ..)| *value == "default")
+        .map(|(_, resolved, ..)| *resolved);
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for (value, resolved, display_name, description, efforts) in &entries {
+        if *value == "default" {
+            continue;
+        }
+        if !seen.insert((*resolved).to_owned()) {
+            continue;
+        }
+        let spec = CLAUDE_MODELS.iter().find(|spec| spec.0 == *resolved);
+        models.push(super::types::ProviderModelDescriptor {
+            id: (*resolved).to_owned(),
+            display_name: (*display_name).to_owned(),
+            description: (*description).to_owned(),
+            is_default: false,
+            supported_reasoning_efforts: efforts.clone(),
+            default_reasoning_effort: spec.and_then(|spec| spec.4).map(str::to_owned),
+            context_window: spec.and_then(|spec| spec.5),
+            image_input: Some(true),
+            family: None,
+        });
+    }
+
+    if let Some(default_id) = default_resolved {
+        let stripped = default_id.strip_suffix("[1m]").unwrap_or(default_id);
+        if let Some(model) = models
+            .iter_mut()
+            .find(|model| model.id == default_id || model.id == stripped)
+        {
+            model.is_default = true;
+        } else if default_id != "default" && seen.insert(default_id.to_owned()) {
+            models.insert(
+                0,
+                super::types::ProviderModelDescriptor {
+                    id: default_id.to_owned(),
+                    display_name: default_id.to_owned(),
+                    description: String::new(),
+                    is_default: true,
+                    supported_reasoning_efforts: claude_discovered_efforts(default_id)
+                        .iter()
+                        .map(|effort| effort.to_string())
+                        .collect(),
+                    default_reasoning_effort: None,
+                    context_window: None,
+                    image_input: Some(true),
+                    family: None,
+                },
+            );
+        }
+    }
+    models
+}
+
 /// Upper bound for the gateway `/v1/models` request; discovery falls back to
-/// the built-in aliases rather than holding up the model picker.
+/// configured models rather than holding up the model picker.
 const CLAUDE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The managed provider (live settings.json env) wins over the daemon's own
-/// process environment so the catalog follows the active account.
-fn claude_discovery_env(key: &str) -> Option<String> {
-    crate::agent_providers::claude_live_env(key).or_else(|| {
-        std::env::var(key)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    })
+const CLAUDE_DISCOVERY_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+];
+
+const CLAUDE_ALIAS_ENV_SLOTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "opus",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+        "Custom Opus model",
+    ),
+    (
+        "sonnet",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+        "Custom Sonnet model",
+    ),
+    (
+        "fable",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+        "Custom Fable model",
+    ),
+    (
+        "haiku",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+        "Custom Haiku model",
+    ),
+];
+
+/// Claude Code settings files that influence model discovery for `workspace`,
+/// ordered from lowest to highest precedence (user settings, then ancestor
+/// `.claude/settings.json` and `.claude/settings.local.json` down to
+/// `workspace`).
+fn settings_paths_at(config_dir: &Path, workspace: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    };
+    push_unique(config_dir.join("settings.json"));
+    let ancestors: Vec<&Path> = workspace.ancestors().collect();
+    for dir in ancestors.into_iter().rev() {
+        push_unique(dir.join(".claude/settings.json"));
+        push_unique(dir.join(".claude/settings.local.json"));
+    }
+    paths
+}
+
+/// Settings files stamped into [`super::discovery::DiscoveryKey`] so external
+/// edits to Claude Code settings immediately invalidate cached catalogs.
+pub(super) fn settings_paths_for_discovery(workspace: &Path) -> Vec<PathBuf> {
+    settings_paths_at(&crate::agent_providers::claude_config_dir(), workspace)
+}
+
+/// Effective Claude Code settings layered from process environment, user
+/// `settings.json`, and workspace `.claude/settings{,.local}.json`.
+#[derive(Clone, Debug, Default)]
+struct ClaudeEffectiveSettings {
+    env: HashMap<String, String>,
+    top_level_model: Option<String>,
+}
+
+impl ClaudeEffectiveSettings {
+    fn load(workspace: &Path) -> Self {
+        Self::load_from(
+            &crate::agent_providers::claude_config_dir(),
+            workspace,
+            |key| std::env::var(key).ok(),
+        )
+    }
+
+    fn load_from<F>(config_dir: &Path, workspace: &Path, mut process_env: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut settings = Self::default();
+        for key in CLAUDE_DISCOVERY_ENV_KEYS {
+            if let Some(value) = process_env(key) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    settings.env.insert((*key).to_owned(), trimmed.to_owned());
+                }
+            }
+        }
+        for path in settings_paths_at(config_dir, workspace) {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(object)) = json5::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(model) = object.get("model").and_then(Value::as_str) {
+                let model = model.trim();
+                settings.top_level_model = (!model.is_empty()).then(|| model.to_owned());
+            }
+            if let Some(env_map) = object.get("env").and_then(Value::as_object) {
+                for (key, value) in env_map {
+                    let Some(value) = value.as_str() else {
+                        continue;
+                    };
+                    let value = value.trim();
+                    if value.is_empty() {
+                        settings.env.remove(key);
+                    } else {
+                        settings.env.insert(key.clone(), value.to_owned());
+                    }
+                }
+            }
+        }
+        settings
+    }
+
+    fn env(&self, key: &str) -> Option<&str> {
+        self.env
+            .get(key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Non-official `ANTHROPIC_BASE_URL` (excludes the official
+    /// `https://api.anthropic.com` endpoint).
+    fn third_party_base_url(&self) -> Option<&str> {
+        self.env("ANTHROPIC_BASE_URL")
+            .filter(|base| !super::claude_region::is_official_anthropic_url(base))
+    }
+
+    fn is_non_official(&self) -> bool {
+        if self.third_party_base_url().is_some() {
+            return true;
+        }
+        let cloud_switch = [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ]
+        .into_iter()
+        .any(|key| {
+            self.env(key)
+                .is_some_and(|value| !matches!(value.to_ascii_lowercase().as_str(), "0" | "false"))
+        });
+        cloud_switch || self.env("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some()
+    }
+}
+
+fn is_claude_builtin_alias(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "default" | "opus" | "sonnet" | "fable" | "haiku"
+    )
+}
+
+fn resolve_claude_alias<'a>(
+    settings: &'a ClaudeEffectiveSettings,
+    raw: &'a str,
+) -> Option<&'a str> {
+    let lower = raw.to_ascii_lowercase();
+    if lower == "default" {
+        return None;
+    }
+    if let Some((_, model_key, _, _)) = CLAUDE_ALIAS_ENV_SLOTS
+        .iter()
+        .find(|(alias, ..)| *alias == lower)
+    {
+        return settings.env(model_key);
+    }
+    Some(raw)
+}
+
+/// Real models configured in Claude Code settings/env for a non-official
+/// provider, pinned in priority order with custom display names and the active
+/// default marked.
+fn claude_configured_models(
+    settings: &ClaudeEffectiveSettings,
+) -> Vec<super::types::ProviderModelDescriptor> {
+    let mut custom_names: HashMap<&str, &str> = HashMap::new();
+    let mut custom_descriptions: HashMap<&str, &str> = HashMap::new();
+    for (_, model_key, name_key, role_desc) in CLAUDE_ALIAS_ENV_SLOTS {
+        if let Some(model_id) = settings.env(model_key) {
+            if let Some(name) = settings.env(name_key) {
+                custom_names.entry(model_id).or_insert(name);
+            }
+            custom_descriptions.entry(model_id).or_insert(*role_desc);
+        }
+    }
+
+    let resolved_anthropic_model = settings
+        .env("ANTHROPIC_MODEL")
+        .and_then(|raw| resolve_claude_alias(settings, raw));
+    let resolved_top_level = settings
+        .top_level_model
+        .as_deref()
+        .and_then(|raw| resolve_claude_alias(settings, raw));
+    let default_id = resolved_anthropic_model
+        .or(resolved_top_level)
+        .or_else(|| settings.env("ANTHROPIC_DEFAULT_OPUS_MODEL"));
+
+    let mut ordered: Vec<(&str, &str)> = Vec::new();
+    if let Some(id) = default_id {
+        let desc = custom_descriptions
+            .get(id)
+            .copied()
+            .unwrap_or("Custom model");
+        ordered.push((id, desc));
+    }
+    if let Some(id) = resolved_anthropic_model {
+        let desc = custom_descriptions
+            .get(id)
+            .copied()
+            .unwrap_or("Custom model");
+        ordered.push((id, desc));
+    }
+    if let Some(id) = resolved_top_level {
+        if !is_claude_builtin_alias(id) {
+            let desc = custom_descriptions
+                .get(id)
+                .copied()
+                .unwrap_or("Custom model");
+            ordered.push((id, desc));
+        }
+    }
+    for (_, model_key, _, role_desc) in CLAUDE_ALIAS_ENV_SLOTS {
+        if let Some(id) = settings.env(model_key) {
+            ordered.push((id, *role_desc));
+        }
+    }
+    if let Some(id) = settings.env("ANTHROPIC_SMALL_FAST_MODEL") {
+        ordered.push((id, "Custom small/fast model"));
+    }
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for (id, description) in ordered {
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let spec = CLAUDE_MODELS.iter().find(|spec| spec.0 == id);
+        let display_name = custom_names
+            .get(id)
+            .copied()
+            .or_else(|| spec.map(|spec| spec.1))
+            .unwrap_or(id);
+        let efforts = claude_discovered_efforts(id);
+        models.push(super::types::ProviderModelDescriptor {
+            id: id.to_owned(),
+            display_name: display_name.to_owned(),
+            description: description.to_owned(),
+            is_default: default_id == Some(id),
+            supported_reasoning_efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+            default_reasoning_effort: spec.and_then(|spec| spec.4).map(str::to_owned),
+            context_window: spec.and_then(|spec| spec.5),
+            image_input: Some(true),
+            family: None,
+        });
+    }
+    models
+}
+
+fn is_non_chat_gateway_model(item: &Value) -> bool {
+    const NON_CHAT_TAGS: &[&str] = &[
+        "embedding",
+        "rerank",
+        "audio",
+        "tts",
+        "whisper",
+        "image",
+        "moderation",
+        "transcription",
+    ];
+    for field in ["kind", "type"] {
+        if let Some(raw) = item.get(field).and_then(Value::as_str) {
+            let lower = raw.to_ascii_lowercase();
+            if NON_CHAT_TAGS.iter().any(|tag| lower.contains(tag)) {
+                return true;
+            }
+        }
+    }
+    let supports_chat = item
+        .get("supports_chat")
+        .or_else(|| item.get("supportsChat"))
+        .and_then(Value::as_bool);
+    let supports_tools = item
+        .get("supports_tools")
+        .or_else(|| item.get("supportsTools"))
+        .and_then(Value::as_bool);
+    supports_chat == Some(false) && supports_tools == Some(false)
+}
+
+fn parse_gateway_models(payload: &Value) -> Vec<super::types::ProviderModelDescriptor> {
+    let entries = payload
+        .get("data")
+        .or_else(|| payload.get("models"))
+        .and_then(Value::as_array);
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for item in entries.into_iter().flatten() {
+        if is_non_chat_gateway_model(item) {
+            continue;
+        }
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let display_name = item
+            .get("display_name")
+            .or_else(|| item.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        let efforts = claude_discovered_efforts(id);
+        let context_window = item
+            .get("context_window")
+            .or_else(|| item.get("contextWindow"))
+            .or_else(|| item.get("context_length"))
+            .or_else(|| item.get("contextLength"))
+            .and_then(Value::as_u64);
+        let image_input = item
+            .get("supports_image_input")
+            .or_else(|| item.get("supportsImageInput"))
+            .and_then(Value::as_bool)
+            .or(Some(true));
+        models.push(super::types::ProviderModelDescriptor {
+            display_name: display_name.to_owned(),
+            id: id.to_owned(),
+            description: "Claude gateway model".to_owned(),
+            is_default: false,
+            supported_reasoning_efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+            default_reasoning_effort: None,
+            context_window,
+            image_input,
+            family: claude_model_family(id),
+        });
+    }
+    models
+}
+
+/// Pins configured real models at the top, enriches them with any matching
+/// metadata from `discovered` (gateway `/v1/models` or CLI probe), and appends
+/// the remaining deduplicated `discovered` models below.
+fn merge_non_official_models(
+    configured: Vec<super::types::ProviderModelDescriptor>,
+    discovered: Vec<super::types::ProviderModelDescriptor>,
+) -> Vec<super::types::ProviderModelDescriptor> {
+    let discovered_by_id: HashMap<String, super::types::ProviderModelDescriptor> = discovered
+        .iter()
+        .cloned()
+        .map(|model| (model.id.clone(), model))
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for mut model in configured {
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        if let Some(extra) = discovered_by_id.get(&model.id) {
+            if model.context_window.is_none() {
+                model.context_window = extra.context_window;
+            }
+            if extra.image_input.is_some() {
+                model.image_input = extra.image_input;
+            }
+            if model.display_name == model.id && extra.display_name != extra.id {
+                model.display_name = extra.display_name.clone();
+            }
+        }
+        merged.push(model);
+    }
+
+    for mut model in discovered {
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        if !merged.is_empty() {
+            model.is_default = false;
+        }
+        merged.push(model);
+    }
+
+    if !merged.is_empty() {
+        let first_default = merged
+            .iter()
+            .position(|model| model.is_default)
+            .unwrap_or(0);
+        for (index, model) in merged.iter_mut().enumerate() {
+            model.is_default = index == first_default;
+        }
+    }
+
+    // Keep Claude family panes only when every model belongs to a Claude
+    // family (e.g. a pure Claude relay). Mixed/non-Claude gateways render in a
+    // single full-width searchable list so long model ids are not squeezed into
+    // the narrow family column.
+    let all_claude_families = !merged.is_empty()
+        && merged
+            .iter()
+            .all(|model| claude_model_family(&model.id).is_some());
+    for model in &mut merged {
+        model.family = if all_claude_families {
+            claude_model_family(&model.id)
+        } else {
+            None
+        };
+    }
+    merged
+}
+
+async fn fetch_claude_gateway_models(
+    base: &str,
+    auth_token: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<Vec<super::types::ProviderModelDescriptor>, AppError> {
+    let urls = claude_discovery_urls(base);
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = crate::agent_providers::http_client()?;
+    let mut response = None;
+    for (index, url) in urls.iter().enumerate() {
+        super::claude_region::check_http(client, url).await?;
+        let request = client.get(url.clone()).timeout(CLAUDE_DISCOVERY_TIMEOUT);
+        // Same headers Claude Code itself sends: ANTHROPIC_AUTH_TOKEN as a
+        // bearer token, taking precedence over ANTHROPIC_API_KEY (x-api-key).
+        let request = if let Some(token) = auth_token {
+            request.bearer_auth(token)
+        } else if let Some(key) = api_key {
+            request.header("x-api-key", key)
+        } else {
+            request
+        };
+        let resp = match request
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                tracing::warn!(%error, "Claude gateway model discovery request failed");
+                return Ok(Vec::new());
+            }
+        };
+        let status = resp.status();
+        if status.is_success() {
+            response = Some(resp);
+            break;
+        }
+        let can_fallback = matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) && index + 1 < urls.len();
+        if !can_fallback {
+            tracing::warn!(status = %status, "Claude gateway model discovery returned non-success");
+            return Ok(Vec::new());
+        }
+    }
+    let Some(response) = response else {
+        return Ok(Vec::new());
+    };
+    let payload: Value = match response.json().await {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(%error, "Claude gateway model catalog JSON invalid");
+            return Ok(Vec::new());
+        }
+    };
+    Ok(parse_gateway_models(&payload))
 }
 
 /// Candidate `/models` URLs for `ANTHROPIC_BASE_URL`, excluding any endpoint
@@ -684,6 +1296,63 @@ impl ClaudeDriver {
         }
         Ok(claude_model_aliases())
     }
+
+    /// Concrete models reported by the CLI `initialize` response for
+    /// non-official setups, or empty when the probe fails/times out.
+    async fn cli_non_official_models(
+        &self,
+        workspace: &Path,
+    ) -> Result<Vec<super::types::ProviderModelDescriptor>, AppError> {
+        match tokio::time::timeout(CLAUDE_CLI_MODELS_TIMEOUT, self.probe(workspace)).await {
+            Ok(Ok(probe)) => Ok(probe.non_official_models),
+            Ok(Err(
+                error @ (AppError::ClaudeRegionUnverified | AppError::ClaudeRegionUnsupported(_)),
+            )) => Err(error),
+            Ok(Err(error)) => {
+                tracing::warn!("Claude Code non-official model probe failed");
+                tracing::debug!(%error, "Claude Code non-official model probe error");
+                Ok(Vec::new())
+            }
+            Err(_) => {
+                tracing::warn!("Claude Code non-official model probe timed out");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    async fn discover_models_with_settings(
+        &self,
+        workspace: &Path,
+        settings: &ClaudeEffectiveSettings,
+    ) -> Result<Vec<super::types::ProviderModelDescriptor>, AppError> {
+        // Official subscription and official `https://api.anthropic.com` keep
+        // the CLI's own family-grouped catalog as the single source of truth.
+        if !settings.is_non_official() {
+            return self.cli_models(workspace).await;
+        }
+        let configured = claude_configured_models(settings);
+        let discovered = if let Some(base) = settings.third_party_base_url() {
+            let gateway = fetch_claude_gateway_models(
+                base,
+                settings.env("ANTHROPIC_AUTH_TOKEN"),
+                settings.env("ANTHROPIC_API_KEY"),
+            )
+            .await?;
+            if !gateway.is_empty() || !configured.is_empty() {
+                gateway
+            } else {
+                self.cli_non_official_models(workspace).await?
+            }
+        } else {
+            self.cli_non_official_models(workspace).await?
+        };
+        let merged = merge_non_official_models(configured, discovered);
+        Ok(if merged.is_empty() {
+            claude_model_aliases()
+        } else {
+            merged
+        })
+    }
 }
 
 /// Below [`ClaudeDriver::discovery_timeout`] so a slow probe still answers
@@ -725,6 +1394,7 @@ async fn probe_claude(binary: &str, workspace: &Path) -> Result<ClaudeProbe, App
     Ok(ClaudeProbe {
         commands: claude_command_catalog(&response),
         models: claude_cli_models(&response),
+        non_official_models: claude_cli_non_official_models(&response),
     })
 }
 
@@ -755,101 +1425,16 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         workspace: &Path,
     ) -> Result<Vec<super::types::ProviderModelDescriptor>, AppError> {
-        // Without a gateway the CLI's own list is authoritative: it follows
-        // CLI upgrades and the account's entitlements without TodeX handling
-        // any credential.
-        let Some(base) = claude_discovery_env("ANTHROPIC_BASE_URL") else {
+        let settings = ClaudeEffectiveSettings::load(workspace);
+        if !settings.is_non_official() {
             return self.cli_models(workspace).await;
-        };
-        let fetch = async {
-            let urls = claude_discovery_urls(&base);
-            if urls.is_empty() {
-                return Ok(claude_model_aliases());
-            }
-            let client = crate::agent_providers::http_client()?;
-            let auth_token = claude_discovery_env("ANTHROPIC_AUTH_TOKEN");
-            let api_key = claude_discovery_env("ANTHROPIC_API_KEY");
-            let mut response = None;
-            for (index, url) in urls.iter().enumerate() {
-                super::claude_region::check_http(client, url).await?;
-                let request = client.get(url.clone()).timeout(CLAUDE_DISCOVERY_TIMEOUT);
-                // Same headers Claude Code itself sends: ANTHROPIC_AUTH_TOKEN as a
-                // bearer token, taking precedence over ANTHROPIC_API_KEY (x-api-key).
-                let request = if let Some(token) = auth_token.as_deref() {
-                    request.bearer_auth(token)
-                } else if let Some(key) = api_key.as_deref() {
-                    request.header("x-api-key", key)
-                } else {
-                    request
-                };
-                let resp = request
-                    .header("anthropic-version", "2023-06-01")
-                    .send()
+        }
+        self.models
+            .fetch(&self.binary, workspace, async {
+                self.discover_models_with_settings(workspace, &settings)
                     .await
-                    .map_err(|error| {
-                        AppError::ProviderUnavailable(format!(
-                            "Claude model discovery failed: {error}"
-                        ))
-                    })?;
-                let status = resp.status();
-                if status.is_success() {
-                    response = Some(resp);
-                    break;
-                }
-                let can_fallback = matches!(
-                    status,
-                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                ) && index + 1 < urls.len();
-                if !can_fallback {
-                    return Ok(claude_model_aliases());
-                }
-            }
-            let Some(response) = response else {
-                return Ok(claude_model_aliases());
-            };
-            let payload: Value = response.json().await.map_err(|error| {
-                AppError::ProviderUnavailable(format!("Claude model catalog invalid: {error}"))
-            })?;
-            let models = payload
-                .get("data")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|item| {
-                    let id = item.get("id").and_then(Value::as_str)?.to_owned();
-                    let family = claude_model_family(&id);
-                    let efforts = claude_discovered_efforts(&id);
-                    Some(super::types::ProviderModelDescriptor {
-                        display_name: item
-                            .get("display_name")
-                            .or_else(|| item.get("displayName"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(&id)
-                            .to_owned(),
-                        id,
-                        description: "Claude gateway model".to_owned(),
-                        is_default: false,
-                        supported_reasoning_efforts: efforts
-                            .iter()
-                            .map(|effort| effort.to_string())
-                            .collect(),
-                        default_reasoning_effort: None,
-                        context_window: item
-                            .get("context_window")
-                            .or_else(|| item.get("contextWindow"))
-                            .and_then(Value::as_u64),
-                        image_input: Some(true),
-                        family,
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(if models.is_empty() {
-                claude_model_aliases()
-            } else {
-                models
             })
-        };
-        self.models.fetch(&self.binary, workspace, fetch).await
+            .await
     }
 
     // Claude startup can wait on MCP servers before answering initialize, so
@@ -2620,6 +3205,348 @@ done
             );
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[tokio::test]
+    async fn third_party_gateway_merges_pinned_configured_models_with_filtered_v1_models() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/inference/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        {
+                            "id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                            "kind": "HF_BASE_MODEL",
+                            "supports_chat": true,
+                            "supports_tools": true,
+                            "supports_image_input": false,
+                            "context_length": 1048576
+                        },
+                        {
+                            "id": "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+                            "kind": "HF_BASE_MODEL",
+                            "supports_chat": true,
+                            "supports_tools": true,
+                            "supports_image_input": true,
+                            "context_length": 1000000
+                        },
+                        {
+                            "id": "accounts/fireworks/models/qwen3-embedding-8b",
+                            "kind": "EMBEDDING_MODEL",
+                            "supports_chat": true,
+                            "supports_tools": false
+                        },
+                        {
+                            "id": "accounts/fireworks/models/rune",
+                            "kind": "HF_BASE_MODEL",
+                            "supports_chat": false,
+                            "supports_tools": false
+                        },
+                        {
+                            "id": "accounts/fireworks/models/kimi-k3p1-pro",
+                            "kind": "HF_BASE_MODEL",
+                            "supports_chat": false,
+                            "supports_tools": true,
+                            "supports_image_input": false,
+                            "context_length": 262144
+                        },
+                        {
+                            "id": "accounts/fireworks/models/deepseek-v4p1-flash",
+                            "kind": "HF_BASE_MODEL",
+                            "supports_chat": true,
+                            "supports_tools": true,
+                            "context_length": 1048576
+                        }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            format!("http://{addr}/inference"),
+        );
+        env.insert("ANTHROPIC_AUTH_TOKEN".to_owned(), "fw-token".to_owned());
+        env.insert(
+            "ANTHROPIC_MODEL".to_owned(),
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned(),
+        );
+        env.insert(
+            "ANTHROPIC_DEFAULT_OPUS_MODEL".to_owned(),
+            "accounts/fireworks/routers/glm-5p3-flash-ultrafast".to_owned(),
+        );
+        env.insert(
+            "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME".to_owned(),
+            "glm-5p3-flash-ultrafast".to_owned(),
+        );
+        env.insert(
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_owned(),
+            "accounts/fireworks/models/hy4p1-flash".to_owned(),
+        );
+        let settings = super::ClaudeEffectiveSettings {
+            env,
+            top_level_model: None,
+        };
+        let driver = super::ClaudeDriver {
+            binary: "/nonexistent/claude".to_owned(),
+            catalogs: Default::default(),
+            sessions: super::runtime::Sessions::new(std::time::Duration::from_secs(30), 1),
+            models: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
+            probes: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
+        };
+
+        let models = driver
+            .discover_models_with_settings(Path::new("/tmp"), &settings)
+            .await
+            .unwrap();
+        server.abort();
+
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+                "accounts/fireworks/models/hy4p1-flash",
+                "accounts/fireworks/models/kimi-k3p1-pro",
+                "accounts/fireworks/models/deepseek-v4p1-flash",
+            ]
+        );
+        assert!(models[0].is_default);
+        assert!(models[1..].iter().all(|m| !m.is_default));
+        assert_eq!(models[0].context_window, Some(1_048_576));
+        assert_eq!(models[0].image_input, Some(false));
+        assert_eq!(models[1].display_name, "glm-5p3-flash-ultrafast");
+        assert_eq!(models[1].context_window, Some(1_000_000));
+        assert_eq!(models[1].image_input, Some(true));
+        assert!(models.iter().all(|m| m.family.is_none()));
+    }
+
+    #[tokio::test]
+    async fn third_party_gateway_404_keeps_configured_real_models_without_official_fallback() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let app = Router::new().fallback(get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            format!("http://{addr}/anthropic"),
+        );
+        env.insert("ANTHROPIC_MODEL".to_owned(), "deepseek-reasoner".to_owned());
+        env.insert(
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_owned(),
+            "deepseek-chat".to_owned(),
+        );
+        let settings = super::ClaudeEffectiveSettings {
+            env,
+            top_level_model: None,
+        };
+        let driver = super::ClaudeDriver {
+            binary: "/nonexistent/claude".to_owned(),
+            catalogs: Default::default(),
+            sessions: super::runtime::Sessions::new(std::time::Duration::from_secs(30), 1),
+            models: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
+            probes: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
+        };
+
+        let models = driver
+            .discover_models_with_settings(Path::new("/tmp"), &settings)
+            .await
+            .unwrap();
+        server.abort();
+
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["deepseek-reasoner", "deepseek-chat"]);
+        assert!(models[0].is_default);
+        assert!(models.iter().all(|m| m.family.is_none()));
+    }
+
+    #[tokio::test]
+    async fn third_party_pure_claude_relay_preserves_family_grouping_and_models_array_shape() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        { "id": "claude-opus-5-5", "displayName": "Opus 5.5" },
+                        { "id": "claude-sonnet-5-5", "displayName": "Sonnet 5.5" }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("ANTHROPIC_BASE_URL".to_owned(), format!("http://{addr}"));
+        let settings = super::ClaudeEffectiveSettings {
+            env,
+            top_level_model: None,
+        };
+        let driver = super::ClaudeDriver {
+            binary: "/nonexistent/claude".to_owned(),
+            catalogs: Default::default(),
+            sessions: super::runtime::Sessions::new(std::time::Duration::from_secs(30), 1),
+            models: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
+            probes: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
+        };
+
+        let models = driver
+            .discover_models_with_settings(Path::new("/tmp"), &settings)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(models.len(), 2);
+        assert!(models[0].is_default);
+        assert_eq!(models[0].family.as_deref(), Some("opus"));
+        assert_eq!(models[1].family.as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn official_anthropic_base_url_is_not_classified_as_third_party() {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://api.anthropic.com".to_owned(),
+        );
+        let settings = super::ClaudeEffectiveSettings {
+            env,
+            top_level_model: None,
+        };
+        assert!(!settings.is_non_official());
+        assert!(settings.third_party_base_url().is_none());
+
+        let mut bedrock = std::collections::HashMap::new();
+        bedrock.insert("CLAUDE_CODE_USE_BEDROCK".to_owned(), "1".to_owned());
+        let bedrock_settings = super::ClaudeEffectiveSettings {
+            env: bedrock,
+            top_level_model: None,
+        };
+        assert!(bedrock_settings.is_non_official());
+        assert!(bedrock_settings.third_party_base_url().is_none());
+    }
+
+    #[test]
+    fn effective_settings_layers_process_env_user_and_workspace_configs() {
+        let root = std::env::temp_dir().join(format!(
+            "todex-claude-settings-layer-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config_dir = root.join("claude-home");
+        let workspace = root.join("repo");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+
+        std::fs::write(
+            config_dir.join("settings.json"),
+            r#"{
+                "model": "sonnet",
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://user-gw.example.com",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "user-sonnet-model",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "User Sonnet"
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".claude/settings.local.json"),
+            r#"{
+                "env": {
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "local-sonnet-model",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Local Sonnet"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let settings = super::ClaudeEffectiveSettings::load_from(&config_dir, &workspace, |key| {
+            (key == "ANTHROPIC_BASE_URL").then(|| "https://proc-env.example.com".to_owned())
+        });
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(
+            settings.third_party_base_url(),
+            Some("https://user-gw.example.com")
+        );
+        let configured = super::claude_configured_models(&settings);
+        assert_eq!(configured.len(), 1);
+        assert_eq!(configured[0].id, "local-sonnet-model");
+        assert_eq!(configured[0].display_name, "Local Sonnet");
+        assert!(configured[0].is_default);
+    }
+
+    #[test]
+    fn non_official_cli_models_expand_custom_aliases_and_match_1m_default() {
+        let response = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "todex-initialize",
+                "response": {
+                    "models": [
+                        {
+                            "value": "default",
+                            "resolvedModel": "accounts/fireworks/routers/glm-5p3-flash-ultrafast[1m]",
+                            "displayName": "Default (recommended)"
+                        },
+                        {
+                            "value": "opus",
+                            "resolvedModel": "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+                            "displayName": "glm-5p3-flash-ultrafast",
+                            "description": "Custom Opus model",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        {
+                            "value": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                            "resolvedModel": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                            "displayName": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                            "description": "Custom model"
+                        }
+                    ]
+                }
+            }
+        });
+
+        let models = super::claude_cli_non_official_models(&response);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+                "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            ]
+        );
+        assert!(models[0].is_default);
+        assert_eq!(models[0].display_name, "glm-5p3-flash-ultrafast");
+        assert_eq!(
+            models[0].supported_reasoning_efforts,
+            ["low", "medium", "high", "xhigh", "max", "ultracode"]
+        );
     }
 
     #[test]

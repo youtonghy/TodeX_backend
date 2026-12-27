@@ -331,12 +331,36 @@ impl DiscoverySnapshot {
     }
 }
 
+/// File metadata fingerprint used to invalidate a cached catalog when a
+/// provider's live settings file changes outside TodeX.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_stamps(paths: Vec<PathBuf>) -> Vec<FileStamp> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let metadata = std::fs::metadata(&path).ok()?;
+            Some(FileStamp {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                path,
+            })
+        })
+        .collect()
+}
+
 /// What a workspace-scoped catalog depends on.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct DiscoveryKey {
     workspace: PathBuf,
     revision: (u64, u64),
     cli: Option<ExecutableStamp>,
+    config_files: Vec<FileStamp>,
 }
 
 impl DiscoveryKey {
@@ -349,16 +373,28 @@ impl DiscoveryKey {
         workspace: &Path,
     ) -> Self {
         let program = binary.to_owned();
-        let cli = tokio::task::spawn_blocking(move || super::process::executable_stamp(&program))
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "CLI stamp lookup failed");
-                None
-            });
+        let watched_configs = match provider {
+            crate::conversation::ProviderKind::ClaudeCode => {
+                super::claude::settings_paths_for_discovery(workspace)
+            }
+            _ => Vec::new(),
+        };
+        let (cli, config_files) = tokio::task::spawn_blocking(move || {
+            (
+                super::process::executable_stamp(&program),
+                file_stamps(watched_configs),
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "CLI stamp lookup failed");
+            (None, Vec::new())
+        });
         Self {
             workspace: workspace.to_path_buf(),
             revision: crate::agent_providers::config_revision_for(provider),
             cli,
+            config_files,
         }
     }
 }
@@ -710,5 +746,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, 2);
+    }
+
+    #[tokio::test]
+    async fn claude_catalog_cache_invalidates_when_workspace_settings_change() {
+        let workspace = std::env::temp_dir().join(format!(
+            "todex-discovery-claude-stamp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let claude_dir = workspace.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let settings_path = claude_dir.join("settings.json");
+        std::fs::write(&settings_path, r#"{"env":{"ANTHROPIC_MODEL":"model-a"}}"#).unwrap();
+
+        let cached = CatalogCache::<u8>::new(
+            crate::conversation::ProviderKind::ClaudeCode,
+            Some(Duration::from_secs(60)),
+        );
+        let first = cached
+            .fetch("/nonexistent/cli", &workspace, async { Ok(1) })
+            .await
+            .unwrap();
+        let second = cached
+            .fetch("/nonexistent/cli", &workspace, async { Ok(2) })
+            .await
+            .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(second, 1);
+
+        // External edit changes the file stamp so the next fetch misses cache immediately.
+        std::fs::write(
+            &settings_path,
+            r#"{"env":{"ANTHROPIC_MODEL":"model-b-updated"}}"#,
+        )
+        .unwrap();
+        let third = cached
+            .fetch("/nonexistent/cli", &workspace, async { Ok(3) })
+            .await
+            .unwrap();
+        assert_eq!(third, 3);
+
+        let _ = std::fs::remove_dir_all(workspace);
     }
 }
