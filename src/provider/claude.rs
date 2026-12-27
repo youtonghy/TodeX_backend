@@ -1339,6 +1339,7 @@ fn claude_user_content(prompt: &DriverPrompt) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use jiff::{tz::TimeZone, Timestamp};
     use serde_json::json;

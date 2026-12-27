@@ -609,12 +609,9 @@ mod tests {
     #[test]
     fn region_check_applies_only_to_official_anthropic_hosts() {
         let check = |raw: &str| http_requires_region_check(&reqwest::Url::parse(raw).unwrap());
-        assert_eq!(check("https://api.anthropic.com/v1/models").unwrap(), true);
-        assert_eq!(
-            check("https://api.deepseek.com/anthropic/v1/models").unwrap(),
-            false
-        );
-        assert_eq!(check("http://127.0.0.1:8080/v1/models").unwrap(), false);
+        assert!(check("https://api.anthropic.com/v1/models").unwrap());
+        assert!(!check("https://api.deepseek.com/anthropic/v1/models").unwrap());
+        assert!(!check("http://127.0.0.1:8080/v1/models").unwrap());
         assert!(check("http://api.anthropic.com/v1/models").is_err());
         assert!(check("https://api.anthropic.com:8443/v1/models").is_err());
         assert!(check("https://api.anthropic.com./v1/models").is_err());

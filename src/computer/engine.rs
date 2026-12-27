@@ -1650,12 +1650,14 @@ fn mark_background(center: Option<(f64, f64)>, off_screen: bool) -> Option<(f64,
 /// A global point as a fraction of `display` (0 at its top-left, 1 at its
 /// bottom-right), for live viewers; `None` off that display.
 fn normalized(display: &Display, x: f64, y: f64) -> Option<(f64, f64)> {
-    (display.contains(x, y) && display.width > 0.0 && display.height > 0.0).then(|| {
-        (
+    if display.contains(x, y) && display.width > 0.0 && display.height > 0.0 {
+        Some((
             (x - display.x) / display.width,
             (y - display.y) / display.height,
-        )
-    })
+        ))
+    } else {
+        None
+    }
 }
 
 /// Rows and cells: clicked by selecting them (outline and table rows

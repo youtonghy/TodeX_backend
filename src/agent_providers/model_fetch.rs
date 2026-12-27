@@ -128,9 +128,13 @@ pub async fn fetch_models(agent: ProviderKind, settings: &Value) -> Result<Value
         if anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
-        let resp = request.timeout(MODELS_TIMEOUT).send().await.map_err(|error| {
-            AppError::ProviderUnavailable(format!("model listing failed: {error}"))
-        })?;
+        let resp = request
+            .timeout(MODELS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                AppError::ProviderUnavailable(format!("model listing failed: {error}"))
+            })?;
         let status = resp.status();
         if status.is_success() {
             response = Some(resp);
