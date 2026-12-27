@@ -41,6 +41,9 @@ MCowBQYDK2VwAyEAdKUgyyGFfByhDCxXFpvqlEO09bcxzYudjsoH5ise5Z0=
 # Releases up to this one were published before signing and have no
 # SHA256SUMS.sig; only their checksum can be checked.
 LAST_UNSIGNED_VERSION="2.3.6"
+# Releases up to this one (v2.1.4..v2.3.6) generated a Linux systemd user unit
+# without the `daemon-run` subcommand.
+LAST_BROKEN_LINUX_AUTOSTART_VERSION="2.3.6"
 # A throwaway key whose signature (tag v9.9.9, the vector the updater tests
 # use) tells an OpenSSL that can verify Ed25519 from one that cannot.
 OPENSSL_PROBE_KEY_PEM='-----BEGIN PUBLIC KEY-----
@@ -289,6 +292,64 @@ start_daemon() {
         || warn "daemon start failed; check $DATA_DIR/logs/todex-agentd-daemon.log"
 }
 
+refresh_autostart() {
+    local version="$1"
+    [[ -x "$BIN_PATH" ]] || return 0
+    # Prefer the binary's own refresh command (preserves unit args/PATH,
+    # skips registrations owned by another install, and clears failing loops).
+    if "$BIN_PATH" daemon autostart refresh --help >/dev/null 2>&1; then
+        local out
+        if out="$("$BIN_PATH" daemon autostart refresh --data-dir "$DATA_DIR" 2>&1)"; then
+            case "$out" in
+                "Autostart refreshed:"*)
+                    info "Refreshed login autostart registration"
+                    printf '%s\n' "$out"
+                    ;;
+            esac
+        else
+            warn "could not refresh login autostart: $out"
+        fi
+        return 0
+    fi
+
+    # Fallback for releases (2.4.0..2.5.6) before `daemon autostart refresh`:
+    # repair an enabled Linux unit from 2.1.4..2.3.6 that omitted `daemon-run`.
+    [[ "$PLATFORM" == linux-* ]] || return 0
+    semver_gt "$version" "$LAST_BROKEN_LINUX_AUTOSTART_VERSION" || return 0
+    "$BIN_PATH" daemon autostart status 2>/dev/null | grep -q '^Autostart enabled:' || return 0
+
+    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    local unit_file="$unit_dir/todex-agentd.service"
+    [[ -f "$unit_file" ]] || return 0
+    local exec_line
+    exec_line="$(grep -E '^[[:space:]]*ExecStart=' "$unit_file" | tail -n1 || true)"
+    [[ -n "$exec_line" ]] || return 0
+    # Leave units that already name `daemon-run` or `serve`, or belong to another binary.
+    if printf '%s\n' "$exec_line" | grep -Eq '(^|[[:space:]])"?(daemon-run|serve)"?([[:space:]]|$)'; then
+        return 0
+    fi
+    case "$exec_line" in
+        *"$BIN_PATH"*) ;;
+        *) return 0 ;;
+    esac
+
+    info "Repairing outdated systemd user unit ($unit_file)"
+    if "$BIN_PATH" daemon autostart enable --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+        if command -v systemctl >/dev/null 2>&1; then
+            local state
+            state="$(systemctl --user show -p ActiveState --value todex-agentd.service 2>/dev/null || true)"
+            if [[ "$state" == "activating" ]]; then
+                systemctl --user stop todex-agentd.service >/dev/null 2>&1 || true
+                systemctl --user reset-failed todex-agentd.service >/dev/null 2>&1 || true
+            elif [[ "$state" == "failed" ]]; then
+                systemctl --user reset-failed todex-agentd.service >/dev/null 2>&1 || true
+            fi
+        fi
+    else
+        warn "could not repair $unit_file; run '$BIN_PATH daemon autostart enable' manually"
+    fi
+}
+
 # ---------- download & install ----------
 
 download() {
@@ -518,10 +579,12 @@ cmd_install() {
     if [[ -n "$current" ]]; then
         if [[ "$current" == "$target" ]]; then
             ok "$BIN_NAME $current is already installed and up to date ($BIN_PATH)"
+            refresh_autostart "$current"
             return
         fi
         if semver_gt "$current" "$target" && [[ -z "$PIN_VERSION" ]]; then
             ok "Installed version $current is newer than the latest release $target; nothing to do"
+            refresh_autostart "$current"
             return
         fi
         info "Updating $BIN_NAME $current -> $target"
@@ -554,6 +617,7 @@ cmd_install() {
 
     ok "Installed $BIN_NAME $target to $BIN_PATH"
     check_path
+    refresh_autostart "$target"
     if [[ "$was_running" == 1 ]]; then start_daemon; fi
     if [[ -n "$PIN_VERSION" ]]; then
         info "serve, tui, and daemon start update to the latest release on launch; set TODEX_AUTO_UPDATE=0 to stay on $target"

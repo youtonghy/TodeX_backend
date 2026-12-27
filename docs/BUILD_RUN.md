@@ -346,6 +346,8 @@ systemd 示例（`/etc/systemd/system/todex-agentd.service`）：
 [Unit]
 Description=TodeX Agent daemon
 After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 User=todex
@@ -355,6 +357,7 @@ EnvironmentFile=/etc/todex-agentd.env
 ExecStart=/usr/local/bin/todex-agentd serve --host 127.0.0.1 --port 7345 --data-dir /var/lib/todex/data --workspace-root /srv/todex/workspaces
 Restart=on-failure
 RestartSec=3
+RestartPreventExitStatus=2
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -426,10 +429,11 @@ daemon 启动后会写入 `~/.todex-agent/daemon.json`，日志写入 `~/.todex-
 ```bash
 cargo run -- daemon autostart enable    # 注册登录自启（可选 --host/--port/--data-dir 等覆盖）
 cargo run -- daemon autostart status    # 查看是否已注册
+cargo run -- daemon autostart refresh   # 原地迁移或加固已启用的登录自启项（保留原有参数与 PATH）
 cargo run -- daemon autostart disable   # 取消
 ```
 
-macOS 注册 `~/Library/LaunchAgents/com.todex.agentd.plist`（launchd `RunAtLoad`），Linux 注册 `~/.config/systemd/user/todex-agentd.service` 并 `systemctl --user enable`（同时尝试 `loginctl enable-linger`，失败则只在登录时启动），Windows 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TodeXAgentd`。注册项都以前台 `daemon-run` 启动，参数与当时解析出的配置一致；`daemon stop`/`status` 对这种启动方式照常生效。修改配置后需要重新 `autostart enable` 让新参数生效。
+macOS 注册 `~/Library/LaunchAgents/com.todex.agentd.plist`（launchd `RunAtLoad`），Linux 注册 `~/.config/systemd/user/todex-agentd.service` 并 `systemctl --user enable`（同时尝试 `loginctl enable-linger`，失败则只在登录时启动；unit 带 `StartLimitIntervalSec=60`、`StartLimitBurst=5` 与 `RestartPreventExitStatus=2` 防止参数或配置错误时无限重启），Windows 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TodeXAgentd`。注册项都以前台 `daemon-run` 启动，参数与当时解析出的配置一致；`daemon stop`/`status` 对这种启动方式照常生效。`install.sh`、`update` 及 daemon 启动时会自动刷新归属当前二进制的旧版/缺保护注册项（不会启用已关闭的自启，也不会覆盖其他安装路径的注册项）；修改配置后需要重新 `autostart enable` 让新参数生效。
 
 前台运行：
 

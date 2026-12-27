@@ -80,6 +80,15 @@ pub struct UpdateStatus {
     executable: Option<PathBuf>,
 }
 
+impl UpdateStatus {
+    /// Path to the newly installed executable when this run replaced it.
+    pub fn installed_executable_path(&self) -> Option<&Path> {
+        self.installed
+            .then_some(self.executable.as_deref())
+            .flatten()
+    }
+}
+
 fn stable_version(value: &str) -> Option<[u64; 3]> {
     let parts: Vec<_> = value.split('.').collect();
     if parts.len() != 3 {

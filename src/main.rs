@@ -205,6 +205,8 @@ enum AutostartCommand {
     Disable,
     #[command(about = "Show whether the daemon launches at login")]
     Status,
+    #[command(about = "Migrate or harden an existing login autostart entry in place")]
+    Refresh(ServeArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -307,6 +309,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent_browser::install_cli(&config.data_dir).await
         }
         Command::Update { check, args } => {
+            let refresh_data_dir = args.data_dir.clone();
             if !check {
                 let config = Config::load_read_only(args)?;
                 // The container image is the update unit: change nothing.
@@ -320,10 +323,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&update::run(check).await?)?
-            );
+            let status = update::run(check).await?;
+            if let Some(executable) = status.installed_executable_path() {
+                refresh_autostart_after_update(executable, refresh_data_dir.as_deref());
+            }
+            println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(())
         }
         Command::About => {
@@ -547,8 +551,76 @@ fn autostart_command(command: AutostartCommand) -> anyhow::Result<()> {
                 println!("Autostart disabled ({}).", registration.location);
             }
         }
+        AutostartCommand::Refresh(args) => {
+            let config = Config::load(args).context("failed to load configuration")?;
+            match autostart::refresh(&config)? {
+                autostart::RefreshOutcome::NotEnabled { location } => {
+                    println!("Autostart is disabled ({location}); nothing to refresh.");
+                }
+                autostart::RefreshOutcome::DifferentExecutable {
+                    location,
+                    registered,
+                } => {
+                    println!(
+                        "Autostart points to a different executable ({}) at {location}; left unchanged.",
+                        registered.display()
+                    );
+                }
+                autostart::RefreshOutcome::UpToDate { location } => {
+                    println!("Autostart is already up to date: {location}");
+                }
+                autostart::RefreshOutcome::Updated {
+                    location,
+                    stopped_loop,
+                    note,
+                } => {
+                    println!("Autostart refreshed: {location}");
+                    if stopped_loop {
+                        println!("Stopped a failing autostart retry loop.");
+                    }
+                    if let Some(note) = note {
+                        println!("note: {note}");
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Runs `daemon autostart refresh` on a newly installed binary without letting
+/// its output mix into `todex-agentd update`'s JSON stdout.
+fn refresh_autostart_after_update(
+    executable: &std::path::Path,
+    data_dir: Option<&std::path::Path>,
+) {
+    let mut command = std::process::Command::new(executable);
+    command.args(["daemon", "autostart", "refresh"]);
+    if let Some(data_dir) = data_dir {
+        command.arg("--data-dir").arg(data_dir);
+    }
+    match command.output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                eprintln!(
+                    "warning: could not refresh login autostart with {} (exit {})",
+                    executable.display(),
+                    output.status
+                );
+            } else {
+                eprintln!("warning: could not refresh login autostart: {detail}");
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: could not invoke {} to refresh login autostart: {error}",
+                executable.display()
+            );
+        }
+    }
 }
 
 fn print_connect_addresses(process: &daemon::DaemonProcess) {

@@ -80,6 +80,7 @@ pub async fn start(config: Config) -> Result<DaemonProcess> {
     // The child would refuse the same configuration; fail here with the
     // reason instead of a generic "exited during startup".
     config.ensure_listener_matches_auth()?;
+    crate::autostart::refresh_if_matching(&config);
     remove_stale_pid_file(&config.data_dir)?;
     config.ensure_network_off_has_ipc()?;
     if config.network_enabled && port_is_listening(&config.host, config.port) {
@@ -531,6 +532,7 @@ pub fn recover(config: &Config) -> Result<Option<DaemonProcess>> {
 }
 
 pub async fn run(config: Config) -> Result<()> {
+    crate::autostart::refresh_if_matching(&config);
     // A supervisor (launchd/systemd) may restart this process after a crash
     // that left the pid file behind; clear it when the recorded process is
     // gone so the restart can claim it.
