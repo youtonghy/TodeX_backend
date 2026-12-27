@@ -23,6 +23,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; xa11y-linux still requires zbus 5" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; xa11y-linux still requires zbus 5" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; xa11y-linux still requires zbus 5" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 (fixed in >= 6.9.0, where zbus 6 drops the blocking API); xa11y-linux still requires zbus 5. Linux-only and used strictly as a client on the current user's session and AT-SPI buses (never the system bus or a privileged service), so no other local user or remote peer can trigger this DoS" },
 ]
 
 [sources]
