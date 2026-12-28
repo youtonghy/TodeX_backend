@@ -538,6 +538,7 @@ fn parse_models(stdout: &str) -> Vec<ProviderModelDescriptor> {
                     // agy offers read images.
                     image_input: Some(!base.starts_with("gpt-oss")),
                     family: base.split('-').next().map(str::to_owned),
+                    pinned: None,
                 });
                 models.last_mut().expect("just pushed")
             }

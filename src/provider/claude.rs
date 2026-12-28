@@ -150,6 +150,7 @@ fn claude_model(
         context_window,
         image_input: Some(true),
         family: family.map(str::to_owned),
+        pinned: None,
     }
 }
 
@@ -489,6 +490,7 @@ fn claude_cli_models(initialize_response: &Value) -> Vec<super::types::ProviderM
             context_window: spec.and_then(|spec| spec.5),
             image_input: Some(true),
             family: Some(family.to_owned()),
+            pinned: None,
         }
     };
 
@@ -520,6 +522,7 @@ fn claude_cli_models(initialize_response: &Value) -> Vec<super::types::ProviderM
                 context_window: None,
                 image_input: Some(true),
                 family: None,
+                pinned: None,
             };
             if model.is_default {
                 ungrouped.insert(0, model);
@@ -547,6 +550,7 @@ fn claude_cli_models(initialize_response: &Value) -> Vec<super::types::ProviderM
                 context_window: None,
                 image_input: Some(true),
                 family: Some(family.clone()),
+                pinned: None,
             });
             if entry.resolved != entry.id && !entries.iter().any(|other| other.id == entry.resolved)
             {
@@ -673,6 +677,7 @@ fn claude_cli_non_official_models(
             context_window: spec.and_then(|spec| spec.5),
             image_input: Some(true),
             family: None,
+            pinned: None,
         });
     }
 
@@ -699,6 +704,7 @@ fn claude_cli_non_official_models(
                     context_window: None,
                     image_input: Some(true),
                     family: None,
+                    pinned: None,
                 },
             );
         }
@@ -985,6 +991,7 @@ fn claude_configured_models(
             context_window: spec.and_then(|spec| spec.5),
             image_input: Some(true),
             family: None,
+            pinned: Some(true),
         });
     }
     models
@@ -1072,6 +1079,7 @@ fn parse_gateway_models(payload: &Value) -> Vec<super::types::ProviderModelDescr
             context_window,
             image_input,
             family: claude_model_family(id),
+            pinned: None,
         });
     }
     models
@@ -1320,17 +1328,27 @@ impl ClaudeDriver {
         }
     }
 
-    async fn discover_models_with_settings(
+    async fn discover_model_catalog_with_settings(
         &self,
         workspace: &Path,
         settings: &ClaudeEffectiveSettings,
-    ) -> Result<Vec<super::types::ProviderModelDescriptor>, AppError> {
+        include_more: bool,
+    ) -> Result<super::types::ProviderModelCatalog, AppError> {
         // Official subscription and official `https://api.anthropic.com` keep
         // the CLI's own family-grouped catalog as the single source of truth.
         if !settings.is_non_official() {
-            return self.cli_models(workspace).await;
+            return Ok(super::types::ProviderModelCatalog {
+                models: self.cli_models(workspace).await?,
+                has_more_models: false,
+            });
         }
         let configured = claude_configured_models(settings);
+        if !include_more && !configured.is_empty() {
+            return Ok(super::types::ProviderModelCatalog {
+                models: merge_non_official_models(configured, Vec::new()),
+                has_more_models: true,
+            });
+        }
         let discovered = if let Some(base) = settings.third_party_base_url() {
             let gateway = fetch_claude_gateway_models(
                 base,
@@ -1347,10 +1365,13 @@ impl ClaudeDriver {
             self.cli_non_official_models(workspace).await?
         };
         let merged = merge_non_official_models(configured, discovered);
-        Ok(if merged.is_empty() {
-            claude_model_aliases()
-        } else {
-            merged
+        Ok(super::types::ProviderModelCatalog {
+            models: if merged.is_empty() {
+                claude_model_aliases()
+            } else {
+                merged
+            },
+            has_more_models: false,
         })
     }
 }
@@ -1425,16 +1446,43 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         workspace: &Path,
     ) -> Result<Vec<super::types::ProviderModelDescriptor>, AppError> {
+        Ok(self.discover_model_catalog(workspace, true).await?.models)
+    }
+
+    async fn discover_model_catalog(
+        &self,
+        workspace: &Path,
+        include_more: bool,
+    ) -> Result<super::types::ProviderModelCatalog, AppError> {
         let settings = ClaudeEffectiveSettings::load(workspace);
         if !settings.is_non_official() {
-            return self.cli_models(workspace).await;
+            return Ok(super::types::ProviderModelCatalog {
+                models: self.cli_models(workspace).await?,
+                has_more_models: false,
+            });
         }
-        self.models
+        if !include_more {
+            let configured = claude_configured_models(&settings);
+            if !configured.is_empty() {
+                return Ok(super::types::ProviderModelCatalog {
+                    models: merge_non_official_models(configured, Vec::new()),
+                    has_more_models: true,
+                });
+            }
+        }
+        let models = self
+            .models
             .fetch(&self.binary, workspace, async {
-                self.discover_models_with_settings(workspace, &settings)
-                    .await
+                Ok(self
+                    .discover_model_catalog_with_settings(workspace, &settings, true)
+                    .await?
+                    .models)
             })
-            .await
+            .await?;
+        Ok(super::types::ProviderModelCatalog {
+            models,
+            has_more_models: false,
+        })
     }
 
     // Claude startup can wait on MCP servers before answering initialize, so
@@ -3210,56 +3258,66 @@ done
     #[tokio::test]
     async fn third_party_gateway_merges_pinned_configured_models_with_filtered_v1_models() {
         use axum::{routing::get, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
         let app = Router::new().route(
             "/inference/v1/models",
-            get(|| async {
-                Json(json!({
-                    "data": [
-                        {
-                            "id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
-                            "kind": "HF_BASE_MODEL",
-                            "supports_chat": true,
-                            "supports_tools": true,
-                            "supports_image_input": false,
-                            "context_length": 1048576
-                        },
-                        {
-                            "id": "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
-                            "kind": "HF_BASE_MODEL",
-                            "supports_chat": true,
-                            "supports_tools": true,
-                            "supports_image_input": true,
-                            "context_length": 1000000
-                        },
-                        {
-                            "id": "accounts/fireworks/models/qwen3-embedding-8b",
-                            "kind": "EMBEDDING_MODEL",
-                            "supports_chat": true,
-                            "supports_tools": false
-                        },
-                        {
-                            "id": "accounts/fireworks/models/rune",
-                            "kind": "HF_BASE_MODEL",
-                            "supports_chat": false,
-                            "supports_tools": false
-                        },
-                        {
-                            "id": "accounts/fireworks/models/kimi-k3p1-pro",
-                            "kind": "HF_BASE_MODEL",
-                            "supports_chat": false,
-                            "supports_tools": true,
-                            "supports_image_input": false,
-                            "context_length": 262144
-                        },
-                        {
-                            "id": "accounts/fireworks/models/deepseek-v4p1-flash",
-                            "kind": "HF_BASE_MODEL",
-                            "supports_chat": true,
-                            "supports_tools": true,
-                            "context_length": 1048576
-                        }
-                    ]
-                }))
+            get(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "data": [
+                            {
+                                "id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                                "kind": "HF_BASE_MODEL",
+                                "supports_chat": true,
+                                "supports_tools": true,
+                                "supports_image_input": false,
+                                "context_length": 1048576
+                            },
+                            {
+                                "id": "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+                                "kind": "HF_BASE_MODEL",
+                                "supports_chat": true,
+                                "supports_tools": true,
+                                "supports_image_input": true,
+                                "context_length": 1000000
+                            },
+                            {
+                                "id": "accounts/fireworks/models/qwen3-embedding-8b",
+                                "kind": "EMBEDDING_MODEL",
+                                "supports_chat": true,
+                                "supports_tools": false
+                            },
+                            {
+                                "id": "accounts/fireworks/models/rune",
+                                "kind": "HF_BASE_MODEL",
+                                "supports_chat": false,
+                                "supports_tools": false
+                            },
+                            {
+                                "id": "accounts/fireworks/models/kimi-k3p1-pro",
+                                "kind": "HF_BASE_MODEL",
+                                "supports_chat": false,
+                                "supports_tools": true,
+                                "supports_image_input": false,
+                                "context_length": 262144
+                            },
+                            {
+                                "id": "accounts/fireworks/models/deepseek-v4p1-flash",
+                                "kind": "HF_BASE_MODEL",
+                                "supports_chat": true,
+                                "supports_tools": true,
+                                "context_length": 1048576
+                            }
+                        ]
+                    }))
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -3304,11 +3362,38 @@ done
             probes: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
         };
 
-        let models = driver
-            .discover_models_with_settings(Path::new("/tmp"), &settings)
+        // Initial load (include_more = false) returns only configured pinned
+        // models without hitting the gateway `/v1/models` endpoint.
+        let initial = driver
+            .discover_model_catalog_with_settings(Path::new("/tmp"), &settings, false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(initial.has_more_models);
+        assert_eq!(
+            initial
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+                "accounts/fireworks/models/hy4p1-flash",
+            ]
+        );
+        assert!(initial.models.iter().all(|m| m.pinned == Some(true)));
+
+        // Expanding with include_more = true fetches `/v1/models`, enriches
+        // pinned entries, and appends deduplicated remaining gateway models.
+        let expanded = driver
+            .discover_model_catalog_with_settings(Path::new("/tmp"), &settings, true)
             .await
             .unwrap();
         server.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!expanded.has_more_models);
+        let models = expanded.models;
 
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
@@ -3323,6 +3408,8 @@ done
         );
         assert!(models[0].is_default);
         assert!(models[1..].iter().all(|m| !m.is_default));
+        assert!(models[..3].iter().all(|m| m.pinned == Some(true)));
+        assert!(models[3..].iter().all(|m| m.pinned.is_none()));
         assert_eq!(models[0].context_window, Some(1_048_576));
         assert_eq!(models[0].image_input, Some(false));
         assert_eq!(models[1].display_name, "glm-5p3-flash-ultrafast");
@@ -3365,15 +3452,18 @@ done
             probes: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
         };
 
-        let models = driver
-            .discover_models_with_settings(Path::new("/tmp"), &settings)
+        let catalog = driver
+            .discover_model_catalog_with_settings(Path::new("/tmp"), &settings, true)
             .await
             .unwrap();
         server.abort();
+        assert!(!catalog.has_more_models);
+        let models = catalog.models;
 
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["deepseek-reasoner", "deepseek-chat"]);
         assert!(models[0].is_default);
+        assert!(models.iter().all(|m| m.pinned == Some(true)));
         assert!(models.iter().all(|m| m.family.is_none()));
     }
 
@@ -3413,14 +3503,18 @@ done
             probes: super::CatalogCache::new(ProviderKind::ClaudeCode, None),
         };
 
-        let models = driver
-            .discover_models_with_settings(Path::new("/tmp"), &settings)
+        // With no configured models, even include_more = false fetches `/v1/models` directly.
+        let catalog = driver
+            .discover_model_catalog_with_settings(Path::new("/tmp"), &settings, false)
             .await
             .unwrap();
         server.abort();
+        assert!(!catalog.has_more_models);
+        let models = catalog.models;
 
         assert_eq!(models.len(), 2);
         assert!(models[0].is_default);
+        assert!(models.iter().all(|m| m.pinned.is_none()));
         assert_eq!(models[0].family.as_deref(), Some("opus"));
         assert_eq!(models[1].family.as_deref(), Some("sonnet"));
     }

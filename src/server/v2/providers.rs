@@ -553,6 +553,8 @@ pub(super) async fn append_cli_audit(
 pub(super) struct ProviderModelsQuery {
     provider: ProviderKind,
     workspace: String,
+    #[serde(default)]
+    include_more: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,13 +607,20 @@ pub(super) async fn provider_models(
         &state.config.workspace_access_roots(),
         &query.workspace,
     )?;
-    let models = state
+    let catalog = state
         .conversations
-        .models_live(query.provider, &workspace)
+        .models_catalog_live(query.provider, &workspace, query.include_more)
         .await?;
-    Ok(Json(
-        json!({ "provider": query.provider, "models": models, "source": "provider-discovery", "fetchedAt": jiff::Timestamp::now().to_rfc3339() }),
-    ))
+    let mut body = json!({
+        "provider": query.provider,
+        "models": catalog.models,
+        "source": "provider-discovery",
+        "fetchedAt": jiff::Timestamp::now().to_rfc3339(),
+    });
+    if catalog.has_more_models {
+        body["hasMoreModels"] = json!(true);
+    }
+    Ok(Json(body))
 }
 
 pub(super) async fn provider_commands(

@@ -856,6 +856,7 @@ pub(super) fn parse_devin_models(session: &Value) -> Vec<ProviderModelDescriptor
                     .and_then(|meta| meta.get("cognition.ai/supportsImages"))
                     .and_then(Value::as_bool),
                 family: devin_model_family(&id),
+                pinned: None,
                 id,
             })
         })
@@ -1115,6 +1116,7 @@ mod tests {
                 context_window: None,
                 image_input: None,
                 family: None,
+                pinned: None,
             }],
             commands: Vec::new(),
             complete: false,

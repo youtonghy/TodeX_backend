@@ -121,6 +121,19 @@ pub struct ProviderModelDescriptor {
     /// under one menu entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    /// True when the user explicitly configured this model (clients keep
+    /// pinned entries at the top and collapse the rest behind "Show more").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+/// Live model catalog returned by [`ProviderDriver::discover_model_catalog`].
+#[derive(Clone, Debug)]
+pub struct ProviderModelCatalog {
+    pub models: Vec<ProviderModelDescriptor>,
+    /// True when extra models (e.g. a third-party gateway's `/v1/models`) were
+    /// deferred and can be fetched on demand with `include_more = true`.
+    pub has_more_models: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1796,6 +1809,19 @@ pub trait ProviderDriver: Send + Sync {
         _workspace: &Path,
     ) -> Result<Vec<ProviderModelDescriptor>, AppError> {
         Ok(self.descriptor().models)
+    }
+
+    /// Model catalog with optional lazy expansion (`include_more`). Providers
+    /// that do not defer catalog loading fall back to [`Self::discover_models`].
+    async fn discover_model_catalog(
+        &self,
+        workspace: &Path,
+        _include_more: bool,
+    ) -> Result<ProviderModelCatalog, AppError> {
+        Ok(ProviderModelCatalog {
+            models: self.discover_models(workspace).await?,
+            has_more_models: false,
+        })
     }
 
     async fn discover_commands(

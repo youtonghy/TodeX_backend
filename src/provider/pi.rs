@@ -1760,6 +1760,7 @@ fn parse_pi_models(response: &Value, state: &Value) -> Vec<super::types::Provide
                     .map(str::trim)
                     .filter(|provider| !provider.is_empty())
                     .map(str::to_lowercase),
+                pinned: None,
             })
         })
         .collect()

@@ -473,6 +473,7 @@ fn parse_models(initialize: &Value) -> Vec<ProviderModelDescriptor> {
                 supported_reasoning_efforts: efforts,
                 image_input: Some(true),
                 family: None,
+                pinned: None,
             })
         })
         .collect()

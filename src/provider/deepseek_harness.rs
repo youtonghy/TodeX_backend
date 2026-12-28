@@ -447,6 +447,7 @@ fn model_entry(
         context_window: None,
         image_input: None,
         family: family.map(str::to_owned),
+        pinned: None,
         id,
     })
 }

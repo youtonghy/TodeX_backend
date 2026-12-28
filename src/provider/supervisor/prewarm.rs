@@ -50,12 +50,24 @@ impl ConversationSupervisor {
         provider: ProviderKind,
         workspace: &Path,
     ) -> Result<Vec<ProviderModelDescriptor>, AppError> {
+        Ok(self
+            .models_catalog_live(provider, workspace, true)
+            .await?
+            .models)
+    }
+
+    pub async fn models_catalog_live(
+        &self,
+        provider: ProviderKind,
+        workspace: &Path,
+        include_more: bool,
+    ) -> Result<crate::provider::types::ProviderModelCatalog, AppError> {
         let _cli_permit = self.try_discovery_permits(provider, None)?;
         self.validate_workspace(workspace)?;
         let driver = self.registry.driver(provider)?;
         tokio::time::timeout(
             driver.discovery_timeout(),
-            driver.discover_models(workspace),
+            driver.discover_model_catalog(workspace, include_more),
         )
         .await
         .map_err(|_| {

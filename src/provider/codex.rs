@@ -417,6 +417,7 @@ impl ProviderDriver for CodexDriver {
                             .and_then(Value::as_array)
                             .map(|items| items.iter().any(|value| value.as_str() == Some("image"))),
                         family: None,
+                        pinned: None,
                     })
                 })
                 .collect())

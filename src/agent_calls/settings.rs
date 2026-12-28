@@ -582,6 +582,7 @@ mod tests {
             context_window: None,
             image_input: None,
             family: None,
+            pinned: None,
         }
     }
 
