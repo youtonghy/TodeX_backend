@@ -390,6 +390,20 @@ pub(crate) struct ResolvedHost {
     /// in the config; ssh would add them to a manual forward's process.
     #[serde(skip)]
     pub config_forwards: bool,
+    /// Internal only: `HostKeyAlias` overrides the host key lookup name.
+    #[serde(skip)]
+    pub host_key_alias: Option<String>,
+    /// Internal only: `UserKnownHostsFile` entries reported by `ssh -G`.
+    #[serde(skip)]
+    pub user_known_hosts_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ForgetHostKeyResult {
+    pub removed: bool,
+    pub removed_count: usize,
+    pub targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -500,6 +514,8 @@ struct Inner {
     pool: PoolRuntime,
     /// Serializes pool reconciliation, so the latest store always wins.
     pool_sync: Mutex<()>,
+    /// Serializes `known_hosts` edits so concurrent `ssh-keygen -R` runs do not race.
+    known_hosts_lock: Mutex<()>,
 }
 
 /// Builds ssh commands that read only TodeX's wrapper config. Cheap to
@@ -622,6 +638,7 @@ impl SshService {
                 forwards: ForwardRuntime::default(),
                 pool,
                 pool_sync: Mutex::new(()),
+                known_hosts_lock: Mutex::new(()),
             }),
         };
         {
@@ -909,6 +926,111 @@ impl SshService {
             }
             Err(error) => Err(AppError::Anyhow(anyhow::anyhow!("ssh -O exit: {error}"))),
         }
+    }
+
+    /// Removes recorded host keys for `alias` from its effective
+    /// `UserKnownHostsFile`(s) via `ssh-keygen -R`, and closes any shared
+    /// master connection so the next connection negotiates the new host key.
+    pub async fn forget_host_key(&self, alias: &str) -> Result<ForgetHostKeyResult, AppError> {
+        self.require_host(alias).await?;
+        let resolved = self
+            .resolve_with(alias, false)
+            .await
+            .map_err(AppError::InvalidRequest)?;
+        let targets = host_key_targets(alias, &resolved)?;
+        let files = self.known_hosts_files(&resolved);
+        let mut removed = false;
+        let mut removed_count = 0usize;
+        {
+            let _guard = self.inner.known_hosts_lock.lock().await;
+            for file in files {
+                let is_file = match tokio::fs::metadata(&file).await {
+                    Ok(meta) => meta.is_file(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error.into()),
+                };
+                if !is_file {
+                    continue;
+                }
+                for target in &targets {
+                    let before = tokio::fs::read(&file).await?;
+                    let mut command = external_command::secure_command(keys::ssh_tool(
+                        &self.inner.ssh_bin,
+                        "ssh-keygen",
+                    ));
+                    command.arg("-R").arg(target).arg("-f").arg(&file);
+                    prepare_captured(&mut command, false);
+                    let output = external_command::run(command, None, RESOLVE_LIMITS)
+                        .await
+                        .map_err(|error| match error {
+                            ExternalCommandError::NotFound => {
+                                AppError::Unsupported("ssh-keygen executable not found".to_owned())
+                            }
+                            error => {
+                                AppError::Anyhow(anyhow::anyhow!("ssh-keygen -R failed: {error}"))
+                            }
+                        })?;
+                    if !output.status.success() {
+                        let detail = bounded_text(&output.stderr, ERROR_DETAIL_LIMIT)
+                            .trim()
+                            .to_owned();
+                        return Err(AppError::Anyhow(anyhow::anyhow!(
+                            "ssh-keygen -R failed: {}",
+                            if detail.is_empty() {
+                                output.status.to_string()
+                            } else {
+                                detail
+                            }
+                        )));
+                    }
+                    let after = tokio::fs::read(&file).await?;
+                    if after != before {
+                        removed = true;
+                        let delta = count_lines(&before).saturating_sub(count_lines(&after));
+                        removed_count += delta.max(1);
+                    }
+                }
+            }
+        }
+        // Best-effort cleanup of any lingering shared master socket.
+        let _ = self.disconnect(alias).await;
+        Ok(ForgetHostKeyResult {
+            removed,
+            removed_count,
+            targets,
+        })
+    }
+
+    fn known_hosts_files(&self, resolved: &ResolvedHost) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        };
+        if resolved.user_known_hosts_files.is_empty() {
+            if let Some(home) = &self.inner.home {
+                push_unique(home.join(".ssh").join("known_hosts"));
+                push_unique(home.join(".ssh").join("known_hosts2"));
+            }
+            return paths;
+        }
+        for raw in &resolved.user_known_hosts_files {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "/dev/null"
+                || trimmed.eq_ignore_ascii_case("nul")
+            {
+                continue;
+            }
+            let path = match &self.inner.home {
+                Some(home) => keys::expand_home(trimmed, home),
+                None => PathBuf::from(trimmed),
+            };
+            push_unique(path);
+        }
+        paths
     }
 
     /// Whether a shared master for `alias` is up (`ssh -O check`, which
@@ -1946,10 +2068,132 @@ fn parse_resolved(output: &str) -> ResolvedHost {
             "proxycommand" if value != "none" => resolved.proxy_command = Some(value.to_owned()),
             "identityfile" => resolved.identity_files.push(value.to_owned()),
             "localforward" | "remoteforward" | "dynamicforward" => resolved.config_forwards = true,
+            "hostkeyalias" if value != "none" => resolved.host_key_alias = Some(value.to_owned()),
+            "userknownhostsfile" => resolved
+                .user_known_hosts_files
+                .extend(split_known_hosts_files(value)),
             _ => {}
         }
     }
     resolved
+}
+
+fn count_lines(bytes: &[u8]) -> usize {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .count()
+}
+
+/// Splits OpenSSH's `userknownhostsfile` line into individual paths while
+/// keeping spaces inside a path (e.g. `/Users/John Doe/.ssh/known_hosts`).
+fn split_known_hosts_files(value: &str) -> Vec<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let bytes = value.as_bytes();
+    let mut paths = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let mut next = i;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if next < bytes.len() && starts_known_hosts_entry(&value[next..]) {
+                let piece = value[start..i].trim();
+                if !piece.is_empty() {
+                    paths.push(piece.to_owned());
+                }
+                start = next;
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = value[start..].trim();
+    if !tail.is_empty() {
+        paths.push(tail.to_owned());
+    }
+    paths
+}
+
+fn starts_known_hosts_entry(rest: &str) -> bool {
+    if rest.starts_with('/')
+        || rest.starts_with("./")
+        || rest.starts_with("~/")
+        || rest.starts_with("~\\")
+        || rest.starts_with("%d/")
+        || rest.starts_with("%d\\")
+    {
+        return true;
+    }
+    if rest.eq_ignore_ascii_case("none")
+        || (rest.len() > 4
+            && rest[..4].eq_ignore_ascii_case("none")
+            && rest.as_bytes()[4].is_ascii_whitespace())
+    {
+        return true;
+    }
+    let bytes = rest.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Host identifier(s) OpenSSH records in `known_hosts` for `resolved`.
+fn host_key_targets(alias: &str, resolved: &ResolvedHost) -> Result<Vec<String>, AppError> {
+    let port = resolved.port.unwrap_or(22);
+    let mut targets = Vec::new();
+    let mut push_checked = |raw: String| -> Result<(), AppError> {
+        let target = raw.trim().to_owned();
+        if target.is_empty()
+            || target.starts_with('-')
+            || target.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(AppError::InvalidRequest(format!(
+                "invalid host key target: {target}"
+            )));
+        }
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+        Ok(())
+    };
+    if let Some(key_alias) = resolved
+        .host_key_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_checked(key_alias.to_owned())?;
+        if port != 22 {
+            let bare = key_alias
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(key_alias);
+            push_checked(format!("[{bare}]:{port}"))?;
+        }
+        return Ok(targets);
+    }
+    let host = resolved.host_name.as_deref().unwrap_or(alias).trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if port == 22 {
+        push_checked(bare.to_owned())?;
+    } else {
+        push_checked(format!("[{bare}]:{port}"))?;
+    }
+    Ok(targets)
 }
 
 /// What a `exit 0` run of ssh came to.
@@ -3092,6 +3336,161 @@ exit 0
                 .await,
             Err(AppError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn splits_user_known_hosts_files_preserving_spaces() {
+        assert_eq!(
+            split_known_hosts_files(
+                "/Users/John Doe/.ssh/known_hosts /Users/John Doe/.ssh/known_hosts2"
+            ),
+            vec![
+                "/Users/John Doe/.ssh/known_hosts",
+                "/Users/John Doe/.ssh/known_hosts2",
+            ]
+        );
+        assert_eq!(
+            split_known_hosts_files("/tmp/a b/known_hosts"),
+            vec!["/tmp/a b/known_hosts"]
+        );
+        assert_eq!(
+            split_known_hosts_files(
+                r"C:\Users\John Doe\.ssh\known_hosts C:\Users\John Doe\.ssh\known_hosts2"
+            ),
+            vec![
+                r"C:\Users\John Doe\.ssh\known_hosts",
+                r"C:\Users\John Doe\.ssh\known_hosts2",
+            ]
+        );
+        assert_eq!(
+            split_known_hosts_files("~/.ssh/known_hosts ~/.ssh/known_hosts2"),
+            vec!["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]
+        );
+        assert_eq!(split_known_hosts_files("none"), vec!["none"]);
+    }
+
+    #[tokio::test]
+    async fn forget_host_key_removes_plain_hashed_port_and_custom_known_hosts() {
+        let Some(ssh_path) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join("ssh"))
+                .find(|p| p.is_file())
+        }) else {
+            eprintln!("skipping: ssh not installed");
+            return;
+        };
+        let Some(keygen_path) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join("ssh-keygen"))
+                .find(|p| p.is_file())
+        }) else {
+            eprintln!("skipping: ssh-keygen not installed");
+            return;
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("todex-forget-hk-{}", Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let ssh_dir = home.join(".ssh");
+        let spaced_dir = root.join("dir with spaces");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+
+        // Generate a real public key so `ssh-keygen -H` and `-R` accept the file.
+        let key_file = root.join("host_ed25519");
+        let status = std::process::Command::new(&keygen_path)
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key_file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pub_line = std::fs::read_to_string(root.join("host_ed25519.pub")).unwrap();
+        let key_parts: Vec<&str> = pub_line.split_whitespace().collect();
+        let pub_body = format!("{} {}", key_parts[0], key_parts[1]);
+
+        let default_kh = ssh_dir.join("known_hosts");
+        let custom_kh = spaced_dir.join("known_hosts");
+        std::fs::write(
+            &default_kh,
+            format!(
+                "plain.example {pub_body}\n[alt.example]:2222 {pub_body}\nkeep.example {pub_body}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &custom_kh,
+            format!("my-alias {pub_body}\nother.example {pub_body}\n"),
+        )
+        .unwrap();
+        // Hash the default known_hosts so we also prove hashed entries are removed.
+        let hash_status = std::process::Command::new(&keygen_path)
+            .args(["-H", "-f"])
+            .arg(&default_kh)
+            .status()
+            .unwrap();
+        assert!(hash_status.success());
+
+        let config = format!(
+            "Host plain\n  HostName plain.example\n  UserKnownHostsFile \"{default}\"\n\n\
+             Host altport\n  HostName alt.example\n  Port 2222\n  UserKnownHostsFile \"{default}\"\n\n\
+             Host aliased\n  HostName real.example\n  HostKeyAlias my-alias\n  UserKnownHostsFile \"{custom}\"\n\n\
+             Host disabled\n  HostName plain.example\n  UserKnownHostsFile none\n",
+            default = default_kh.display(),
+            custom = custom_kh.display(),
+        );
+        std::fs::write(ssh_dir.join("config"), config).unwrap();
+
+        let service = SshService::with_home(
+            &root.join("data"),
+            ssh_path.display().to_string(),
+            Some(home),
+        )
+        .await
+        .unwrap();
+
+        // Unknown host -> 404.
+        assert!(matches!(
+            service.forget_host_key("no-such-host").await,
+            Err(AppError::NotFound(_))
+        ));
+
+        // Hashed standard-port host.
+        let res = service.forget_host_key("plain").await.unwrap();
+        assert!(res.removed);
+        assert_eq!(res.removed_count, 1);
+        assert_eq!(res.targets, vec!["plain.example"]);
+
+        // Repeating is idempotent and reports removed = false.
+        let again = service.forget_host_key("plain").await.unwrap();
+        assert!(!again.removed);
+        assert_eq!(again.removed_count, 0);
+
+        // Hashed non-default port host.
+        let alt = service.forget_host_key("altport").await.unwrap();
+        assert!(alt.removed);
+        assert_eq!(alt.targets, vec!["[alt.example]:2222"]);
+
+        // Unrelated host key stays intact in default known_hosts.
+        let find_keep = std::process::Command::new(&keygen_path)
+            .args(["-F", "keep.example", "-f"])
+            .arg(&default_kh)
+            .output()
+            .unwrap();
+        assert!(find_keep.status.success());
+
+        // HostKeyAlias + UserKnownHostsFile path with spaces.
+        let aliased = service.forget_host_key("aliased").await.unwrap();
+        assert!(aliased.removed);
+        assert_eq!(aliased.targets, vec!["my-alias"]);
+        let custom_after = std::fs::read_to_string(&custom_kh).unwrap();
+        assert!(!custom_after.contains("my-alias"));
+        assert!(custom_after.contains("other.example"));
+
+        // `UserKnownHostsFile none` does not touch default known_hosts.
+        let disabled = service.forget_host_key("disabled").await.unwrap();
+        assert!(!disabled.removed);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Manual smoke test against the real OpenSSH and `~/.ssh/config`:

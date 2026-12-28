@@ -463,7 +463,7 @@ fn checked_passphrase(passphrase: Option<&str>) -> Result<Option<&str>, AppError
 
 /// An OpenSSH tool (`ssh-add`, `ssh-keygen`) from `PATH` for a bare
 /// `ssh_bin`, otherwise its sibling file.
-fn ssh_tool(ssh_bin: &str, tool: &str) -> PathBuf {
+pub(super) fn ssh_tool(ssh_bin: &str, tool: &str) -> PathBuf {
     let ssh = Path::new(ssh_bin);
     match ssh.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
@@ -479,7 +479,7 @@ fn ssh_tool(ssh_bin: &str, tool: &str) -> PathBuf {
 }
 
 /// Expands the `~` and `%d` forms `ssh -G` prints for `IdentityFile`.
-fn expand_home(file: &str, home: &Path) -> PathBuf {
+pub(super) fn expand_home(file: &str, home: &Path) -> PathBuf {
     for prefix in ["~/", "%d/", "~\\", "%d\\"] {
         if let Some(rest) = file.strip_prefix(prefix) {
             return home.join(rest);

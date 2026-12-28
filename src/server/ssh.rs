@@ -77,6 +77,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/v2/ssh/hosts/{alias}/agent-access", put(set_agent_access))
         .route("/v2/ssh/hosts/{alias}/test", post(test_host))
         .route("/v2/ssh/hosts/{alias}/disconnect", post(disconnect_host))
+        .route(
+            "/v2/ssh/hosts/{alias}/forget-host-key",
+            post(forget_host_key),
+        )
         .route("/v2/ssh/hosts/{alias}/login", post(answer_login))
         .route(
             "/v2/ssh/settings",
@@ -439,6 +443,16 @@ async fn disconnect_host(
     require_auth(&state, &headers)?;
     let disconnected = state.ssh.disconnect(&alias).await?;
     Ok(Json(json!({ "disconnected": disconnected })))
+}
+
+async fn forget_host_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(alias): AxumPath<String>,
+) -> Result<Json<Value>, AppError> {
+    require_auth(&state, &headers)?;
+    let result = state.ssh.forget_host_key(&alias).await?;
+    Ok(Json(serde_json::to_value(result)?))
 }
 
 /// Answers an agent's `ssh.login.requested`.
@@ -889,6 +903,13 @@ mod tests {
         let (status, value) = send("DELETE", format!("/v2/ssh/forwards/{id}"), String::new()).await;
         assert_eq!((status, value), (StatusCode::OK, json!({"deleted": true})));
 
+        let (status, _) = send(
+            "POST",
+            "/v2/ssh/hosts/no-such-host/forget-host-key".into(),
+            String::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, value) = send("GET", "/v2/ssh/ip-pool".into(), String::new()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["cidr"], "127.77.0.0/24");
