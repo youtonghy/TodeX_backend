@@ -752,6 +752,77 @@ async fn read_position_only_moves_forward_and_keeps_the_list_order() {
 }
 
 #[tokio::test]
+async fn ensure_read_initialized_sets_once_announces_and_skips_ephemeral() {
+    let root = temp_dir("todex-v3-ensure-read-init");
+    let events = crate::event::EventBus::new(16);
+    let mut rx = events.subscribe();
+    let store = ConversationStore::new(root.clone())
+        .await
+        .unwrap()
+        .with_events(events);
+    let manifest = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    store
+        .append(&manifest.id, "conversation.created", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(store.get(&manifest.id).await.unwrap().read_sequence, None);
+
+    // First call seeds read_sequence to current last_sequence and announces it.
+    assert_eq!(
+        store.ensure_read_initialized(&manifest.id).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        store.get(&manifest.id).await.unwrap().read_sequence,
+        Some(1)
+    );
+    let mut read_events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.event_type == "conversation.read" {
+            read_events.push(event.payload.clone());
+        }
+    }
+    assert_eq!(
+        read_events,
+        vec![json!({ "conversationId": manifest.id, "readSequence": 1 })]
+    );
+
+    // Later events advance last_sequence; calling ensure_read_initialized again
+    // must NOT advance read_sequence and wipe out unseen replies.
+    store
+        .append(&manifest.id, "turn.completed", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.ensure_read_initialized(&manifest.id).await.unwrap(),
+        None
+    );
+    let after = store.get(&manifest.id).await.unwrap();
+    assert_eq!(after.read_sequence, Some(1));
+    assert!(after.last_sequence > 1);
+
+    // Private (ephemeral) conversations stay local-only.
+    let mut private = ConversationManifest::new(ProviderKind::Codex, root.clone(), None, None);
+    private.ephemeral = true;
+    let private = store.create(private).await.unwrap();
+    assert_eq!(
+        store.ensure_read_initialized(&private.id).await.unwrap(),
+        None
+    );
+    assert_eq!(store.get(&private.id).await.unwrap().read_sequence, None);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn copied_fork_frames_obey_page_budget_dedup_fallback_and_first_event_rule() {
     let root = temp_dir("todex-v3-copied-frame-budget");
     let store = ConversationStore::new(root.clone()).await.unwrap();

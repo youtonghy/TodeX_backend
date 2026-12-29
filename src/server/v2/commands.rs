@@ -644,6 +644,12 @@ pub(super) async fn dispatch_lane_command(
         }
         "conversation.retry" => {
             let request: WsConversationRequest = Deserialize::deserialize(&command.payload)?;
+            let seen = read_positions::sequence_before_send(
+                &state.conversations,
+                owner_id,
+                &request.conversation_id,
+            )
+            .await;
             let turn_id = state
                 .conversations
                 .retry_owned(
@@ -656,6 +662,14 @@ pub(super) async fn dispatch_lane_command(
                     request.text.is_some().then_some(request.options.content),
                 )
                 .await?;
+            read_positions::mark_sent(
+                &state.conversations,
+                &state.events,
+                owner_id,
+                &request.conversation_id,
+                seen,
+            )
+            .await;
             Ok(
                 json!({ "conversationId": request.conversation_id, "turnId": turn_id, "retried": true }),
             )
@@ -869,7 +883,22 @@ pub(super) async fn dispatch_provider_control(
         control: crate::provider::types::ProviderControl,
     }
     let request: Request = Deserialize::deserialize(&command.payload)?;
-    state
+    let sends_message = matches!(
+        request.control,
+        crate::provider::types::ProviderControl::Steer { .. }
+            | crate::provider::types::ProviderControl::QueueAdd { .. }
+    );
+    let seen = if sends_message {
+        read_positions::sequence_before_send(
+            &state.conversations,
+            owner_id,
+            &request.conversation_id,
+        )
+        .await
+    } else {
+        None
+    };
+    let result = state
         .conversations
         .control_owned(
             owner_id,
@@ -878,7 +907,18 @@ pub(super) async fn dispatch_provider_control(
             &command.id,
             request.control,
         )
-        .await
+        .await?;
+    if sends_message {
+        read_positions::mark_sent(
+            &state.conversations,
+            &state.events,
+            owner_id,
+            &request.conversation_id,
+            seen,
+        )
+        .await;
+    }
+    Ok(result)
 }
 
 pub(super) async fn dispatch_mcp_command(

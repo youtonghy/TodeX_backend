@@ -76,6 +76,7 @@ pub(super) async fn sequence_before_send(
         .get_owned(owner_id, conversation_id)
         .await
         .ok()
+        .filter(|manifest| !manifest.ephemeral)
         .map(|manifest| manifest.last_sequence)
 }
 

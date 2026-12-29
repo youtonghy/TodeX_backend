@@ -364,6 +364,60 @@ async fn a_finished_turn_seals_its_journal_once_it_reaches_the_seal_threshold() 
 }
 
 #[tokio::test]
+async fn direct_turn_initializes_read_sequence_without_overwriting_unread() {
+    let (root, store, supervisor, workspace, _keys) =
+        encrypted_control_fixture("todex-turn-read-init").await;
+    let manifest = supervisor
+        .create_owned("local", ProviderKind::Codex, workspace, None, None)
+        .await
+        .unwrap();
+    assert_eq!(manifest.read_sequence, None);
+    let pre_turn = manifest.last_sequence;
+    let prompt = |text: &str| ConversationPrompt {
+        client_request_id: Some(text.to_owned()),
+        text: text.to_owned(),
+        model: Some("fixture-model".to_owned()),
+        reasoning_effort: None,
+        skills: Vec::new(),
+        content: Vec::new(),
+        permission_mode: None,
+        work_mode: None,
+        permission_profile: None,
+        sandbox_mode: None,
+        approval_policy: None,
+        after_plan: None,
+        replan: None,
+    };
+
+    // Starting a turn directly on the supervisor (as kanban, external API, or
+    // agent-call wake does, without going through WS conversation.prompt) must
+    // initialize read_sequence to the pre-turn sequence so the completed reply
+    // has last_sequence > read_sequence.
+    supervisor
+        .prompt_owned("local", &manifest.id, prompt("first"))
+        .await
+        .unwrap();
+    wait_until_idle(&supervisor).await;
+    let after_first = store.get(&manifest.id).await.unwrap();
+    assert_eq!(after_first.read_sequence, Some(pre_turn));
+    assert!(after_first.last_sequence > pre_turn);
+
+    // A second unattended turn must preserve the earlier read_sequence rather
+    // than marking the first unread reply as read.
+    supervisor
+        .prompt_owned("local", &manifest.id, prompt("second"))
+        .await
+        .unwrap();
+    wait_until_idle(&supervisor).await;
+    let after_second = store.get(&manifest.id).await.unwrap();
+    assert_eq!(after_second.read_sequence, Some(pre_turn));
+    assert!(after_second.last_sequence > after_first.last_sequence);
+
+    supervisor.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn e2e_fork_from_a_reply_keeps_history_and_native_turns_through_it() {
     let (root, store, supervisor, workspace, _keys) =
         encrypted_control_fixture("todex-fork-at").await;

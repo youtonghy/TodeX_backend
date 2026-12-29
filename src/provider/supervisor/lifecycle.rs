@@ -851,6 +851,13 @@ impl ConversationSupervisor {
                 "requestedPermissions": { "permissionMode": permission_mode, "workMode": work_mode, "profile": permission_profile, "sandboxMode": sandbox_mode, "approvalPolicy": approval_policy },
                 "effectivePermissions": effective_permissions, "configurationStatus": "validated" }),
         ));
+        if let Err(error) = self.store.ensure_read_initialized(conversation_id).await {
+            tracing::warn!(
+                conversation_id,
+                error = %error,
+                "read position before turn start was not initialized"
+            );
+        }
         if let Err(error) = self
             .store
             .append_many_and_publish(conversation_id, opening, &self.hub)
@@ -1182,6 +1189,13 @@ impl ConversationSupervisor {
             "effectivePermissions": effective_permissions, "configurationStatus": "validated",
             "trigger": "provider", "triggerDetail": trigger,
         });
+        if let Err(error) = self.store.ensure_read_initialized(conversation_id).await {
+            tracing::warn!(
+                conversation_id,
+                error = %error,
+                "read position before provider turn start was not initialized"
+            );
+        }
         if let Err(error) = self
             .store
             .append_many_and_publish(

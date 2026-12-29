@@ -542,6 +542,44 @@ impl ConversationStore {
         Ok((target, true))
     }
 
+    /// Initializes `manifest.readSequence` to `lastSequence` when it is still
+    /// `None`, without advancing an already-recorded position. Called before a
+    /// turn appends events so internal/automated turn starts (kanban,
+    /// schedules, agent calls, external API, provider-triggered turns) never
+    /// leave `readSequence` unset (which `readSync` clients treat as already
+    /// read). Private (ephemeral) conversations stay local-only.
+    pub async fn ensure_read_initialized(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<u64>, AppError> {
+        let initialized = {
+            let _guard = self.lock(conversation_id).await;
+            let mut manifest = self.get_unlocked(conversation_id).await?;
+            if manifest.ephemeral || manifest.read_sequence.is_some() {
+                return Ok(None);
+            }
+            let sequence = manifest.last_sequence;
+            manifest.read_sequence = Some(sequence);
+            self.persist_manifest_locked(&manifest).await?;
+            sequence
+        };
+        if let Some(events) = &self.events {
+            events
+                .publish(crate::event::EventRecord::new(
+                    "conversation.read",
+                    None,
+                    None,
+                    None,
+                    serde_json::json!({
+                        "conversationId": conversation_id,
+                        "readSequence": initialized,
+                    }),
+                ))
+                .await;
+        }
+        Ok(Some(initialized))
+    }
+
     pub async fn delete(&self, conversation_id: &str) -> Result<(), AppError> {
         let _guard = self.lock(conversation_id).await;
         if self.remove_ephemeral_locked(conversation_id) {
