@@ -32,7 +32,5 @@ pub use store::{
 };
 #[cfg(test)]
 pub use summary::event_frames;
-pub use summary::{
-    full_presentation_changes, present_event, summarize_event, RETRY_REQUEST_KEY,
-};
+pub use summary::{full_presentation_changes, present_event, summarize_event, RETRY_REQUEST_KEY};
 pub use tap::{LiveTap, TapProjection};

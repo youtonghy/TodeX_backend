@@ -244,16 +244,17 @@ mod tests {
 
     #[test]
     fn state_sync_diffs_per_group_tracks_own_info_and_resends_after_rejoin() {
-        use crate::mesh::roster::{test_support::*, verify_chain, Member, SignedDoc, NODE_INFO_DOMAIN, NODE_INFO_TYPE};
+        use crate::mesh::roster::{
+            test_support::*, verify_chain, Member, SignedDoc, NODE_INFO_DOMAIN, NODE_INFO_TYPE,
+        };
         use crate::mesh::NodeFacts;
 
-        let root = std::env::temp_dir().join(format!(
-            "todex-mesh-hub-sync-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("todex-mesh-hub-sync-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let mesh = MeshStore::load(&root).unwrap();
-        let hub_vk = crate::mesh::roster::parse_signing_public_key(&mesh.node_public_key()).unwrap();
+        let hub_vk =
+            crate::mesh::roster::parse_signing_public_key(&mesh.node_public_key()).unwrap();
 
         let creator = device_key(1);
         let peer_key = device_key(2);
@@ -317,7 +318,10 @@ mod tests {
             &peer_key,
         );
         assert!(mesh.accept_node_infos(&g1, &[peer_info]).unwrap());
-        assert_eq!(group_ids_in(sync.next(&mesh, &peer_id).unwrap()), vec![g1.clone()]);
+        assert_eq!(
+            group_ids_in(sync.next(&mesh, &peer_id).unwrap()),
+            vec![g1.clone()]
+        );
         assert!(sync.next(&mesh, &peer_id).is_none());
 
         // Updating this node's own info bumps `own_seq` -> both groups resend.
@@ -347,7 +351,10 @@ mod tests {
         assert!(sync.next(&mesh, &peer_id).is_none());
 
         assert!(mesh.accept_chain(&c2).unwrap().joined);
-        assert_eq!(group_ids_in(sync.next(&mesh, &peer_id).unwrap()), vec![g2.clone()]);
+        assert_eq!(
+            group_ids_in(sync.next(&mesh, &peer_id).unwrap()),
+            vec![g2.clone()]
+        );
         assert!(sync.next(&mesh, &peer_id).is_none());
 
         let _ = std::fs::remove_dir_all(&root);

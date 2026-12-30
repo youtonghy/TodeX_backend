@@ -321,7 +321,10 @@ impl ApiKeyStore {
         let mut inner = self.lock()?;
         inner.reload_if_changed()?;
         let now = unix_ms();
-        Ok(inner.keys.get(id).is_some_and(|record| record.is_active(now)))
+        Ok(inner
+            .keys
+            .get(id)
+            .is_some_and(|record| record.is_active(now)))
     }
 
     pub(crate) fn update(&self, id: &str, update: ApiKeyUpdate) -> Result<ApiKeyRecord> {
@@ -436,7 +439,11 @@ impl ApiKeyStore {
         self.run_blocking(move |store| store.create(new)).await
     }
 
-    pub(crate) async fn update_async(&self, id: &str, update: ApiKeyUpdate) -> Result<ApiKeyRecord> {
+    pub(crate) async fn update_async(
+        &self,
+        id: &str,
+        update: ApiKeyUpdate,
+    ) -> Result<ApiKeyRecord> {
         let id = id.to_owned();
         self.run_blocking(move |store| store.update(&id, update))
             .await
@@ -859,9 +866,11 @@ pub(crate) mod tests {
             inner.last_flush = Instant::now().checked_sub(USE_FLUSH_INTERVAL).unwrap();
         }
         let path = root.join(FILE_NAME);
-        let held_lock =
-            secure_fs::lock_exclusive(&secure_fs::lock_path(&path), std::time::Duration::from_secs(1))
-                .unwrap();
+        let held_lock = secure_fs::lock_exclusive(
+            &secure_fs::lock_path(&path),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
 
         let started = Instant::now();
         assert!(store.is_active_async(&record.id).await.unwrap());
