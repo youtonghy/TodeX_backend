@@ -2,6 +2,7 @@ use super::*;
 use crate::conversation::{ConversationEvent, ConversationManifest, ReplayDetail};
 use crate::provider::{CancelOutcome, PermissionDecision};
 use crate::server::read_positions;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) async fn warm_conversation(
@@ -276,34 +277,167 @@ pub(super) struct ConversationEventMessage<'a> {
     pub(super) frames: Option<&'a serde_json::value::RawValue>,
 }
 
-/// A `conversation.event` message ready to queue, plus the bytes of the
-/// sealed frames it repeats (the backfill budget counts these).
+/// A `conversation.event` message ready to queue, plus (in tests) the bytes of
+/// the sealed frames it repeats.
 pub(super) struct EncodedEventMessage {
     pub(super) text: Arc<str>,
+    #[cfg(test)]
     pub(super) frame_bytes: usize,
 }
 
+/// Per-page cache of serialized sealed frame entries (`"<id>":<json>`).
+/// Lazily serializes each referenced frame ID from a replay page at most once,
+/// so events sharing a sealed frame reuse the pre-serialized JSON without
+/// cloning `Value` or re-running `serde_json`.
+pub(super) struct EncodedFrames<'a> {
+    frames: &'a serde_json::Map<String, Value>,
+    encoded: HashMap<&'a str, (String, usize)>,
+}
+
+/// Frame references resolved for one event before encoding the message,
+/// carrying the exact JSON byte size of its `"frames":{...}` object.
+pub(super) struct PreparedEventFrames<'a> {
+    ids: [Option<&'a str>; 2],
+    count: usize,
+    frame_bytes: usize,
+}
+
+impl PreparedEventFrames<'_> {
+    pub(super) fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+}
+
+impl<'a> EncodedFrames<'a> {
+    pub(super) fn new(frames: &'a serde_json::Map<String, Value>) -> Self {
+        Self {
+            frames,
+            encoded: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_count(&self) -> usize {
+        self.encoded.len()
+    }
+
+    /// Resolves and caches the serialized entries for the frames `event`
+    /// refers to (`$enc.fr.{s,f}`), returning the exact byte size of its
+    /// `"frames"` JSON object so callers can check budgets before encoding the
+    /// event message.
+    pub(super) fn prepare(
+        &mut self,
+        event: &ConversationEvent,
+    ) -> Result<PreparedEventFrames<'a>, AppError> {
+        if self.frames.is_empty() {
+            return Ok(PreparedEventFrames {
+                ids: [None, None],
+                count: 0,
+                frame_bytes: 0,
+            });
+        }
+        let Some(reference) = crate::conversation::encrypted_content(&event.payload)
+            .and_then(|encrypted| encrypted.get("fr"))
+        else {
+            return Ok(PreparedEventFrames {
+                ids: [None, None],
+                count: 0,
+                frame_bytes: 0,
+            });
+        };
+        let mut ids: [Option<&'a str>; 2] = [None, None];
+        let mut count = 0usize;
+        for key in ["s", "f"] {
+            let Some(requested) = reference.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((stored_id, value)) = self.frames.get_key_value(requested) else {
+                continue;
+            };
+            let id = stored_id.as_str();
+            if count == 1 && ids[0] == Some(id) {
+                continue;
+            }
+            if !self.encoded.contains_key(id) {
+                let key_json = serde_json::to_string(id)?;
+                let value_json = serde_json::to_string(value)?;
+                let mut entry = String::with_capacity(key_json.len() + 1 + value_json.len());
+                entry.push_str(&key_json);
+                entry.push(':');
+                entry.push_str(&value_json);
+                let len = entry.len();
+                self.encoded.insert(id, (entry, len));
+            }
+            ids[count] = Some(id);
+            count += 1;
+        }
+        let frame_bytes = match count {
+            0 => 0,
+            1 => 2 + self.encoded[ids[0].expect("one frame id")].1,
+            _ => {
+                3 + self.encoded[ids[0].expect("first frame id")].1
+                    + self.encoded[ids[1].expect("second frame id")].1
+            }
+        };
+        Ok(PreparedEventFrames {
+            ids,
+            count,
+            frame_bytes,
+        })
+    }
+
+    pub(super) fn encode_prepared(
+        &self,
+        delivery: &str,
+        event: &ConversationEvent,
+        prepared: PreparedEventFrames<'a>,
+    ) -> Result<EncodedEventMessage, AppError> {
+        let referenced = if prepared.count == 0 {
+            None
+        } else {
+            let mut raw = String::with_capacity(prepared.frame_bytes);
+            raw.push('{');
+            for index in 0..prepared.count {
+                if index > 0 {
+                    raw.push(',');
+                }
+                let id = prepared.ids[index].expect("prepared frame id");
+                raw.push_str(&self.encoded[id].0);
+            }
+            raw.push('}');
+            debug_assert_eq!(raw.len(), prepared.frame_bytes);
+            Some(serde_json::value::RawValue::from_string(raw)?)
+        };
+        let text = serde_json::to_string(&ConversationEventMessage {
+            message_type: "conversation.event",
+            delivery,
+            payload: event,
+            frames: referenced.as_deref(),
+        })?;
+        Ok(EncodedEventMessage {
+            text: text.into(),
+            #[cfg(test)]
+            frame_bytes: prepared.frame_bytes,
+        })
+    }
+
+    pub(super) fn encode_message(
+        &mut self,
+        delivery: &str,
+        event: &ConversationEvent,
+    ) -> Result<EncodedEventMessage, AppError> {
+        let prepared = self.prepare(event)?;
+        self.encode_prepared(delivery, event, prepared)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn conversation_event_message(
     delivery: &str,
     event: &ConversationEvent,
     frames: &serde_json::Map<String, Value>,
 ) -> Result<EncodedEventMessage, AppError> {
-    let referenced = crate::conversation::event_frames(event, frames);
-    let referenced = if referenced.is_empty() {
-        None
-    } else {
-        Some(serde_json::value::to_raw_value(&referenced)?)
-    };
-    let text = serde_json::to_string(&ConversationEventMessage {
-        message_type: "conversation.event",
-        delivery,
-        payload: event,
-        frames: referenced.as_deref(),
-    })?;
-    Ok(EncodedEventMessage {
-        text: text.into(),
-        frame_bytes: referenced.as_ref().map_or(0, |frames| frames.get().len()),
-    })
+    EncodedFrames::new(frames).encode_message(delivery, event)
 }
 
 /// The live `conversation.event` text for a published event, encoded by the

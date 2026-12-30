@@ -395,6 +395,7 @@ pub fn full_presentation_changes(event: &ConversationEvent) -> bool {
 
 /// The entries of a page's `frames` that `event` refers to (`$enc.fr`),
 /// for a message carrying that one event.
+#[cfg(test)]
 pub fn event_frames(event: &ConversationEvent, frames: &Map<String, Value>) -> Map<String, Value> {
     let Some(reference) = event
         .payload

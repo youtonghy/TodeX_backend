@@ -30,7 +30,9 @@ pub use store::{
     seal_request_snapshot, ConversationListSnapshot, ConversationStore, ReplayDetail,
     UserMessagePage,
 };
+#[cfg(test)]
+pub use summary::event_frames;
 pub use summary::{
-    event_frames, full_presentation_changes, present_event, summarize_event, RETRY_REQUEST_KEY,
+    full_presentation_changes, present_event, summarize_event, RETRY_REQUEST_KEY,
 };
 pub use tap::{LiveTap, TapProjection};

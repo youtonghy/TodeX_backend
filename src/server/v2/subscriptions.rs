@@ -834,21 +834,23 @@ impl SubscriptionWorker {
                     replay_detail(self.summary),
                 )
                 .await?;
+            let mut encoded_frames = EncodedFrames::new(&replay.frames);
             let mut advanced = false;
             for mut event in replay
                 .events
                 .into_iter()
                 .take_while(|event| event.sequence <= backfill_end)
             {
-                crate::conversation::present_event(&mut event, self.summary);
-                let message = conversation_event_message("replay", &event, &replay.frames)?;
-                let carried = message.frame_bytes;
+                let prepared = encoded_frames.prepare(&event)?;
+                let carried = prepared.frame_bytes();
                 if carried > 0
                     && frame_bytes > 0
                     && frame_bytes + carried > MAX_WS_BACKFILL_FRAME_BYTES
                 {
                     break 'pages;
                 }
+                crate::conversation::present_event(&mut event, self.summary);
+                let message = encoded_frames.encode_prepared("replay", &event, prepared)?;
                 frame_bytes += carried;
                 replay_cursor = event.sequence;
                 advanced = true;
@@ -897,6 +899,7 @@ impl SubscriptionWorker {
                                         ReplayDetail::Full,
                                     )
                                     .await?;
+                                let mut encoded_frames = EncodedFrames::new(&replay.frames);
                                 let previous = delivered_through;
                                 for mut missing in replay
                                     .events
@@ -910,11 +913,8 @@ impl SubscriptionWorker {
                                         ));
                                     }
                                     crate::conversation::present_event(&mut missing, false);
-                                    let message = conversation_event_message(
-                                        "replay",
-                                        &missing,
-                                        &replay.frames,
-                                    )?;
+                                    let message =
+                                        encoded_frames.encode_message("replay", &missing)?;
                                     outgoing
                                         .send(Outbound::Text(message.text))
                                         .await
@@ -1009,6 +1009,7 @@ impl SubscriptionWorker {
                         ReplayDetail::Full,
                     )
                     .await?;
+                let mut encoded_frames = EncodedFrames::new(&replay.frames);
                 let mut advanced = false;
                 for mut event in replay.events.into_iter().take_while(|event| {
                     event.sequence <= recovery_high_water
@@ -1016,8 +1017,7 @@ impl SubscriptionWorker {
                     through = event.sequence;
                     advanced = true;
                     crate::conversation::present_event(&mut event, false);
-                    let message =
-                        conversation_event_message("replay", &event, &replay.frames)?;
+                    let message = encoded_frames.encode_message("replay", &event)?;
                     outgoing
                         .send(Outbound::Text(message.text))
                         .await

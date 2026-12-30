@@ -8399,6 +8399,114 @@ fn live_event_text_is_encoded_once_and_keeps_only_the_full_ciphertext() {
 }
 
 #[test]
+fn encoded_frames_matches_event_frames_and_caches_per_page() {
+    let mut frames = serde_json::Map::new();
+    frames.insert(
+        "frame-z".to_owned(),
+        json!({ "kid": "k1", "stream": 4, "counter": 1, "c": "c1", "ct": "Z".repeat(64) }),
+    );
+    frames.insert(
+        "frame-a".to_owned(),
+        json!({ "kid": "k1", "stream": 3, "counter": 1, "c": "c1", "ct": "A".repeat(48) }),
+    );
+    frames.insert(
+        "frame-unused".to_owned(),
+        json!({ "kid": "k1", "stream": 4, "counter": 9, "c": "c1", "ct": "U".repeat(32) }),
+    );
+
+    let events = [
+        // Single frame reference (`s` only).
+        ConversationEvent::new(
+            "c1",
+            1,
+            "message.created",
+            json!({ "$enc": { "fr": { "s": "frame-a" } } }),
+        ),
+        // Two frames referenced in reverse lexicographic order (`s` > `f`) to verify key ordering.
+        ConversationEvent::new(
+            "c1",
+            2,
+            "message.created",
+            json!({ "$enc": { "fr": { "s": "frame-z", "f": "frame-a" } } }),
+        ),
+        // Same frame referenced by both `s` and `f` (must deduplicate).
+        ConversationEvent::new(
+            "c1",
+            3,
+            "message.created",
+            json!({ "$enc": { "fr": { "s": "frame-a", "f": "frame-a" } } }),
+        ),
+        // Missing frame ID and no `$enc.fr`.
+        ConversationEvent::new(
+            "c1",
+            4,
+            "message.created",
+            json!({ "$enc": { "fr": { "s": "missing" } } }),
+        ),
+        ConversationEvent::new("c1", 5, "fixture", json!({ "text": "plain" })),
+    ];
+
+    let mut encoded = EncodedFrames::new(&frames);
+    for event in &events {
+        let prepared = encoded.prepare(event).unwrap();
+        let expected_map = crate::conversation::event_frames(event, &frames);
+        let expected_raw = if expected_map.is_empty() {
+            None
+        } else {
+            Some(serde_json::value::to_raw_value(&expected_map).unwrap())
+        };
+        let expected_bytes = expected_raw.as_ref().map_or(0, |raw| raw.get().len());
+        // Pre-encode budget size must match exact serialized `"frames"` object bytes.
+        assert_eq!(prepared.frame_bytes(), expected_bytes);
+
+        let actual = encoded.encode_prepared("replay", event, prepared).unwrap();
+        let expected_text = serde_json::to_string(&ConversationEventMessage {
+            message_type: "conversation.event",
+            delivery: "replay",
+            payload: event,
+            frames: expected_raw.as_deref(),
+        })
+        .unwrap();
+        assert_eq!(actual.text.as_ref(), expected_text);
+        assert_eq!(actual.frame_bytes, expected_bytes);
+    }
+
+    // Only the two referenced frames were serialized; `frame-unused` was never touched.
+    assert_eq!(encoded.cached_count(), 2);
+
+    // Pre-encode budget stop: checking `prepared.frame_bytes()` lets backfill
+    // break before calling `encode_prepared`, keeping the first-event guarantee.
+    let mut big_frames = serde_json::Map::new();
+    big_frames.insert(
+        "big-frame".to_owned(),
+        json!({ "ct": "B".repeat(MAX_WS_BACKFILL_FRAME_BYTES / 2 + 1024) }),
+    );
+    let mut encoded_big = EncodedFrames::new(&big_frames);
+    let e1 = ConversationEvent::new(
+        "c1",
+        10,
+        "message.created",
+        json!({ "$enc": { "fr": { "f": "big-frame" } } }),
+    );
+    let e2 = ConversationEvent::new(
+        "c1",
+        11,
+        "message.created",
+        json!({ "$enc": { "fr": { "f": "big-frame" } } }),
+    );
+    let mut frame_bytes = 0usize;
+    let p1 = encoded_big.prepare(&e1).unwrap();
+    let c1 = p1.frame_bytes();
+    assert!(!(c1 > 0 && frame_bytes > 0 && frame_bytes + c1 > MAX_WS_BACKFILL_FRAME_BYTES));
+    frame_bytes += c1;
+    let _ = encoded_big.encode_prepared("replay", &e1, p1).unwrap();
+    let p2 = encoded_big.prepare(&e2).unwrap();
+    let c2 = p2.frame_bytes();
+    assert!(c2 > 0 && frame_bytes > 0 && frame_bytes + c2 > MAX_WS_BACKFILL_FRAME_BYTES);
+    assert_eq!(encoded_big.cached_count(), 1);
+}
+
+#[test]
 fn conversation_event_message_counts_the_frames_it_carries() {
     let event = ConversationEvent::new(
         "conversation-1",
