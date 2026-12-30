@@ -128,13 +128,12 @@ impl EventPump {
     }
 
     /// Whether the key behind this stream may still read it.
-    pub(crate) fn key_active(&self) -> bool {
+    pub(crate) async fn key_active(&self) -> bool {
         self.state
             .api_keys
-            .get(&self.key.record.id)
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.is_active(crate::api_keys::unix_ms()))
+            .is_active_async(&self.key.record.id)
+            .await
+            .unwrap_or(false)
     }
 }
 

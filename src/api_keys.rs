@@ -311,8 +311,17 @@ impl ApiKeyStore {
     pub(crate) fn get(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
         let mut inner = self.lock()?;
         inner.reload_if_changed()?;
-        inner.flush_if_due();
         Ok(inner.keys.get(id).cloned())
+    }
+
+    /// Whether `id` names an active (not revoked, not expired) key, reloading
+    /// external edits without flushing `lastUsedAt` or taking the file write
+    /// lock.
+    pub(crate) fn is_active(&self, id: &str) -> Result<bool> {
+        let mut inner = self.lock()?;
+        inner.reload_if_changed()?;
+        let now = unix_ms();
+        Ok(inner.keys.get(id).is_some_and(|record| record.is_active(now)))
     }
 
     pub(crate) fn update(&self, id: &str, update: ApiKeyUpdate) -> Result<ApiKeyRecord> {
@@ -388,6 +397,54 @@ impl ApiKeyStore {
             record,
             seed: history_crypto::api_key_recipient_seed(secret.as_slice()),
         })
+    }
+
+    async fn run_blocking<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || op(store))
+            .await
+            .map_err(|error| AppError::Anyhow(error.into()))?
+    }
+
+    pub(crate) async fn is_active_async(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        self.run_blocking(move |store| store.is_active(&id)).await
+    }
+
+    pub(crate) async fn get_async(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
+        let id = id.to_owned();
+        self.run_blocking(move |store| store.get(&id)).await
+    }
+
+    pub(crate) async fn authenticate_async(&self, token: &str) -> Result<AuthenticatedKey> {
+        let token = Zeroizing::new(token.to_owned());
+        self.run_blocking(move |store| store.authenticate(&token))
+            .await
+    }
+
+    pub(crate) async fn list_async(&self) -> Result<Vec<ApiKeyRecord>> {
+        self.run_blocking(|store| store.list()).await
+    }
+
+    pub(crate) async fn create_async(
+        &self,
+        new: NewApiKey,
+    ) -> Result<(ApiKeyRecord, Zeroizing<String>)> {
+        self.run_blocking(move |store| store.create(new)).await
+    }
+
+    pub(crate) async fn update_async(&self, id: &str, update: ApiKeyUpdate) -> Result<ApiKeyRecord> {
+        let id = id.to_owned();
+        self.run_blocking(move |store| store.update(&id, update))
+            .await
+    }
+
+    pub(crate) async fn revoke_async(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        self.run_blocking(move |store| store.revoke(&id)).await
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
@@ -784,6 +841,61 @@ pub(crate) mod tests {
         assert!(scopes.allows_workspace(&root.join("a").join("b")));
         assert!(!scopes.allows_workspace(&root.join("ab")));
         assert!(ApiKeyScopes::default().allows_workspace(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn is_active_async_detects_external_revocation_without_taking_flush_lock() {
+        let (root, store) = fixture();
+        let (record, text) = store.create_async(named("SSE")).await.unwrap();
+        let authed = store.authenticate_async(&text).await.unwrap();
+        assert_eq!(authed.record.id, record.id);
+
+        // Force a lastUsedAt flush to be due, then hold the cross-process file lock
+        // so any attempt to flush would block for STATE_LOCK_TIMEOUT (2s).
+        {
+            let mut inner = store.inner.lock().unwrap();
+            assert!(inner.dirty);
+            inner.last_flush = Instant::now().checked_sub(USE_FLUSH_INTERVAL).unwrap();
+        }
+        let path = root.join(FILE_NAME);
+        let held_lock =
+            secure_fs::lock_exclusive(&secure_fs::lock_path(&path), std::time::Duration::from_secs(1))
+                .unwrap();
+
+        let started = Instant::now();
+        assert!(store.is_active_async(&record.id).await.unwrap());
+        assert!(store.get_async(&record.id).await.unwrap().is_some());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "is_active_async and get_async must not wait on the flush file lock"
+        );
+        assert!(
+            store.inner.lock().unwrap().dirty,
+            "read-only checks must not flush pending lastUsedAt"
+        );
+        drop(held_lock);
+
+        // External revocation through another handle is detected immediately.
+        let external = ApiKeyStore::load(&root).unwrap();
+        assert!(external.revoke_async(&record.id).await.unwrap());
+        assert!(!store.is_active_async(&record.id).await.unwrap());
+
+        // Async management helpers round-trip cleanly.
+        let (second, _) = store.create_async(named("Second")).await.unwrap();
+        let updated = store
+            .update_async(
+                &second.id,
+                ApiKeyUpdate {
+                    name: Some("Renamed".to_owned()),
+                    ..ApiKeyUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(store.list_async().await.unwrap().len(), 2);
+
         let _ = fs::remove_dir_all(&root);
     }
 

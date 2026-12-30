@@ -63,7 +63,7 @@ pub(super) fn sse(
                     }
                 }
                 _ = recheck.tick() => {
-                    if !pump.key_active() {
+                    if !pump.key_active().await {
                         let _ = sender.send(Ok(sse_error(&AppError::Unauthenticated))).await;
                         return;
                     }

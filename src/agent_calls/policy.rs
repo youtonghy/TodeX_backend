@@ -78,7 +78,7 @@ impl PermissionPolicy for ApiKeyPermissionPolicy {
         let id = manifest
             .owner_id
             .strip_prefix(crate::api_keys::OWNER_PREFIX)?;
-        let record = self.keys.get(id).ok().flatten()?;
+        let record = self.keys.get_async(id).await.ok().flatten()?;
         let decision = standing_decision(record.approval, options, device_bound)?;
         Some((decision, format!("apikey-policy:{id}")))
     }

@@ -131,7 +131,7 @@ async fn present_manifest(
 /// conversation's workspace or agent fell outside its scopes (narrowed by
 /// `PATCH /v2/api-keys/{id}` or by another process).
 pub(crate) async fn cancel_unauthorized_key_turns(state: &AppState) {
-    let Ok(keys) = state.api_keys.list() else {
+    let Ok(keys) = state.api_keys.list_async().await else {
         return;
     };
     if keys.is_empty() {

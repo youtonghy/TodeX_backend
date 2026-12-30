@@ -30,7 +30,8 @@ async fn list_keys(
     require_auth(&state, &headers)?;
     let keys = state
         .api_keys
-        .list()?
+        .list_async()
+        .await?
         .iter()
         .map(|key| key.summary())
         .collect::<Vec<_>>();
@@ -55,12 +56,15 @@ async fn create_key(
     Json(request): Json<CreateKeyRequest>,
 ) -> Result<Response, AppError> {
     require_auth(&state, &headers)?;
-    let (record, key) = state.api_keys.create(NewApiKey {
-        name: request.name,
-        scopes: request.scopes,
-        approval: request.approval,
-        expires_at: request.expires_at,
-    })?;
+    let (record, key) = state
+        .api_keys
+        .create_async(NewApiKey {
+            name: request.name,
+            scopes: request.scopes,
+            approval: request.approval,
+            expires_at: request.expires_at,
+        })
+        .await?;
     let mut body = record.summary();
     body["key"] = json!(key.as_str());
     Ok((StatusCode::CREATED, Json(body)).into_response())
@@ -73,7 +77,7 @@ async fn update_key(
     Json(update): Json<ApiKeyUpdate>,
 ) -> Result<Json<Value>, AppError> {
     require_auth(&state, &headers)?;
-    let record = state.api_keys.update(&id, update)?;
+    let record = state.api_keys.update_async(&id, update).await?;
     // Narrowed scopes end the turns now outside them.
     super::api::cancel_unauthorized_key_turns(&state).await;
     Ok(Json(record.summary()))
@@ -85,10 +89,10 @@ async fn revoke_key(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, AppError> {
     require_auth(&state, &headers)?;
-    if state.api_keys.get(&id)?.is_none() {
+    if state.api_keys.get_async(&id).await?.is_none() {
         return Err(AppError::NotFound("api key".to_owned()));
     }
-    let revoked = state.api_keys.revoke(&id)?;
+    let revoked = state.api_keys.revoke_async(&id).await?;
     super::api::cancel_unauthorized_key_turns(&state).await;
     Ok(Json(json!({ "id": id, "revoked": revoked })))
 }

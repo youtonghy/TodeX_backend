@@ -115,9 +115,10 @@ pub(super) async fn require_api_key(
             crate::listen_addrs::client_address(peer, forwarded)
         });
     state.api_auth_failures.check(address)?;
-    let authenticated = presented_key(request.headers())
-        .ok_or(AppError::Unauthenticated)
-        .and_then(|token| state.api_keys.authenticate(token));
+    let authenticated = match presented_key(request.headers()) {
+        Some(token) => state.api_keys.authenticate_async(token).await,
+        None => Err(AppError::Unauthenticated),
+    };
     let key = match authenticated {
         Ok(key) => key,
         Err(error) => {
