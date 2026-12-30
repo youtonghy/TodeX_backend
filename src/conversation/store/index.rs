@@ -164,8 +164,7 @@ impl ConversationStore {
         conversation_id: &str,
         read: impl FnOnce(&JournalDigest) -> R,
     ) -> Result<R, AppError> {
-        let _guard = self.lock(conversation_id).await;
-        self.flush_pending_delta_logged(conversation_id).await;
+        let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
         self.ensure_digest_locked(conversation_id, read).await
     }
 
@@ -205,7 +204,7 @@ impl ConversationStore {
         self.digests.remove(conversation_id);
         // One pass normally suffices; a second follows a salvage rewrite.
         for _ in 0..3 {
-            let (directory, index, mut sealed_digests) =
+            let (directory, mut index, mut sealed_digests) =
                 self.replay_journal_inner(conversation_id, true).await?;
             let start_files = index.files.clone();
             let ranges: Vec<(Option<u64>, u64, u64)> = index
@@ -252,24 +251,42 @@ impl ConversationStore {
                 let end = (first - 1 + count) as usize;
                 while from < end {
                     let page = self
-                        .read_indexed_page(
+                        .read_indexed_page_with_index(
                             conversation_id,
                             &directory,
+                            &mut index,
                             PageAnchor::Start,
                             ReplayDetail::Full,
                             |_| (from, from.saturating_add(MAX_REPLAY_LIMIT).min(end)),
                         )
                         .await?;
+                    #[cfg(test)]
+                    if self.evict_index_each_digest_page.load(Ordering::SeqCst) {
+                        self.evict_index_cache_for_tests();
+                    }
                     let (to, events) = (page.to, page.events);
                     if self.files_locked(conversation_id, &directory).await? != start_files {
                         complete = false;
                         break 'parts;
                     }
+                    if events.is_empty() || to <= from {
+                        if !index.fully_validated {
+                            tracing::warn!(
+                                conversation_id,
+                                from,
+                                end,
+                                "digest page ended prematurely; re-validating journal"
+                            );
+                            self.validate_journal_locked(conversation_id).await?;
+                            complete = false;
+                            break 'parts;
+                        }
+                        return Err(AppError::InvalidRequest(format!(
+                            "conversation {conversation_id} journal digest read ended early at offset {from} of {end}"
+                        )));
+                    }
                     for event in &events {
                         digest.apply(event);
-                    }
-                    if events.is_empty() {
-                        break;
                     }
                     from = to;
                 }

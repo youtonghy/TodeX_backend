@@ -337,8 +337,7 @@ impl ConversationStore {
         conversation_id: &str,
     ) -> Result<Vec<ConversationEvent>, AppError> {
         {
-            let _guard = self.lock(conversation_id).await;
-            self.flush_pending_delta_logged(conversation_id).await;
+            let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
             if self.is_ephemeral(conversation_id) {
                 return self.ephemeral_events(conversation_id);
             }
@@ -399,29 +398,27 @@ impl ConversationStore {
         limit: usize,
         detail: ReplayDetail,
     ) -> Result<UserMessagePage, AppError> {
-        let _guard = self.lock(conversation_id).await;
-        self.flush_pending_delta_logged(conversation_id).await;
-        let known = self
-            .ensure_digest_locked(conversation_id, |digest| {
-                digest
-                    .user_messages()
-                    .map(|sequences| Arc::new(sequences.to_vec()))
-            })
-            .await?;
-        let sequences = match known {
-            Some(sequences) => sequences,
-            None => self.scan_user_messages_locked(conversation_id).await?,
-        };
-        let end =
-            sequences.partition_point(|sequence| *sequence <= before_sequence.unwrap_or(u64::MAX));
-        let floor = sequences
-            .partition_point(|sequence| *sequence <= after_sequence)
-            .min(end);
-        let start = end
-            .saturating_sub(limit.clamp(1, MAX_USER_MESSAGE_PAGE))
-            .max(floor);
+        let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
+        let limit = limit.clamp(1, MAX_USER_MESSAGE_PAGE);
         let ephemeral = self.is_ephemeral(conversation_id);
-        let (events, frames, first_read) = if ephemeral {
+        let (sequences, events, frames, first_read, floor) = if ephemeral {
+            let known = self
+                .ensure_digest_locked(conversation_id, |digest| {
+                    digest
+                        .user_messages()
+                        .map(|sequences| Arc::new(sequences.to_vec()))
+                })
+                .await?;
+            let sequences = match known {
+                Some(sequences) => sequences,
+                None => self.scan_user_messages_locked(conversation_id).await?,
+            };
+            let end = sequences
+                .partition_point(|sequence| *sequence <= before_sequence.unwrap_or(u64::MAX));
+            let floor = sequences
+                .partition_point(|sequence| *sequence <= after_sequence)
+                .min(end);
+            let start = end.saturating_sub(limit).max(floor);
             let mut budget = PageBudget::new(MAX_REPLAY_PAGE_BYTES);
             let mut events = Vec::new();
             let mut first_read = end;
@@ -445,19 +442,52 @@ impl ConversationStore {
                 first_read = index;
             }
             events.reverse();
-            (events, serde_json::Map::new(), first_read)
+            (sequences, events, serde_json::Map::new(), first_read, floor)
         } else {
-            let (directory, index) = self.replay_journal_with_index(conversation_id).await?;
-            let (events, frames, rel_first_read) = self
-                .read_user_messages_batch(
-                    conversation_id,
-                    &directory,
-                    index,
-                    &sequences[start..end],
-                    detail,
-                )
-                .await?;
-            (events, frames, start + rel_first_read)
+            let mut sealed_attempts: HashMap<u64, u8> = HashMap::new();
+            let mut plain_attempts: u8 = 0;
+            loop {
+                let known = self
+                    .ensure_digest_locked(conversation_id, |digest| {
+                        digest
+                            .user_messages()
+                            .map(|sequences| Arc::new(sequences.to_vec()))
+                    })
+                    .await?;
+                let sequences = match known {
+                    Some(sequences) => sequences,
+                    None => self.scan_user_messages_locked(conversation_id).await?,
+                };
+                let end = sequences
+                    .partition_point(|sequence| *sequence <= before_sequence.unwrap_or(u64::MAX));
+                let floor = sequences
+                    .partition_point(|sequence| *sequence <= after_sequence)
+                    .min(end);
+                let start = end.saturating_sub(limit).max(floor);
+                if start == end {
+                    break (sequences, Vec::new(), serde_json::Map::new(), end, floor);
+                }
+                let (directory, index) = self.replay_journal_with_index(conversation_id).await?;
+                let (events, frames, rel_first_read, healed) = self
+                    .read_user_messages_batch(
+                        conversation_id,
+                        &directory,
+                        index,
+                        &sequences[start..end],
+                        detail,
+                        &mut sealed_attempts,
+                        &mut plain_attempts,
+                    )
+                    .await?;
+                if healed {
+                    // Salvage or full plain validation rewrote journal files
+                    // and invalidated the digest; rebuild `sequences` and
+                    // recompute `start`/`end`/`floor` so the returned page
+                    // reflects only surviving user messages.
+                    continue;
+                }
+                break (sequences, events, frames, start + rel_first_read, floor);
+            }
         };
         let has_more = first_read > floor;
         Ok(UserMessagePage {
@@ -483,6 +513,9 @@ impl ConversationStore {
     /// each distinct corrupt segment up to 3 salvage attempts (plus up to 3
     /// plain validations) so a page spanning multiple corrupt segments heals
     /// all of them while terminating cleanly on persistent corruption.
+    /// The trailing `bool` reports whether any salvage or plain re-validation
+    /// occurred so the caller refreshes its digest and `sequences`.
+    #[allow(clippy::too_many_arguments)]
     async fn read_user_messages_batch(
         &self,
         conversation_id: &str,
@@ -490,19 +523,21 @@ impl ConversationStore {
         mut index: Arc<JournalIndex>,
         target_sequences: &[u64],
         detail: ReplayDetail,
+        sealed_attempts: &mut HashMap<u64, u8>,
+        plain_attempts: &mut u8,
     ) -> Result<
         (
             Vec<ConversationEvent>,
             serde_json::Map<String, Value>,
             usize,
+            bool,
         ),
         AppError,
     > {
         if target_sequences.is_empty() {
-            return Ok((Vec::new(), serde_json::Map::new(), 0));
+            return Ok((Vec::new(), serde_json::Map::new(), 0, false));
         }
-        let mut sealed_attempts: HashMap<u64, u8> = HashMap::new();
-        let mut plain_attempts: u8 = 0;
+        let mut healed = false;
         loop {
             let error = match self
                 .read_user_messages_attempt(
@@ -514,7 +549,9 @@ impl ConversationStore {
                 )
                 .await
             {
-                Ok(result) => return Ok(result),
+                Ok((events, frames, first_read)) => {
+                    return Ok((events, frames, first_read, healed));
+                }
                 Err(error) => error,
             };
             match error {
@@ -530,20 +567,22 @@ impl ConversationStore {
                         );
                         self.salvage_segment_locked(conversation_id, directory, number)
                             .await?;
+                        healed = true;
                         (_, index) = self.replay_journal_with_index(conversation_id).await?;
                     } else {
                         return Err(error);
                     }
                 }
                 PageError::Plain(error) => {
-                    plain_attempts += 1;
-                    if plain_attempts <= 3 && !index.fully_validated {
+                    *plain_attempts += 1;
+                    if *plain_attempts <= 3 && !index.fully_validated {
                         tracing::warn!(
                             conversation_id,
                             error = %error,
                             "unreadable record behind the fast journal index; running full validation"
                         );
                         index = self.validate_journal_locked(conversation_id).await?;
+                        healed = true;
                     } else {
                         return Err(error);
                     }
@@ -738,7 +777,7 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
     ) -> Result<Arc<Vec<u64>>, AppError> {
-        let directory = self.replay_journal(conversation_id).await?;
+        let (directory, mut index) = self.replay_journal_with_index(conversation_id).await?;
         let files = self.files_locked(conversation_id, &directory).await?;
         if let Some(sequences) = self
             .user_message_scans
@@ -753,9 +792,10 @@ impl ConversationStore {
         let mut from = 0usize;
         loop {
             let page = self
-                .read_indexed_page(
+                .read_indexed_page_with_index(
                     conversation_id,
                     &directory,
+                    &mut index,
                     PageAnchor::Start,
                     ReplayDetail::Summary,
                     |total| {
@@ -818,18 +858,20 @@ impl ConversationStore {
         limit: usize,
         detail: ReplayDetail,
     ) -> Result<ConversationReplay, AppError> {
-        let _guard = self.lock(conversation_id).await;
-        // Readers see every fragment emitted so far.
-        self.flush_pending_delta_logged(conversation_id).await;
+        // Readers see every fragment emitted so far; flush inside a detached
+        // task owning the conversation lock so aborting a WS replay never
+        // drops a pending delta or releases the lock mid-I/O.
+        let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
         if self.is_ephemeral(conversation_id) {
             return self.ephemeral_replay(conversation_id, after_sequence, limit);
         }
         let limit = limit.clamp(1, MAX_REPLAY_LIMIT);
-        let directory = self.replay_journal(conversation_id).await?;
+        let (directory, mut index) = self.replay_journal_with_index(conversation_id).await?;
         let page = self
-            .read_indexed_page(
+            .read_indexed_page_with_index(
                 conversation_id,
                 &directory,
+                &mut index,
                 PageAnchor::Start,
                 detail,
                 |total| {
@@ -879,18 +921,20 @@ impl ConversationStore {
         limit: usize,
         detail: ReplayDetail,
     ) -> Result<ConversationReplay, AppError> {
-        let _guard = self.lock(conversation_id).await;
-        // Readers see every fragment emitted so far.
-        self.flush_pending_delta_logged(conversation_id).await;
+        // Readers see every fragment emitted so far; flush inside a detached
+        // task owning the conversation lock so aborting a WS replay never
+        // drops a pending delta or releases the lock mid-I/O.
+        let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
         if self.is_ephemeral(conversation_id) {
             return self.ephemeral_replay_before(conversation_id, before_sequence, limit);
         }
         let limit = limit.clamp(1, MAX_REPLAY_LIMIT);
-        let directory = self.replay_journal(conversation_id).await?;
+        let (directory, mut index) = self.replay_journal_with_index(conversation_id).await?;
         let page = self
-            .read_indexed_page(
+            .read_indexed_page_with_index(
                 conversation_id,
                 &directory,
+                &mut index,
                 PageAnchor::End,
                 detail,
                 |total| {
@@ -915,15 +959,18 @@ impl ConversationStore {
         })
     }
 
-    /// Read the page `window(total)` selects from the current index, cut to
-    /// [`MAX_REPLAY_PAGE_BYTES`] from its `anchor` end. A record that does
-    /// not parse or validate is repaired where it lives: a plaintext file
-    /// through the full validating scan (when the index was built fast), a
-    /// sealed segment by segment salvage; the page is then read again.
-    pub(super) async fn read_indexed_page(
+    /// Read the page `window(total)` selects from the held `index`, cut to
+    /// [`MAX_REPLAY_PAGE_BYTES`] from its `anchor` end. Always reads from the
+    /// held `Arc<JournalIndex>` without querying the global 64-entry LRU cache.
+    /// A record that does not parse or validate is repaired where it lives: a
+    /// plaintext file through the full validating scan (when the index was
+    /// built fast), a sealed segment by segment salvage; `*index` is refreshed
+    /// and the page is read again.
+    pub(super) async fn read_indexed_page_with_index(
         &self,
         conversation_id: &str,
         directory: &Path,
+        index: &mut Arc<JournalIndex>,
         anchor: PageAnchor,
         detail: ReplayDetail,
         window: impl Fn(usize) -> (usize, usize),
@@ -931,12 +978,13 @@ impl ConversationStore {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let total = self.journal_len(conversation_id);
+            let total = index.total();
             let (from, to) = window(total);
             let error = match self
-                .read_window(
+                .read_window_with_index(
                     conversation_id,
                     directory,
+                    index,
                     from.min(to),
                     to.min(total),
                     anchor,
@@ -955,33 +1003,26 @@ impl ConversationStore {
                     tracing::warn!(conversation_id, number, error = %error, "unreadable sealed journal segment; salvaging it");
                     self.salvage_segment_locked(conversation_id, directory, number)
                         .await?;
-                    self.replay_journal(conversation_id).await?;
+                    (_, *index) = self.replay_journal_with_index(conversation_id).await?;
                 }
-                PageError::Plain(error)
-                    if attempt < 3
-                        && !self
-                            .index_get(conversation_id, |index| index.fully_validated)
-                            .unwrap_or(true) =>
-                {
+                PageError::Plain(error) if attempt < 3 && !index.fully_validated => {
                     tracing::warn!(conversation_id, error = %error, "unreadable record behind the fast journal index; running full validation");
-                    self.validate_journal_locked(conversation_id).await?;
+                    *index = self.validate_journal_locked(conversation_id).await?;
                 }
                 PageError::Plain(error) | PageError::Sealed(_, error) => return Err(error),
             }
         }
     }
 
-    pub(super) fn journal_len(&self, conversation_id: &str) -> usize {
-        self.index_get(conversation_id, JournalIndex::total)
-            .unwrap_or_default()
-    }
-
     /// Records `from..to` (0-based positions) under the page byte budget,
-    /// kept from the `anchor` end, with the sealed frames they refer to.
-    pub(super) async fn read_window(
+    /// kept from the `anchor` end, with the sealed frames they refer to, using
+    /// the caller's held `index` directly without hitting the global LRU cache.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read_window_with_index(
         &self,
         conversation_id: &str,
         directory: &Path,
+        index: &JournalIndex,
         from: usize,
         to: usize,
         anchor: PageAnchor,
@@ -997,9 +1038,7 @@ impl ConversationStore {
         if from >= to {
             return Ok(page);
         }
-        let mut slices = self
-            .index_get(conversation_id, |index| index.slices(from, to))
-            .unwrap_or_default();
+        let mut slices = index.slices(from, to);
         let backward = matches!(anchor, PageAnchor::End);
         if backward {
             slices.reverse();
