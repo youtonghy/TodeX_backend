@@ -102,6 +102,8 @@ pub(in crate::server) struct VersionPaths {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReplaceWorkspacesRequest {
     pub(super) workspaces: Vec<WorkspaceRecord>,
+    #[serde(default)]
+    pub(super) workspace_tree: Option<crate::workspace_store::WorkspaceTreeSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +116,10 @@ pub(super) struct WorkspacesResponse {
     /// Workspaces deleted on this backend; always present (possibly empty) so
     /// clients can tell a backend that reports deletions from an older one.
     pub(super) deleted: Vec<DeletedWorkspace>,
+    /// Persisted sidebar BigWorkspace tree for the current tenant; always
+    /// present (possibly `null`) so clients can distinguish a backend that
+    /// supports tree sync from an older one.
+    pub(super) workspace_tree: Option<crate::workspace_store::WorkspaceTreeSnapshot>,
 }
 
 /// A deleted workspace as clients see it.

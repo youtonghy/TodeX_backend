@@ -1152,6 +1152,8 @@ DELETE /v2/workspaces/{workspaceId}
 
 删除会留下墓碑（`id`、`path`、`deletedAt`；`deletedAt` 不早于被删记录的 `updatedAt`，每个 daemon 最多保留 512 条，最早的先丢弃），保存在 `workspaces.json` 中：之后 `PUT` 提交的同一工作区（按稳定 ID）若 `updatedAt` 不晚于 `deletedAt` 会被静默跳过（不进入 `rejected`），使仍持有旧副本的客户端无法把它推回来；`updatedAt` 更晚的提交（工作区被重新添加）照常写入并清除该墓碑。`GET` 与 `PUT` 响应始终带 `deleted: [{ "id", "path", "deletedAt" }]`（当前 owner 的墓碑，可能为空）；客户端应据此删除本地仍保留的同一工作区，而不是在下次同步时再推送它。旧版 daemon 的响应没有该字段，客户端可据此判断后端是否支持删除同步。
 
+`GET` 与 `PUT` 响应同时始终带 `workspaceTree`（`{ "bigWorkspaces": [...], "updatedAt": 1700000001000 }` 或 `null`），用于按 owner 持久化与同步侧栏大工作区（`BigWorkspace`）和嵌套文件夹树，并参与 `ETag` / `If-None-Match` 计算。`PUT` 请求体可附带可选的 `workspaceTree` 字段：省略或为 `null` 时保留后端现有树（兼容旧客户端）；提交时按 `updatedAt` 最后写入胜出合并（已存树 `updatedAt` 更大则保留已存树，相等或更新则替换）。后端校验 `bigWorkspaces` 非空且不超过 64 个、总节点不超过 2048、最大深度 16、ID 长度不超过 128 且唯一、节点 `kind` 为 `workspace`/`folder`（`workspace` 必须带 `workspaceId`）、名称去除控制字符并截断到 64 字符、颜色为 `#rrggbb`；不合法或超限返回 `400 INVALID_REQUEST`。旧版 daemon 的响应没有 `workspaceTree` 字段，客户端据此降级为仅本地存储。
+
 早期版本按 owner 与路径记录工作区信任（`GET`/`PUT /v2/workspaces/{workspaceId}/trust`，未信任时返回 403 `WORKSPACE_TRUST_REQUIRED`）。该机制已移除：这两个路由不再存在（返回 404），daemon 启动时删除遗留的 `$DATA_DIR/workspace-trust.json`。
 
 ## 任务看板同步

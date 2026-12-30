@@ -54,7 +54,12 @@ pub fn routes(state: &AppState) -> Router<AppState> {
 
 fn authenticated_routes() -> Router<AppState> {
     Router::new()
-        .route("/v2/workspaces", get(workspaces).put(replace_workspaces))
+        .route(
+            "/v2/workspaces",
+            get(workspaces)
+                .put(replace_workspaces)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/v2/workspaces/{workspace_id}", delete(delete_workspace))
         .route(
             "/v2/kanban/tasks",

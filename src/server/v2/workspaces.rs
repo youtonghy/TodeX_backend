@@ -22,6 +22,7 @@ pub(super) async fn workspaces(
 ) -> Result<axum::response::Response, AppError> {
     let auth = require_auth(&state, &headers)?;
     let snapshot = state.workspaces.snapshot_owned(&auth.tenant_id).await;
+    let workspace_tree = snapshot.workspace_trees.get(&auth.tenant_id).cloned();
     let (workspaces, rejected) =
         partition_available_workspaces(&state.config.workspace_roots, snapshot.workspaces).await?;
     json_with_etag(
@@ -31,6 +32,7 @@ pub(super) async fn workspaces(
             updated_at: snapshot.updated_at,
             rejected,
             deleted: deleted_workspaces(snapshot.deleted),
+            workspace_tree,
         },
     )
 }
@@ -82,7 +84,7 @@ pub(super) async fn replace_workspaces(
     let auth = require_auth(&state, &headers)?;
     let merged = state
         .workspaces
-        .merge_owned(&auth.tenant_id, request.workspaces)
+        .merge_owned_with_tree(&auth.tenant_id, request.workspaces, request.workspace_tree)
         .await?;
     if !merged.rejected.is_empty() {
         warn!(
@@ -95,6 +97,7 @@ pub(super) async fn replace_workspaces(
         );
     }
     let snapshot = merged.snapshot;
+    let workspace_tree = snapshot.workspace_trees.get(&auth.tenant_id).cloned();
     let deleted = deleted_workspaces(snapshot.deleted);
     let (workspaces, mut rejected) =
         partition_available_workspaces(&state.config.workspace_roots, snapshot.workspaces).await?;
@@ -113,6 +116,7 @@ pub(super) async fn replace_workspaces(
         updated_at: snapshot.updated_at,
         rejected,
         deleted,
+        workspace_tree,
     }))
 }
 

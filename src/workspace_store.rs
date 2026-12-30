@@ -18,6 +18,12 @@ use crate::{
 const WORKSPACES_FILE: &str = "workspaces.json";
 /// Deleted workspaces remembered per store; the oldest are forgotten first.
 const MAX_WORKSPACE_TOMBSTONES: usize = 512;
+/// Tree limits matching `@todex/protocol/workspaceTree`.
+const WORKSPACE_TREE_NAME_MAX: usize = 64;
+const WORKSPACE_TREE_ID_MAX: usize = 128;
+const WORKSPACE_TREE_MAX_BIG_WORKSPACES: usize = 64;
+const WORKSPACE_TREE_MAX_NODES: usize = 2048;
+const WORKSPACE_TREE_MAX_DEPTH: usize = 16;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +35,45 @@ pub struct WorkspaceSnapshot {
     /// skips it, and clients drop their local copy when they see it here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<WorkspaceTombstone>,
+    /// Per-tenant sidebar BigWorkspace trees. Kept separate from individual
+    /// workspace records so cross-backend groupings and offline references
+    /// survive when a backend is disconnected on another device.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub workspace_trees: HashMap<String, WorkspaceTreeSnapshot>,
+}
+
+/// Persisted sidebar BigWorkspace tree for one tenant.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTreeSnapshot {
+    pub big_workspaces: Vec<BigWorkspaceRecord>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BigWorkspaceRecord {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub items: Vec<WorkspaceTreeNodeRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTreeNodeRecord {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<WorkspaceTreeNodeRecord>>,
 }
 
 /// A deleted workspace: records of it not updated after `deleted_at` stay deleted.
@@ -134,6 +179,10 @@ impl WorkspaceStore {
     }
 
     fn filter_owned(snapshot: &WorkspaceSnapshot, owner_id: &str) -> WorkspaceSnapshot {
+        let mut workspace_trees = HashMap::new();
+        if let Some(tree) = snapshot.workspace_trees.get(owner_id) {
+            workspace_trees.insert(owner_id.to_owned(), tree.clone());
+        }
         WorkspaceSnapshot {
             workspaces: snapshot
                 .workspaces
@@ -148,12 +197,18 @@ impl WorkspaceStore {
                 .filter(|tombstone| tombstone.tenant_id == owner_id)
                 .cloned()
                 .collect(),
+            workspace_trees,
         }
     }
 
     pub async fn snapshot_owned(&self, owner_id: &str) -> WorkspaceSnapshot {
         let snapshot = self.snapshot.load();
         Self::filter_owned(&snapshot, owner_id)
+    }
+
+    #[allow(dead_code)]
+    pub async fn workspace_tree_owned(&self, owner_id: &str) -> Option<WorkspaceTreeSnapshot> {
+        self.snapshot.load().workspace_trees.get(owner_id).cloned()
     }
 
     pub async fn get_owned(
@@ -170,11 +225,22 @@ impl WorkspaceStore {
             .ok_or_else(|| AppError::NotFound(format!("workspace {workspace_id}")))
     }
 
+    #[allow(dead_code)]
     pub async fn merge_owned(
         &self,
         owner_id: &str,
         workspaces: Vec<WorkspaceRecord>,
     ) -> Result<WorkspaceMerge, AppError> {
+        self.merge_owned_with_tree(owner_id, workspaces, None).await
+    }
+
+    pub async fn merge_owned_with_tree(
+        &self,
+        owner_id: &str,
+        workspaces: Vec<WorkspaceRecord>,
+        incoming_tree: Option<WorkspaceTreeSnapshot>,
+    ) -> Result<WorkspaceMerge, AppError> {
+        let normalized_tree = incoming_tree.map(normalize_workspace_tree).transpose()?;
         // Every record is checked on disk: off the async workers.
         let roots = self.workspace_roots.clone();
         let owner = owner_id.to_owned();
@@ -185,6 +251,7 @@ impl WorkspaceStore {
         .map_err(|error| AppError::Anyhow(error.into()))?;
         let rejected = normalized.rejected;
         let incoming = normalized.workspaces;
+        let owner_key = owner_id.to_owned();
         let committed = self
             .snapshot
             .update(|current| {
@@ -226,11 +293,21 @@ impl WorkspaceStore {
                 }
                 let mut workspaces = by_id.into_values().collect::<Vec<_>>();
                 workspaces.sort_by_key(|workspace| std::cmp::Reverse(workspace.updated_at));
+                let mut workspace_trees = current.workspace_trees.clone();
+                if let Some(tree) = normalized_tree.clone() {
+                    let should_replace = workspace_trees
+                        .get(&owner_key)
+                        .is_none_or(|stored| stored.updated_at <= tree.updated_at);
+                    if should_replace {
+                        workspace_trees.insert(owner_key.clone(), tree);
+                    }
+                }
                 Ok(Some((
                     WorkspaceSnapshot {
                         workspaces,
                         updated_at: now_millis(),
                         deleted,
+                        workspace_trees,
                     },
                     (),
                 )))
@@ -310,7 +387,182 @@ async fn load_snapshot(
     snapshot
         .workspaces
         .sort_by_key(|workspace| std::cmp::Reverse(workspace.updated_at));
+    let mut valid_trees = HashMap::with_capacity(snapshot.workspace_trees.len());
+    for (owner_id, tree) in snapshot.workspace_trees {
+        match normalize_workspace_tree(tree) {
+            Ok(cleaned) => {
+                valid_trees.insert(owner_id, cleaned);
+            }
+            Err(error) => {
+                warn!(
+                    tenant_id = %owner_id,
+                    "stored workspace tree skipped: {error}"
+                );
+            }
+        }
+    }
+    snapshot.workspace_trees = valid_trees;
     Ok(snapshot)
+}
+
+fn normalize_tree_id(raw: &str) -> Option<String> {
+    let clean = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if clean.is_empty() || clean.chars().count() > WORKSPACE_TREE_ID_MAX {
+        return None;
+    }
+    Some(clean)
+}
+
+fn normalize_tree_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(WORKSPACE_TREE_NAME_MAX)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn normalize_tree_color(raw: Option<String>) -> Option<String> {
+    let value = raw?.trim().to_owned();
+    let bytes = value.as_bytes();
+    if bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn normalize_tree_node(
+    node: WorkspaceTreeNodeRecord,
+    depth: usize,
+    node_count: &mut usize,
+    seen_node_ids: &mut std::collections::HashSet<String>,
+) -> Result<WorkspaceTreeNodeRecord, AppError> {
+    if depth > WORKSPACE_TREE_MAX_DEPTH {
+        return Err(AppError::InvalidRequest(format!(
+            "workspaceTree nesting exceeds {WORKSPACE_TREE_MAX_DEPTH} levels"
+        )));
+    }
+    if *node_count >= WORKSPACE_TREE_MAX_NODES {
+        return Err(AppError::InvalidRequest(format!(
+            "workspaceTree exceeds {WORKSPACE_TREE_MAX_NODES} nodes"
+        )));
+    }
+    let id = normalize_tree_id(&node.id)
+        .ok_or_else(|| AppError::InvalidRequest("workspaceTree node id is invalid".to_owned()))?;
+    if !seen_node_ids.insert(id.clone()) {
+        return Err(AppError::InvalidRequest(format!(
+            "workspaceTree contains duplicate node id {id}"
+        )));
+    }
+    *node_count += 1;
+    let kind = node.kind.trim();
+    if kind != "workspace" && kind != "folder" {
+        return Err(AppError::InvalidRequest(format!(
+            "workspaceTree node kind must be workspace or folder, got {kind}"
+        )));
+    }
+    let workspace_id = match node.workspace_id {
+        Some(raw) if !raw.trim().is_empty() => Some(normalize_tree_id(&raw).ok_or_else(|| {
+            AppError::InvalidRequest("workspaceTree workspaceId is invalid".to_owned())
+        })?),
+        _ => None,
+    };
+    if kind == "workspace" && workspace_id.is_none() {
+        return Err(AppError::InvalidRequest(
+            "workspaceTree workspace node requires workspaceId".to_owned(),
+        ));
+    }
+    let name = normalize_tree_name(&node.name);
+    if kind == "folder" {
+        let raw_children = node.children.unwrap_or_default();
+        let mut children = Vec::with_capacity(raw_children.len());
+        for child in raw_children {
+            children.push(normalize_tree_node(
+                child,
+                depth + 1,
+                node_count,
+                seen_node_ids,
+            )?);
+        }
+        Ok(WorkspaceTreeNodeRecord {
+            id,
+            kind: "folder".to_owned(),
+            name,
+            workspace_id,
+            children: Some(children),
+        })
+    } else {
+        Ok(WorkspaceTreeNodeRecord {
+            id,
+            kind: "workspace".to_owned(),
+            name,
+            workspace_id,
+            children: None,
+        })
+    }
+}
+
+fn normalize_workspace_tree(
+    tree: WorkspaceTreeSnapshot,
+) -> Result<WorkspaceTreeSnapshot, AppError> {
+    if tree.big_workspaces.is_empty() {
+        return Err(AppError::InvalidRequest(
+            "workspaceTree must contain at least one bigWorkspace".to_owned(),
+        ));
+    }
+    if tree.big_workspaces.len() > WORKSPACE_TREE_MAX_BIG_WORKSPACES {
+        return Err(AppError::InvalidRequest(format!(
+            "workspaceTree exceeds {WORKSPACE_TREE_MAX_BIG_WORKSPACES} bigWorkspaces"
+        )));
+    }
+    let mut seen_big_ids = std::collections::HashSet::new();
+    let mut seen_node_ids = std::collections::HashSet::new();
+    let mut node_count = 0usize;
+    let mut big_workspaces = Vec::with_capacity(tree.big_workspaces.len());
+    for bw in tree.big_workspaces {
+        let id = normalize_tree_id(&bw.id).ok_or_else(|| {
+            AppError::InvalidRequest("workspaceTree bigWorkspace id is invalid".to_owned())
+        })?;
+        if !seen_big_ids.insert(id.clone()) {
+            return Err(AppError::InvalidRequest(format!(
+                "workspaceTree contains duplicate bigWorkspace id {id}"
+            )));
+        }
+        let name = normalize_tree_name(&bw.name);
+        let color = normalize_tree_color(bw.color);
+        let mut items = Vec::with_capacity(bw.items.len());
+        for node in bw.items {
+            items.push(normalize_tree_node(
+                node,
+                1,
+                &mut node_count,
+                &mut seen_node_ids,
+            )?);
+        }
+        big_workspaces.push(BigWorkspaceRecord {
+            id,
+            name: if name.is_empty() {
+                "Workspaces".to_owned()
+            } else {
+                name
+            },
+            color,
+            items,
+        });
+    }
+    Ok(WorkspaceTreeSnapshot {
+        big_workspaces,
+        updated_at: tree.updated_at,
+    })
 }
 
 fn normalize_workspaces(
@@ -902,6 +1154,105 @@ mod tests {
         assert_eq!(local.workspaces[0].name, "Renamed");
         assert_eq!(local.deleted.len(), 1);
         assert_eq!(reloaded.snapshot_owned("other").await.workspaces.len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn sample_tree(name: &str, updated_at: u64) -> WorkspaceTreeSnapshot {
+        WorkspaceTreeSnapshot {
+            big_workspaces: vec![BigWorkspaceRecord {
+                id: "bigws_default".to_owned(),
+                name: name.to_owned(),
+                color: Some("#336699".to_owned()),
+                items: vec![WorkspaceTreeNodeRecord {
+                    id: "wsf_1".to_owned(),
+                    kind: "folder".to_owned(),
+                    name: "Core\n".to_owned(),
+                    workspace_id: None,
+                    children: Some(vec![WorkspaceTreeNodeRecord {
+                        id: "wn_ws_a".to_owned(),
+                        kind: "workspace".to_owned(),
+                        name: "Desktop".to_owned(),
+                        workspace_id: Some("ws_a".to_owned()),
+                        children: None,
+                    }]),
+                }],
+            }],
+            updated_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_tree_persists_lww_isolates_tenants_and_survives_legacy_put() {
+        let root = make_temp_dir("todex-workspace-tree-store");
+        let workspace_root = root.join("workspaces");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let store = WorkspaceStore::new(root.clone(), vec![workspace_root.clone()])
+            .await
+            .unwrap();
+
+        store
+            .merge_owned_with_tree("local", vec![], Some(sample_tree("First", 200)))
+            .await
+            .unwrap();
+        // Legacy PUT omitting workspaceTree keeps the stored tree.
+        store
+            .merge_owned_with_tree("local", vec![], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .workspace_tree_owned("local")
+                .await
+                .unwrap()
+                .big_workspaces[0]
+                .name,
+            "First"
+        );
+        // Stale PUT does not overwrite a newer tree.
+        store
+            .merge_owned_with_tree("local", vec![], Some(sample_tree("Stale", 100)))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .workspace_tree_owned("local")
+                .await
+                .unwrap()
+                .big_workspaces[0]
+                .name,
+            "First"
+        );
+        // Other tenant does not see local's tree.
+        assert!(store.workspace_tree_owned("other").await.is_none());
+        // Newer PUT replaces and sanitizes control characters.
+        store
+            .merge_owned_with_tree("local", vec![], Some(sample_tree("Updated", 300)))
+            .await
+            .unwrap();
+        let reloaded = WorkspaceStore::new(root.clone(), vec![workspace_root])
+            .await
+            .unwrap();
+        let tree = reloaded.workspace_tree_owned("local").await.unwrap();
+        assert_eq!(tree.big_workspaces[0].name, "Updated");
+        assert_eq!(tree.big_workspaces[0].items[0].name, "Core");
+
+        // Invalid trees are rejected without touching stored state.
+        let bad = WorkspaceTreeSnapshot {
+            big_workspaces: vec![],
+            updated_at: 400,
+        };
+        assert!(reloaded
+            .merge_owned_with_tree("local", vec![], Some(bad))
+            .await
+            .is_err());
+        assert_eq!(
+            reloaded
+                .workspace_tree_owned("local")
+                .await
+                .unwrap()
+                .updated_at,
+            300
+        );
         let _ = fs::remove_dir_all(root);
     }
 
