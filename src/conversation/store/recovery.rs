@@ -923,29 +923,52 @@ impl ConversationStore {
             );
             return Ok((Some(event), true));
         }
+        const INITIAL_TAIL_WINDOW: u64 = 64 * 1024;
         let path = directory.join(&last.name);
-        let window = (MAX_RECORD_LINE_BYTES as u64).min(last.bytes);
+        let max_window = (MAX_RECORD_LINE_BYTES as u64).min(last.bytes);
+        let mut window = INITIAL_TAIL_WINDOW.min(max_window);
         let mut file = tokio::fs::File::open(&path).await?;
-        file.seek(std::io::SeekFrom::End(-(window as i64))).await?;
-        let mut raw = Vec::with_capacity(window as usize);
-        file.read_to_end(&mut raw).await?;
-        let terminated = raw.last().is_none_or(|byte| *byte == b'\n');
-        if window < last.bytes {
-            let Some(first_newline) = raw.iter().position(|byte| *byte == b'\n') else {
-                return Err(AppError::InvalidRequest(
-                    "conversation journal event exceeds the payload limit".to_owned(),
-                ));
+        let mut raw = Vec::new();
+        let (line_range, terminated) = loop {
+            file.seek(std::io::SeekFrom::End(-(window as i64))).await?;
+            raw.clear();
+            file.read_to_end(&mut raw).await?;
+            let terminated = raw.last().is_none_or(|byte| *byte == b'\n');
+            let search_start = if window < last.bytes {
+                match raw.iter().position(|byte| *byte == b'\n') {
+                    Some(first_newline) => first_newline + 1,
+                    None => {
+                        if window < max_window {
+                            window = window.saturating_mul(4).min(max_window);
+                            continue;
+                        }
+                        return Err(AppError::InvalidRequest(
+                            "conversation journal event exceeds the payload limit".to_owned(),
+                        ));
+                    }
+                }
+            } else {
+                0
             };
-            raw.drain(..=first_newline);
-        }
-        let line = raw
-            .split(|byte| *byte == b'\n')
-            .rev()
-            .find(|line| !trim_ascii(line).is_empty())
-            .map(trim_ascii);
-        let Some(line) = line else {
+            let line_range = raw[search_start..]
+                .split(|byte| *byte == b'\n')
+                .rev()
+                .find(|line| !trim_ascii(line).is_empty())
+                .map(|line| {
+                    let trimmed = trim_ascii(line);
+                    let start = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
+                    (start, start + trimmed.len())
+                });
+            if line_range.is_none() && window < max_window {
+                window = window.saturating_mul(4).min(max_window);
+                continue;
+            }
+            break (line_range, terminated);
+        };
+        let Some((start, end)) = line_range else {
             return Ok((None, terminated));
         };
+        let line = &raw[start..end];
         let event = decode_journal_record(line, conversation_id).map_err(|error| {
             AppError::InvalidRequest(format!(
                 "conversation {conversation_id} journal tail is invalid: {error}"

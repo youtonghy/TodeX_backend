@@ -336,7 +336,7 @@ pub fn normalized_event_type(event_type: &str) -> String {
     .to_owned()
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSnapshot {
     pub schema_version: u32,

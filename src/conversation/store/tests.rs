@@ -2752,6 +2752,578 @@ async fn salvage_rewrites_sealed_interior_damage_into_the_active_file() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn user_messages_batches_shared_sealed_frames_copied_frames_and_budget() {
+    use crate::conversation::e2e_support::{client_keys, client_view};
+
+    let root = temp_dir("todex-user-messages-batch");
+    let keys = crate::history_keys::HistoryKeys::load(&root, None).unwrap();
+    keys.recipients()
+        .register_device("dev_a", &crate::history_keys::test_support::recipient(1))
+        .unwrap();
+    let store = ConversationStore::open(root.clone(), keys.clone())
+        .await
+        .unwrap();
+    let manifest = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            Some("turns".to_owned()),
+            None,
+        ))
+        .await
+        .unwrap();
+    let id = manifest.id.clone();
+
+    // Write enough user messages and non-user events to share sealed frames
+    // across turns, then seal them into compressed `.seg` files and add more
+    // prompts in the active plaintext file.
+    let mut prompt_seqs = Vec::new();
+    for index in 0..16u64 {
+        let user = store
+            .append(
+                &id,
+                "message.created",
+                json!({
+                    "role": "user",
+                    "content": format!("sealed-prompt-{index}"),
+                    "pad": "a".repeat(2048),
+                }),
+            )
+            .await
+            .unwrap();
+        prompt_seqs.push(user.sequence);
+        store
+            .append(
+                &id,
+                "tool.completed",
+                json!({ "toolCallId": format!("tc-{index}"), "output": "x".repeat(4096) }),
+            )
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    assert!(store.seal_all_for_tests(&id).await.unwrap() >= 1);
+    for index in 16..20u64 {
+        let user = store
+            .append(
+                &id,
+                "message.created",
+                json!({
+                    "role": "user",
+                    "content": format!("active-prompt-{index}"),
+                }),
+            )
+            .await
+            .unwrap();
+        prompt_seqs.push(user.sequence);
+    }
+
+    // Cold read through batched user_messages spans sealed + active files and
+    // deduplicates shared sealed frames.
+    let restarted = ConversationStore::open(root.clone(), keys.clone())
+        .await
+        .unwrap();
+    let page = restarted
+        .user_messages(&id, 0, None, 50, ReplayDetail::Summary)
+        .await
+        .unwrap();
+    assert_eq!(page.sequences.as_slice(), prompt_seqs.as_slice());
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        prompt_seqs
+    );
+    assert!(!page.has_more);
+    assert_eq!(page.before_sequence, 0);
+    assert!(!page.frames.is_empty());
+    assert!(
+        page.frames.len() < 16,
+        "sealed turns sharing a frame should share one wire frame entry"
+    );
+    let opened = client_keys(&keys, &id, 1).await;
+    let viewed = client_view(&opened, &page.events, &page.frames, true);
+    assert_eq!(viewed[0].payload["content"], "sealed-prompt-0");
+    assert_eq!(viewed[15].payload["content"], "sealed-prompt-15");
+    assert_eq!(viewed[19].payload["content"], "active-prompt-19");
+
+    // Forking copies the sealed frames into `frames/<id>.json`; batched
+    // `user_messages` loads and deduplicates those copied frames too.
+    let fork_manifest = ConversationManifest::new(
+        ProviderKind::Codex,
+        root.clone(),
+        Some("fork".to_owned()),
+        None,
+    );
+    let fork_id = fork_manifest.id.clone();
+    restarted
+        .create_from_journal(
+            &id,
+            fork_manifest,
+            None,
+            None,
+            |mut event, seq| {
+                event.conversation_id = fork_id.clone();
+                event.sequence = seq;
+                event
+            },
+            |_| Vec::new(),
+        )
+        .await
+        .unwrap();
+    let fork_page = restarted
+        .user_messages(&fork_id, 0, None, 50, ReplayDetail::Summary)
+        .await
+        .unwrap();
+    assert_eq!(fork_page.events.len(), prompt_seqs.len());
+    assert!(!fork_page.frames.is_empty());
+    let fork_opened = client_keys(&keys, &fork_id, 1).await;
+    let fork_viewed = client_view(&fork_opened, &fork_page.events, &fork_page.frames, true);
+    assert_eq!(fork_viewed[0].payload["content"], "sealed-prompt-0");
+    assert_eq!(fork_viewed[19].payload["content"], "active-prompt-19");
+
+    // Budget boundary: ~600 KiB plaintext user messages force a descending
+    // budget cutoff (< 8 MiB page budget) with exact `has_more` / `before_sequence`.
+    let plain_root = temp_dir("todex-user-messages-budget");
+    let plain_store = ConversationStore::new(plain_root.clone()).await.unwrap();
+    let plain_id = plain_store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            plain_root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let big = "z".repeat(600 * 1024);
+    let mut big_seqs = Vec::new();
+    for index in 0..18u64 {
+        let ev = plain_store
+            .append(
+                &plain_id,
+                "message.created",
+                json!({ "role": "user", "content": format!("big-{index}"), "pad": big }),
+            )
+            .await
+            .unwrap();
+        big_seqs.push(ev.sequence);
+    }
+    let first_page = plain_store
+        .user_messages(&plain_id, 0, None, 50, ReplayDetail::Full)
+        .await
+        .unwrap();
+    assert!(first_page.has_more);
+    assert!(first_page.events.len() < big_seqs.len());
+    assert!(!first_page.events.is_empty());
+    assert_eq!(
+        first_page.before_sequence,
+        first_page.events[0].sequence - 1
+    );
+    let mut collected: Vec<u64> = first_page.events.iter().map(|e| e.sequence).collect();
+    let mut cursor = first_page.before_sequence;
+    while cursor > 0 {
+        let next = plain_store
+            .user_messages(&plain_id, 0, Some(cursor), 50, ReplayDetail::Full)
+            .await
+            .unwrap();
+        collected.splice(0..0, next.events.iter().map(|e| e.sequence));
+        if !next.has_more {
+            break;
+        }
+        cursor = next.before_sequence;
+    }
+    assert_eq!(collected, big_seqs);
+
+    // Self-healing retry: corrupting a plaintext record behind a fast index
+    // causes `user_messages` to trigger `validate_journal_locked`, salvage the
+    // damaged record, and return the surviving prompts cleanly.
+    let heal_root = temp_dir("todex-user-messages-heal");
+    let heal_store = ConversationStore::new(heal_root.clone()).await.unwrap();
+    let heal_id = heal_store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            heal_root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    for index in 1..=6u64 {
+        heal_store
+            .append(
+                &heal_id,
+                "message.created",
+                json!({ "role": "user", "content": format!("p-{index}") }),
+            )
+            .await
+            .unwrap();
+    }
+    let heal_active = heal_root
+        .join("conversations")
+        .join(&heal_id)
+        .join(EVENTS_FILE);
+    // Warm cold index (fast scan only validates first & last records).
+    let heal_cold = ConversationStore::new(heal_root.clone()).await.unwrap();
+    let _ = heal_cold.replay_before(&heal_id, u64::MAX, 1).await.unwrap();
+    assert!(!heal_cold.test_index(&heal_id).fully_validated);
+    // Corrupt interior record #3 in place while keeping the same byte length so
+    // the fast index hits a decode error and triggers `validate_journal_locked`.
+    let mut raw = fs::read(&heal_active).unwrap();
+    let mut lines: Vec<Vec<u8>> = raw
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    let len = lines[2].len();
+    lines[2] = vec![b'!'; len];
+    raw.clear();
+    for line in lines {
+        raw.extend_from_slice(&line);
+        raw.push(b'\n');
+    }
+    fs::write(&heal_active, &raw).unwrap();
+    let healed = heal_cold
+        .user_messages(&heal_id, 0, None, 20, ReplayDetail::Full)
+        .await
+        .unwrap();
+    let healed_seqs: Vec<u64> = healed.events.iter().map(|e| e.sequence).collect();
+    assert_eq!(healed_seqs, vec![1, 2, 4, 5, 6]);
+
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(plain_root).unwrap();
+    fs::remove_dir_all(heal_root).unwrap();
+}
+
+#[tokio::test]
+async fn advance_read_skips_unchanged_snapshot_write_and_repairs_stale_or_missing() {
+    let root = temp_dir("todex-conv02-snapshot");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let manifest = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let id = manifest.id.clone();
+    // Append a status-changing sequence so manifest and snapshot are synced on disk.
+    store
+        .append(&id, "turn.started", json!({ "turnId": "t1" }))
+        .await
+        .unwrap();
+    store
+        .append(&id, "turn.completed", json!({ "turnId": "t1" }))
+        .await
+        .unwrap();
+
+    let snapshot_path = root.join("conversations").join(&id).join(SNAPSHOT_FILE);
+    #[cfg(unix)]
+    let inode_of = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().ino()
+    };
+    #[cfg(unix)]
+    let snap_inode = inode_of(&snapshot_path);
+    let snap_bytes = fs::read(&snapshot_path).unwrap();
+
+    // Warm cache: `advance_read` only changes `readSequence`, not the snapshot,
+    // so `snapshot.json` must not be rewritten.
+    assert_eq!(store.advance_read(&id, 1).await.unwrap(), (1, true));
+    assert_eq!(fs::read(&snapshot_path).unwrap(), snap_bytes);
+    #[cfg(unix)]
+    assert_eq!(inode_of(&snapshot_path), snap_inode);
+
+    // Cold restart: `persisted_snapshot` starts `None`; `write_atomic_json_if_changed`
+    // sees matching bytes and skips the rewrite.
+    let cold = ConversationStore::new(root.clone()).await.unwrap();
+    assert_eq!(cold.advance_read(&id, 2).await.unwrap(), (2, true));
+    assert_eq!(fs::read(&snapshot_path).unwrap(), snap_bytes);
+    #[cfg(unix)]
+    assert_eq!(inode_of(&snapshot_path), snap_inode);
+
+    // Missing snapshot on a cold cache miss is repaired when `persist_manifest_locked` runs.
+    fs::remove_file(&snapshot_path).unwrap();
+    assert!(!snapshot_path.exists());
+    let cold_missing = ConversationStore::new(root.clone()).await.unwrap();
+    cold_missing
+        .set_schedule(
+            &id,
+            Some(crate::conversation::ConversationSchedule {
+                at: Timestamp::now(),
+                interrupted: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(snapshot_path.exists());
+    let repaired: ConversationSnapshot =
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(repaired.last_sequence, 2);
+
+    // After a non-status-changing append + `flush_manifest_locked` (which only
+    // writes `manifest.json`), `persisted_snapshot` is older than the manifest,
+    // so `advance_read` must write the updated snapshot.
+    cold_missing
+        .append(&id, "provider.event", json!({ "n": 3 }))
+        .await
+        .unwrap();
+    {
+        let _guard = cold_missing.lock(&id).await;
+        cold_missing.flush_manifest_locked(&id).await.unwrap();
+    }
+    let before_advance: ConversationSnapshot =
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(before_advance.last_sequence, 2);
+    assert_eq!(cold_missing.advance_read(&id, 3).await.unwrap(), (3, true));
+    let after_advance: ConversationSnapshot =
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(after_advance.last_sequence, 3);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn read_last_event_handles_short_long_trailing_blanks_unterminated_and_oversized() {
+    let root = temp_dir("todex-tail-window");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let directory = root.join("conversations").join(&id);
+    let active = directory.join(EVENTS_FILE);
+
+    let encode = |seq: u64, payload: Value| {
+        let ev = ConversationEvent::new(&id, seq, "provider.event", payload);
+        encode_record(&ev).unwrap()
+    };
+
+    // 1. Short final record in a >128 KiB file (fits in initial 64 KiB window).
+    let mut bytes = Vec::new();
+    for seq in 1..=20u64 {
+        bytes.extend(encode(seq, json!({ "pad": "a".repeat(8 * 1024) })));
+        bytes.push(b'\n');
+    }
+    bytes.extend(encode(21, json!({ "short": true })));
+    bytes.push(b'\n');
+    fs::write(&active, &bytes).unwrap();
+    store.forget_journal_caches_locked(&id);
+    let (tail, terminated) = store.journal_tail(&id).await.unwrap();
+    assert_eq!(tail.unwrap().sequence, 21);
+    assert!(terminated);
+
+    // 2. Long final record (~120 KiB, > 64 KiB initial window), newline-terminated.
+    bytes.extend(encode(22, json!({ "pad": "b".repeat(120 * 1024) })));
+    bytes.push(b'\n');
+    fs::write(&active, &bytes).unwrap();
+    store.forget_journal_caches_locked(&id);
+    let (tail, terminated) = store.journal_tail(&id).await.unwrap();
+    assert_eq!(tail.unwrap().sequence, 22);
+    assert!(terminated);
+
+    // 3. Long final record (~120 KiB) WITHOUT trailing newline (`terminated == false`).
+    bytes.pop();
+    fs::write(&active, &bytes).unwrap();
+    store.forget_journal_caches_locked(&id);
+    let (tail, terminated) = store.journal_tail(&id).await.unwrap();
+    assert_eq!(tail.unwrap().sequence, 22);
+    assert!(!terminated);
+
+    // 4. >70 KiB of trailing blank lines after a normal record (widens from 64 KiB to 256 KiB).
+    bytes.push(b'\n');
+    bytes.extend(std::iter::repeat_n(b'\n', 75 * 1024));
+    fs::write(&active, &bytes).unwrap();
+    store.forget_journal_caches_locked(&id);
+    let (tail, terminated) = store.journal_tail(&id).await.unwrap();
+    assert_eq!(tail.unwrap().sequence, 22);
+    assert!(terminated);
+
+    // 5. Invalid JSON tail preserves `"journal tail is invalid"`.
+    let mut invalid = bytes.clone();
+    invalid.extend_from_slice(b"{not-json}\n");
+    fs::write(&active, &invalid).unwrap();
+    store.forget_journal_caches_locked(&id);
+    let err = store.journal_tail(&id).await.unwrap_err().to_string();
+    assert!(err.contains("journal tail is invalid"), "{err}");
+
+    // 6. Oversized unterminated record (> MAX_RECORD_LINE_BYTES) preserves `"exceeds the payload limit"`.
+    let mut oversized = encode(1, json!({ "ok": true }));
+    oversized.push(b'\n');
+    oversized.extend(std::iter::repeat_n(b'x', MAX_RECORD_LINE_BYTES + 1024));
+    fs::write(&active, &oversized).unwrap();
+    store.forget_journal_caches_locked(&id);
+    let err = store.journal_tail(&id).await.unwrap_err().to_string();
+    assert!(err.contains("exceeds the payload limit"), "{err}");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn pending_delta_merges_with_next_append_and_append_many_in_one_write() {
+    let root = temp_dir("todex-store04-delta-batch");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+
+    let delta_hub = ConversationEventHub::default();
+    let caller_hub = ConversationEventHub::default();
+    let mut delta_rx = delta_hub.subscribe(&id);
+    let mut caller_rx = caller_hub.subscribe(&id);
+
+    // 1. Buffer a delta on `delta_hub`, then call `append_and_publish` on `caller_hub`.
+    // Both must land in a SINGLE journal write, with per-entry hub delivery and
+    // only the caller's event returned.
+    store
+        .append_delta_and_publish(
+            &id,
+            "message.delta",
+            json!({ "turnId": "t1", "delta": "hello " }),
+            DeltaFragment::keyed("b1", &["/delta"]),
+            &delta_hub,
+        )
+        .await
+        .unwrap();
+    store
+        .append_delta_and_publish(
+            &id,
+            "message.delta",
+            json!({ "turnId": "t1", "delta": "world" }),
+            DeltaFragment::keyed("b1", &["/delta"]),
+            &delta_hub,
+        )
+        .await
+        .unwrap();
+
+    let writes_before = store.journal_writes_started();
+    let returned = store
+        .append_and_publish(&id, "turn.completed", json!({ "turnId": "t1" }), &caller_hub)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.journal_writes_started(),
+        writes_before + 1,
+        "pending delta + follow-up append must share one journal write and sync"
+    );
+    assert_eq!(returned.sequence, 2);
+    assert_eq!(returned.event_type, "turn.completed");
+
+    let delta_ev = delta_rx.try_recv().unwrap();
+    assert_eq!(delta_ev.sequence, 1);
+    assert_eq!(delta_ev.event_type, "message.delta");
+    assert_eq!(delta_ev.payload["delta"], "hello world");
+    assert!(delta_rx.try_recv().is_err());
+
+    let caller_ev = caller_rx.try_recv().unwrap();
+    assert_eq!(caller_ev.sequence, 2);
+    assert_eq!(caller_ev.event_type, "turn.completed");
+    assert!(caller_rx.try_recv().is_err());
+
+    // 2. Buffer a delta and follow with `append_many_and_publish` on a shared hub.
+    let shared_hub = ConversationEventHub::default();
+    let mut shared_rx = shared_hub.subscribe(&id);
+    store
+        .append_delta_and_publish(
+            &id,
+            "thought.delta",
+            json!({ "turnId": "t2", "delta": "thinking" }),
+            DeltaFragment::keyed("th1", &["/delta"]),
+            &shared_hub,
+        )
+        .await
+        .unwrap();
+    let writes_before = store.journal_writes_started();
+    let batch_out = store
+        .append_many_and_publish(
+            &id,
+            vec![
+                ("provider.event".to_owned(), json!({ "step": 1 })),
+                ("turn.completed".to_owned(), json!({ "turnId": "t2" })),
+            ],
+            &shared_hub,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.journal_writes_started(), writes_before + 1);
+    assert_eq!(batch_out.len(), 2);
+    assert_eq!(batch_out[0].sequence, 4);
+    assert_eq!(batch_out[1].sequence, 5);
+    assert_eq!(shared_rx.try_recv().unwrap().sequence, 3);
+    assert_eq!(shared_rx.try_recv().unwrap().sequence, 4);
+    assert_eq!(shared_rx.try_recv().unwrap().sequence, 5);
+
+    // 3. Journal write failure preserves `abandon_failed_append` and publishes nothing.
+    store
+        .append_delta_and_publish(
+            &id,
+            "message.delta",
+            json!({ "turnId": "t3", "delta": "doomed" }),
+            DeltaFragment::keyed("b2", &["/delta"]),
+            &shared_hub,
+        )
+        .await
+        .unwrap();
+    store.fail_next_journal_write(12);
+    assert!(store
+        .append_and_publish(&id, "provider.event", json!({ "step": 2 }), &shared_hub)
+        .await
+        .is_err());
+    assert!(shared_rx.try_recv().is_err());
+    let next = store
+        .append(&id, "provider.event", json!({ "recovered": true }))
+        .await
+        .unwrap();
+    assert_eq!(next.sequence, 6);
+
+    // 4. Status-changing pending delta falls back to a separate flush (2 writes).
+    store
+        .append_delta_and_publish(
+            &id,
+            "turn.started",
+            json!({ "turnId": "t4", "delta": "x" }),
+            DeltaFragment::keyed("ts", &["/delta"]),
+            &shared_hub,
+        )
+        .await
+        .unwrap();
+    let writes_before = store.journal_writes_started();
+    let after_status = store
+        .append(&id, "provider.event", json!({ "after": true }))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.journal_writes_started(),
+        writes_before + 2,
+        "status-changing pending delta must flush separately"
+    );
+    assert_eq!(after_status.sequence, 8);
+    assert_eq!(
+        store.get(&id).await.unwrap().status,
+        ConversationStatus::Running
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn temp_dir(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4().simple()))
 }

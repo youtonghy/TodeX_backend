@@ -530,6 +530,62 @@ pub(super) fn append_journal_line(
     file.metadata()
 }
 
+/// Hub assignment for [`ConversationStore::append_batch_locked`].
+pub(in crate::conversation) enum BatchHubs<'a> {
+    /// Every event in the batch publishes to this hub (if any).
+    Uniform(Option<&'a ConversationEventHub>),
+    /// Entry 0 (a merged pending delta) publishes to `first`; all subsequent
+    /// entries publish to `rest`.
+    Split {
+        first: Option<&'a ConversationEventHub>,
+        rest: Option<&'a ConversationEventHub>,
+    },
+}
+
+impl<'a> BatchHubs<'a> {
+    pub(in crate::conversation) fn for_index(&self, index: usize) -> Option<&'a ConversationEventHub> {
+        match self {
+            Self::Uniform(hub) => *hub,
+            Self::Split { first, rest } => {
+                if index == 0 {
+                    *first
+                } else {
+                    *rest
+                }
+            }
+        }
+    }
+}
+
+/// Whether an event of `event_type` can change [`ConversationStatus`].
+/// Crash recovery replays only the newest record onto a stale manifest status,
+/// so a pending delta is only merged ahead of later events when it cannot
+/// change status itself.
+fn may_change_status(event_type: &str) -> bool {
+    matches!(
+        crate::conversation::model::normalized_event_type(event_type).as_str(),
+        "turn.started"
+            | "tool.awaitingApproval"
+            | "permission.resolved"
+            | "turn.completed"
+            | "turn.cancelled"
+            | "conversation.forked"
+            | "conversation.interrupted"
+            | "turn.failed"
+            | "conversation.failed"
+            | "workflow.started"
+            | "workflow.resumed"
+            | "workflow.paused"
+            | "workflow.completed"
+            | "workflow.cancelled"
+            | "workflow.failed"
+            | "compaction.started"
+            | "compaction.completed"
+            | "compaction.cancelled"
+            | "compaction.failed"
+    )
+}
+
 impl ConversationStore {
     pub async fn append(
         &self,
@@ -575,10 +631,37 @@ impl ConversationStore {
         let hub = hub.clone();
         Self::detached(async move {
             let _guard = store.lock(&conversation_id).await;
-            store.flush_pending_delta_locked(&conversation_id).await?;
-            store
-                .append_batch_locked(&conversation_id, events, Some(&hub))
-                .await
+            match store
+                .take_or_flush_pending_delta_locked(&conversation_id)
+                .await?
+            {
+                Some((delta_hub, delta_type, delta_payload)) => {
+                    let mut batch = Vec::with_capacity(events.len() + 1);
+                    batch.push((delta_type, delta_payload));
+                    batch.extend(events);
+                    let mut appended = store
+                        .append_batch_locked(
+                            &conversation_id,
+                            batch,
+                            BatchHubs::Split {
+                                first: delta_hub.as_ref(),
+                                rest: Some(&hub),
+                            },
+                        )
+                        .await?;
+                    appended.remove(0);
+                    Ok(appended)
+                }
+                None => {
+                    store
+                        .append_batch_locked(
+                            &conversation_id,
+                            events,
+                            BatchHubs::Uniform(Some(&hub)),
+                        )
+                        .await
+                }
+            }
         })
         .await
     }
@@ -715,6 +798,32 @@ impl ConversationStore {
             .map(|_| ())
     }
 
+    /// Takes a pending delta so it can be batched ahead of the caller's
+    /// immediate event(s) in one journal write and sync. If the delta's type
+    /// could change conversation status, flushes it separately first so
+    /// crash recovery never misses a status transition. Callers hold the
+    /// conversation lock.
+    pub(super) async fn take_or_flush_pending_delta_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<(Option<ConversationEventHub>, String, Value)>, AppError> {
+        let Some((_, pending)) = self.pending_deltas.remove(conversation_id) else {
+            return Ok(None);
+        };
+        let (delta_hub, delta_type, delta_payload) = pending.delta.into_parts();
+        if may_change_status(&delta_type) {
+            self.append_locked(
+                conversation_id,
+                delta_type,
+                delta_payload,
+                delta_hub.as_ref(),
+            )
+            .await?;
+            return Ok(None);
+        }
+        Ok(Some((delta_hub, delta_type, delta_payload)))
+    }
+
     pub(super) async fn append_inner(
         &self,
         conversation_id: &str,
@@ -728,11 +837,31 @@ impl ConversationStore {
         let hub = hub.cloned();
         Self::detached(async move {
             let _guard = store.lock(&conversation_id).await;
-            // Buffered stream text precedes this event in emission order.
-            store.flush_pending_delta_locked(&conversation_id).await?;
-            store
-                .append_locked(&conversation_id, event_type, payload, hub.as_ref())
-                .await
+            // Buffered stream text precedes this event in emission order; batch
+            // it into the same durable write when it cannot change status.
+            match store
+                .take_or_flush_pending_delta_locked(&conversation_id)
+                .await?
+            {
+                Some((delta_hub, delta_type, delta_payload)) => {
+                    let mut events = store
+                        .append_batch_locked(
+                            &conversation_id,
+                            vec![(delta_type, delta_payload), (event_type, payload)],
+                            BatchHubs::Split {
+                                first: delta_hub.as_ref(),
+                                rest: hub.as_ref(),
+                            },
+                        )
+                        .await?;
+                    Ok(events.pop().expect("caller event was appended"))
+                }
+                None => {
+                    store
+                        .append_locked(&conversation_id, event_type, payload, hub.as_ref())
+                        .await
+                }
+            }
         })
         .await
     }
@@ -757,7 +886,11 @@ impl ConversationStore {
         hub: Option<&ConversationEventHub>,
     ) -> Result<ConversationEvent, AppError> {
         let mut events = self
-            .append_batch_locked(conversation_id, vec![(event_type, payload)], hub)
+            .append_batch_locked(
+                conversation_id,
+                vec![(event_type, payload)],
+                BatchHubs::Uniform(hub),
+            )
             .await?;
         Ok(events.pop().expect("one event was appended"))
     }
@@ -768,7 +901,7 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
         entries: Vec<(String, Value)>,
-        hub: Option<&ConversationEventHub>,
+        hubs: BatchHubs<'_>,
     ) -> Result<Vec<ConversationEvent>, AppError> {
         debug_assert!(!entries.is_empty());
         let mut prepared = Vec::with_capacity(entries.len());
@@ -805,7 +938,7 @@ impl ConversationStore {
         }
         if self.is_ephemeral(conversation_id) {
             return self
-                .append_ephemeral_locked(conversation_id, prepared, hub)
+                .append_ephemeral_locked(conversation_id, prepared, hubs)
                 .await;
         }
         let directory = self.directory(conversation_id)?;
@@ -1137,8 +1270,8 @@ impl ConversationStore {
         } else {
             self.persist_manifest_locked(&manifest).await?;
         }
-        if let Some(hub) = hub {
-            for event in &events {
+        for (index, event) in events.iter().enumerate() {
+            if let Some(hub) = hubs.for_index(index) {
                 hub.publish(event.clone());
             }
         }

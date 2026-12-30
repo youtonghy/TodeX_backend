@@ -317,15 +317,12 @@ impl ConversationStore {
         let ConversationDraft {
             temporary, writer, ..
         } = draft;
+        let snapshot = ConversationSnapshot::from_manifest(&manifest);
         let create_result = async {
             filled?;
             let sealed = writer.finish().await?;
             write_atomic_json(&temporary.join(MANIFEST_FILE), &manifest).await?;
-            write_atomic_json(
-                &temporary.join(SNAPSHOT_FILE),
-                &ConversationSnapshot::from_manifest(&manifest),
-            )
-            .await?;
+            write_atomic_json(&temporary.join(SNAPSHOT_FILE), &snapshot).await?;
             write_atomic_json(
                 &temporary.join(PROVIDER_STATE_FILE),
                 &provider_state.unwrap_or_else(|| ProviderState::new(manifest.provider)),
@@ -368,6 +365,7 @@ impl ConversationStore {
                 manifest: manifest.clone(),
                 dirty: false,
                 flush_scheduled: false,
+                persisted_snapshot: Some(snapshot),
             },
         );
         self.note_manifest_changed(&manifest);
@@ -714,14 +712,16 @@ impl ConversationStore {
                 manifest: manifest.clone(),
                 dirty: false,
                 flush_scheduled: false,
+                persisted_snapshot: None,
             },
         );
         self.note_manifest_changed(&manifest);
         Ok(manifest)
     }
 
-    /// Write the manifest and its snapshot now. A failed write leaves the
-    /// cache authoritative and dirty so the debounce timer retries it.
+    /// Write the manifest and, when its snapshot changed (or has not yet been
+    /// verified on disk in this process), its snapshot. A failed write leaves
+    /// the cache authoritative and dirty so the debounce timer retries it.
     /// Callers hold the conversation lock.
     pub(in crate::conversation) async fn persist_manifest_locked(
         &self,
@@ -732,6 +732,11 @@ impl ConversationStore {
             return Ok(());
         }
         let directory = self.directory(&manifest.id)?;
+        let snapshot = ConversationSnapshot::from_manifest(manifest);
+        let persisted_snapshot = self
+            .manifests
+            .get(&manifest.id)
+            .and_then(|cached| cached.persisted_snapshot.clone());
         let written = async {
             #[cfg(test)]
             if self.manifest_write_fault.swap(false, Ordering::SeqCst) {
@@ -740,11 +745,13 @@ impl ConversationStore {
                 )));
             }
             write_atomic_json(&directory.join(MANIFEST_FILE), manifest).await?;
-            write_atomic_json(
-                &directory.join(SNAPSHOT_FILE),
-                &ConversationSnapshot::from_manifest(manifest),
-            )
-            .await
+            match persisted_snapshot.as_ref() {
+                Some(persisted) if *persisted == snapshot => Ok(()),
+                Some(_) => write_atomic_json(&directory.join(SNAPSHOT_FILE), &snapshot).await,
+                None => write_atomic_json_if_changed(&directory.join(SNAPSHOT_FILE), &snapshot)
+                    .await
+                    .map(|_| ()),
+            }
         }
         .await;
         if let Err(error) = written {
@@ -758,9 +765,11 @@ impl ConversationStore {
                 manifest: manifest.clone(),
                 dirty: false,
                 flush_scheduled: false,
+                persisted_snapshot: None,
             });
         cached.manifest = manifest.clone();
         cached.dirty = false;
+        cached.persisted_snapshot = Some(snapshot);
         drop(cached);
         self.note_manifest_changed(manifest);
         Ok(())
@@ -781,6 +790,7 @@ impl ConversationStore {
                 manifest: manifest.clone(),
                 dirty: true,
                 flush_scheduled: false,
+                persisted_snapshot: None,
             });
         cached.manifest = manifest.clone();
         cached.dirty = true;

@@ -421,63 +421,42 @@ impl ConversationStore {
             .saturating_sub(limit.clamp(1, MAX_USER_MESSAGE_PAGE))
             .max(floor);
         let ephemeral = self.is_ephemeral(conversation_id);
-        let directory = if ephemeral {
-            None
-        } else {
-            Some(self.replay_journal(conversation_id).await?)
-        };
-        let mut budget = PageBudget::new(MAX_REPLAY_PAGE_BYTES);
-        let mut events = Vec::new();
-        let mut frames = serde_json::Map::new();
-        let mut first_read = end;
-        for index in (start..end).rev() {
-            let sequence = sequences[index];
-            let position = usize::try_from(sequence - 1).unwrap_or(usize::MAX);
-            let (read, read_frames) = match &directory {
-                None => (
-                    self.ephemeral_replay(conversation_id, sequence - 1, 1)?
-                        .events,
-                    serde_json::Map::new(),
-                ),
-                Some(directory) => {
-                    let page = self
-                        .read_indexed_page(
-                            conversation_id,
-                            directory,
-                            PageAnchor::Start,
-                            detail,
-                            |total| (position.min(total), position.saturating_add(1).min(total)),
-                        )
-                        .await?;
-                    (page.events, page.frames)
+        let (events, frames, first_read) = if ephemeral {
+            let mut budget = PageBudget::new(MAX_REPLAY_PAGE_BYTES);
+            let mut events = Vec::new();
+            let mut first_read = end;
+            for index in (start..end).rev() {
+                let sequence = sequences[index];
+                let read = self
+                    .ephemeral_replay(conversation_id, sequence - 1, 1)?
+                    .events;
+                let Some(event) = read.into_iter().find(|event| {
+                    event.sequence == sequence && crate::conversation::digest::is_user_message(event)
+                }) else {
+                    first_read = index;
+                    continue;
+                };
+                let bytes = serde_json::to_vec(&event).map_or(0, |bytes| bytes.len() as u64);
+                if !budget.admit(bytes) {
+                    break;
                 }
-            };
-            // A salvaged record may no longer be the prompt the digest named.
-            let Some(event) = read.into_iter().find(|event| {
-                event.sequence == sequence && crate::conversation::digest::is_user_message(event)
-            }) else {
+                events.push(event);
                 first_read = index;
-                continue;
-            };
-            let new_frames: Vec<(String, Value)> = read_frames
-                .into_iter()
-                .filter(|(id, _)| !frames.contains_key(id))
-                .collect();
-            let bytes = serde_json::to_vec(&event).map_or(0, |bytes| bytes.len() as u64)
-                + new_frames
-                    .iter()
-                    .map(|(_, frame)| {
-                        serde_json::to_vec(frame).map_or(0, |bytes| bytes.len() as u64)
-                    })
-                    .sum::<u64>();
-            if !budget.admit(bytes) {
-                break;
             }
-            events.push(event);
-            frames.extend(new_frames);
-            first_read = index;
-        }
-        events.reverse();
+            events.reverse();
+            (events, serde_json::Map::new(), first_read)
+        } else {
+            let directory = self.replay_journal(conversation_id).await?;
+            let (events, frames, rel_first_read) = self
+                .read_user_messages_batch(
+                    conversation_id,
+                    &directory,
+                    &sequences[start..end],
+                    detail,
+                )
+                .await?;
+            (events, frames, start + rel_first_read)
+        };
         let has_more = first_read > floor;
         Ok(UserMessagePage {
             before_sequence: if has_more {
@@ -490,6 +469,241 @@ impl ConversationStore {
             frames,
             has_more,
         })
+    }
+
+    /// Batched sparse reader for [`Self::user_messages`]: reads `target_sequences`
+    /// newest-first in a single blocking pass per attempt while preserving the
+    /// exact 3-attempt self-healing retry semantics of [`Self::read_indexed_page`].
+    async fn read_user_messages_batch(
+        &self,
+        conversation_id: &str,
+        directory: &Path,
+        target_sequences: &[u64],
+        detail: ReplayDetail,
+    ) -> Result<(Vec<ConversationEvent>, serde_json::Map<String, Value>, usize), AppError> {
+        if target_sequences.is_empty() {
+            return Ok((Vec::new(), serde_json::Map::new(), 0));
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let error = match self
+                .read_user_messages_attempt(conversation_id, directory, target_sequences, detail)
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(error) => error,
+            };
+            match error {
+                PageError::Sealed(number, error) if attempt < 3 => {
+                    tracing::warn!(conversation_id, number, error = %error, "unreadable sealed journal segment; salvaging it");
+                    self.salvage_segment_locked(conversation_id, directory, number)
+                        .await?;
+                    self.replay_journal(conversation_id).await?;
+                }
+                PageError::Plain(error)
+                    if attempt < 3
+                        && !self
+                            .index_get(conversation_id, |index| index.fully_validated)
+                            .unwrap_or(true) =>
+                {
+                    tracing::warn!(conversation_id, error = %error, "unreadable record behind the fast journal index; running full validation");
+                    self.validate_journal_locked(conversation_id).await?;
+                }
+                PageError::Plain(error) | PageError::Sealed(_, error) => return Err(error),
+            }
+        }
+    }
+
+    async fn read_user_messages_attempt(
+        &self,
+        conversation_id: &str,
+        directory: &Path,
+        target_sequences: &[u64],
+        detail: ReplayDetail,
+    ) -> Result<(Vec<ConversationEvent>, serde_json::Map<String, Value>, usize), PageError> {
+        enum UserMessageLocation {
+            OutOfBounds,
+            Sealed {
+                segment: Arc<SealedSegment>,
+            },
+            Plain {
+                name: String,
+                offset: (u64, u64),
+            },
+        }
+
+        let has_copied_frames = tokio::fs::metadata(directory.join(COPIED_FRAMES_DIR))
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        let targets: Vec<(u64, UserMessageLocation)> = self
+            .index_get(conversation_id, |index| {
+                target_sequences
+                    .iter()
+                    .copied()
+                    .map(|sequence| {
+                        let part_pos = index
+                            .parts
+                            .partition_point(|part| part.first() + part.count() <= sequence);
+                        let location = match index.parts.get(part_pos) {
+                            Some(IndexPart::Sealed(segment))
+                                if segment.count() > 0 && sequence >= segment.first =>
+                            {
+                                UserMessageLocation::Sealed {
+                                    segment: Arc::clone(segment),
+                                }
+                            }
+                            Some(IndexPart::Plain {
+                                file,
+                                first,
+                                offsets,
+                            }) if !offsets.is_empty() && sequence >= *first => {
+                                UserMessageLocation::Plain {
+                                    name: index.files[*file].name.clone(),
+                                    offset: offsets[(sequence - *first) as usize],
+                                }
+                            }
+                            _ => UserMessageLocation::OutOfBounds,
+                        };
+                        (sequence, location)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                target_sequences
+                    .iter()
+                    .copied()
+                    .map(|sequence| (sequence, UserMessageLocation::OutOfBounds))
+                    .collect()
+            });
+
+        let directory = directory.to_owned();
+        let cache = self.frames.clone();
+        let id = conversation_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read as _, Seek as _};
+
+            let mut budget = PageBudget::new(MAX_REPLAY_PAGE_BYTES);
+            let mut events = Vec::new();
+            let mut frames = serde_json::Map::new();
+            let mut copied_frames = CopiedFrameLoader::new(&directory, has_copied_frames, detail);
+            let mut sealed_readers: HashMap<u64, SegmentReader<'_>> = HashMap::new();
+            let mut plain_files: HashMap<&str, std::fs::File> = HashMap::new();
+            let mut plain_buffer = Vec::new();
+            let mut first_read = targets.len();
+
+            for (rel_index, (sequence, location)) in targets.iter().enumerate().rev() {
+                match location {
+                    UserMessageLocation::OutOfBounds => {
+                        first_read = rel_index;
+                    }
+                    UserMessageLocation::Plain {
+                        name,
+                        offset: (start, end),
+                    } => {
+                        let file = match plain_files.entry(name.as_str()) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let opened = std::fs::File::open(directory.join(name))
+                                    .map_err(|error| PageError::Plain(error.into()))?;
+                                entry.insert(opened)
+                            }
+                        };
+                        let record_bytes = end.saturating_sub(*start);
+                        plain_buffer.resize(record_bytes as usize, 0);
+                        file.seek(std::io::SeekFrom::Start(*start))
+                            .map_err(|error| PageError::Plain(error.into()))?;
+                        file.read_exact(&mut plain_buffer)
+                            .map_err(|error| PageError::Plain(error.into()))?;
+                        let line = trim_ascii(&plain_buffer);
+                        let event = decode_journal_record(line, &id)
+                            .map_err(|error| PageError::Plain(error.into()))?;
+                        validate_event(&event, &id, *sequence).map_err(PageError::Plain)?;
+                        // A salvaged record may no longer be the prompt the digest named.
+                        if !crate::conversation::digest::is_user_message(&event) {
+                            first_read = rel_index;
+                            continue;
+                        }
+                        let copied = copied_frames
+                            .resolve(&event, &frames)
+                            .map_err(PageError::Plain)?;
+                        let frame_bytes = copied.as_ref().map_or(0, |(_, _, bytes)| *bytes);
+                        if !budget.admit(record_bytes.saturating_add(frame_bytes)) {
+                            break;
+                        }
+                        if let Some((frame_id, wire, _)) = copied {
+                            frames.insert(frame_id, wire);
+                        }
+                        events.push(event);
+                        first_read = rel_index;
+                    }
+                    UserMessageLocation::Sealed { segment } => {
+                        let number = segment.number;
+                        let reader = match sealed_readers.entry(number) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let opened =
+                                    SegmentReader::open(&directory, segment, &cache, &id).map_err(
+                                        |error| {
+                                            PageError::Sealed(
+                                                number,
+                                                segment_error(&id, number, error),
+                                            )
+                                        },
+                                    )?;
+                                entry.insert(opened)
+                            }
+                        };
+                        let record = reader
+                            .record(*sequence, detail == ReplayDetail::Summary)
+                            .map_err(|error| {
+                                PageError::Sealed(number, segment_error(&id, number, error))
+                            })?;
+                        validate_event(&record.event, &id, *sequence)
+                            .map_err(|error| PageError::Sealed(number, error))?;
+                        // A salvaged record may no longer be the prompt the digest named.
+                        if !crate::conversation::digest::is_user_message(&record.event) {
+                            first_read = rel_index;
+                            continue;
+                        }
+                        let new_frame = record
+                            .frame
+                            .as_ref()
+                            .filter(|frame| !frames.contains_key(&frame.id));
+                        let copied = if record.frame.is_none() {
+                            copied_frames
+                                .resolve(&record.event, &frames)
+                                .map_err(PageError::Plain)?
+                        } else {
+                            None
+                        };
+                        let frame_bytes = new_frame
+                            .map_or(0, |frame: &FrameRef| {
+                                u64::from(frame.entry.len).div_ceil(3) * 4
+                            })
+                            .saturating_add(copied.as_ref().map_or(0, |(_, _, bytes)| *bytes));
+                        if !budget.admit(record.bytes.saturating_add(frame_bytes)) {
+                            break;
+                        }
+                        if let Some(frame) = new_frame {
+                            let wire = reader.wire_frame(&frame.entry).map_err(|error| {
+                                PageError::Sealed(number, segment_error(&id, number, error))
+                            })?;
+                            frames.insert(frame.id.clone(), wire);
+                        }
+                        if let Some((frame_id, wire, _)) = copied {
+                            frames.insert(frame_id, wire);
+                        }
+                        events.push(record.event);
+                        first_read = rel_index;
+                    }
+                }
+            }
+            events.reverse();
+            Ok::<_, PageError>((events, frames, first_read))
+        })
+        .await
+        .map_err(|error| PageError::Plain(blocking_error(error)))?
     }
 
     /// User-message sequences of a journal whose digest cannot list them,

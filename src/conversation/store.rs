@@ -288,7 +288,7 @@ use replay::*;
 
 pub use index::UserMessagePage;
 pub use journal::seal_request_snapshot;
-pub(super) use journal::PlainJournalWriter;
+pub(super) use journal::{BatchHubs, PlainJournalWriter};
 pub use listing::ConversationListSnapshot;
 pub(super) use replay::PageBudget;
 pub use replay::ReplayDetail;
@@ -300,6 +300,10 @@ pub(super) struct CachedManifest {
     pub(super) dirty: bool,
     /// A debounced flush timer is pending for this conversation.
     pub(super) flush_scheduled: bool,
+    /// Last snapshot known to be durably written to `snapshot.json`, so
+    /// metadata-only manifest writes skip rewriting an unchanged snapshot.
+    /// `None` on cold cache load until verified or written in this process.
+    pub(super) persisted_snapshot: Option<ConversationSnapshot>,
 }
 
 /// One journal file in sequence order: a sealed `events.NNNNNN.seg`, a
@@ -959,6 +963,33 @@ async fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), A
     )
     .await?;
     Ok(())
+}
+
+/// Replace `path` atomically (and sync its parent directory) only when `path`
+/// is missing, not owner-only, or holds different bytes. Returns whether it
+/// wrote. The parent directory must already exist.
+async fn write_atomic_json_if_changed<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<bool, AppError> {
+    let Some(parent) = path.parent().map(Path::to_path_buf) else {
+        return Err(AppError::InvalidRequest(
+            "persisted file has no parent".to_owned(),
+        ));
+    };
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    let path = path.to_owned();
+    let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        let wrote = crate::secure_fs::write_owner_only_atomic_if_changed(&path, &bytes)?;
+        if wrote {
+            crate::secure_fs::sync_directory(&parent)?;
+        }
+        Ok(wrote)
+    })
+    .await
+    .map_err(blocking_error)??;
+    Ok(wrote)
 }
 
 /// Keep the sealed frames a fork's copied records refer to in its

@@ -19,12 +19,12 @@ use serde_json::Value;
 
 use super::digest::JournalDigest;
 use super::store::{
-    truncate_to_micros, validate_event, validate_id, CachedManifest, ConversationStore, PageBudget,
-    MAX_REPLAY_LIMIT, MAX_REPLAY_PAGE_BYTES,
+    truncate_to_micros, validate_event, validate_id, BatchHubs, CachedManifest, ConversationStore,
+    PageBudget, MAX_REPLAY_LIMIT, MAX_REPLAY_PAGE_BYTES,
 };
 use super::{
-    status_after_conversation_event, ConversationEvent, ConversationEventHub, ConversationManifest,
-    ConversationReplay, ConversationStatus, ProviderState,
+    status_after_conversation_event, ConversationEvent, ConversationManifest, ConversationReplay,
+    ConversationStatus, ProviderState,
 };
 use crate::error::AppError;
 
@@ -110,6 +110,7 @@ impl ConversationStore {
                 manifest: manifest.clone(),
                 dirty: false,
                 flush_scheduled: false,
+                persisted_snapshot: None,
             },
         );
         self.note_manifest_changed(manifest);
@@ -141,7 +142,7 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
         prepared: Vec<(String, Value)>,
-        hub: Option<&ConversationEventHub>,
+        hubs: BatchHubs<'_>,
     ) -> Result<Vec<ConversationEvent>, AppError> {
         let mut manifest = self.get_unlocked(conversation_id).await?;
         let events = prepared
@@ -183,8 +184,8 @@ impl ConversationStore {
         }
         manifest.updated_at = last_event.time;
         self.cache_ephemeral_manifest(&manifest);
-        if let Some(hub) = hub {
-            for event in &events {
+        for (index, event) in events.iter().enumerate() {
+            if let Some(hub) = hubs.for_index(index) {
                 hub.publish(event.clone());
             }
         }

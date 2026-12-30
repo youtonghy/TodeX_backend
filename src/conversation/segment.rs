@@ -1687,9 +1687,10 @@ pub(super) struct Reconciled {
 /// Blocking.
 pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::Result<Reconciled> {
     let mut outcome = Reconciled::default();
-    let mut segs = Vec::new();
+    let mut segs = BTreeSet::new();
     let mut idxs = Vec::new();
-    let mut plains = std::collections::HashSet::new();
+    let mut plains = BTreeSet::new();
+    let mut plain_names = HashSet::new();
     let mut replacements = BTreeSet::new();
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -1704,11 +1705,12 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
                 replacements.insert(number);
             }
         } else if let Some(number) = numbered(&name, ".seg") {
-            segs.push(number);
+            segs.insert(number);
         } else if let Some(number) = numbered(&name, ".idx") {
             idxs.push(number);
         } else if let Some(number) = numbered(&name, ".jsonl") {
             plains.insert(number);
+            plain_names.insert(name);
         } else if name.starts_with(SEAL_TEMP_PREFIX) && !building {
             std::fs::remove_file(entry.path())?;
             outcome.changed = true;
@@ -1736,9 +1738,7 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
             directory.join(&next_seg),
             directory.join(segment_name(number)),
         )?;
-        if !segs.contains(&number) {
-            segs.push(number);
-        }
+        segs.insert(number);
     }
     for number in &idxs {
         if !segs.contains(number) {
@@ -1746,36 +1746,46 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
             outcome.changed = true;
         }
     }
-    for number in segs {
-        match load_index(directory, number) {
-            Ok(loaded) => {
-                let leftovers: Vec<&String> = loaded
-                    .body
-                    .sources
-                    .iter()
-                    .filter(|source| directory.join(source).exists())
-                    .collect();
-                if leftovers.is_empty() {
-                    continue;
-                }
-                outcome.changed = true;
-                if verify_segment_file(&directory.join(segment_name(number)), &loaded.body)? {
-                    for source in leftovers {
-                        remove(source.clone())?;
+    if !plains.is_empty() {
+        let mut seg_iter = segs.iter().copied().peekable();
+        while let Some(number) = seg_iter.next() {
+            let has_candidate_plain = match seg_iter.peek().copied() {
+                Some(next_seg) => plains.range(number..next_seg).next().is_some(),
+                None => plains.range(number..).next().is_some(),
+            };
+            if !has_candidate_plain {
+                continue;
+            }
+            match load_index(directory, number) {
+                Ok(loaded) => {
+                    let leftovers: Vec<&String> = loaded
+                        .body
+                        .sources
+                        .iter()
+                        .filter(|source| plain_names.contains(source.as_str()))
+                        .collect();
+                    if leftovers.is_empty() {
+                        continue;
                     }
-                } else {
-                    remove(segment_name(number))?;
-                    remove(index_name(number))?;
-                }
-            }
-            Err(SegmentError::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error);
-            }
-            Err(_) => {
-                if plains.contains(&number) {
-                    remove(segment_name(number))?;
-                    remove(index_name(number))?;
                     outcome.changed = true;
+                    if verify_segment_file(&directory.join(segment_name(number)), &loaded.body)? {
+                        for source in leftovers {
+                            remove(source.clone())?;
+                        }
+                    } else {
+                        remove(segment_name(number))?;
+                        remove(index_name(number))?;
+                    }
+                }
+                Err(SegmentError::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error);
+                }
+                Err(_) => {
+                    if plains.contains(&number) {
+                        remove(segment_name(number))?;
+                        remove(index_name(number))?;
+                        outcome.changed = true;
+                    }
                 }
             }
         }
@@ -2303,6 +2313,73 @@ mod tests {
             }
         }
         assert!(directory.join("events.corrupt.test.seg").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reconcile_directory_skips_segments_without_candidate_plains_and_cleans_leftovers() {
+        let directory = temp_dir();
+        let events = history(60);
+        write_plain(&directory, "events.000001.jsonl", &events[..20]);
+        write_plain(&directory, "events.000002.jsonl", &events[20..40]);
+        write_plain(&directory, "events.000003.jsonl", &events[40..]);
+
+        let seg1 = build_from_plain(
+            &directory,
+            CONVERSATION,
+            1,
+            &[
+                "events.000001.jsonl".to_owned(),
+                "events.000002.jsonl".to_owned(),
+            ],
+            1,
+            &SealPolicy::default(),
+        )
+        .unwrap();
+        commit_prepared(&directory, &seg1, Some(CommitStep::FirstSourceRemoved)).unwrap();
+        let seg3 = build_from_plain(
+            &directory,
+            CONVERSATION,
+            3,
+            &["events.000003.jsonl".to_owned()],
+            41,
+            &SealPolicy::default(),
+        )
+        .unwrap();
+        commit_prepared(&directory, &seg3, None).unwrap();
+
+        // `events.000002.jsonl` is a leftover source of segment 1 (`1..3`).
+        // Also leave an orphaned `.idx` and a `.seal.` temp file.
+        assert!(directory.join("events.000002.jsonl").exists());
+        std::fs::write(directory.join("events.000099.idx"), b"{}").unwrap();
+        std::fs::write(directory.join(format!("{SEAL_TEMP_PREFIX}stale")), b"tmp").unwrap();
+
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(outcome.changed);
+        assert!(!directory.join("events.000002.jsonl").exists());
+        assert!(!directory.join("events.000099.idx").exists());
+        assert!(!directory.join(format!("{SEAL_TEMP_PREFIX}stale")).exists());
+        assert!(directory.join("events.000001.seg").exists());
+        assert!(directory.join("events.000003.seg").exists());
+
+        // With no `.jsonl` files left, `reconcile_directory` skips the per-segment
+        // `load_index()` loop completely — corrupting segment 3's `.idx` leaves it
+        // untouched for salvage and reports no changes.
+        std::fs::write(directory.join("events.000003.idx"), b"corrupt").unwrap();
+        let clean = reconcile_directory(&directory, false).unwrap();
+        assert!(!clean.changed);
+        assert!(directory.join("events.000003.seg").exists());
+
+        // When a plain file of segment 3's number DOES exist alongside its corrupt
+        // `.idx`, segment 3 falls in range and the corrupt `.seg`/`.idx` pair is removed.
+        write_plain(&directory, "events.000003.jsonl", &events[40..]);
+        let repaired = reconcile_directory(&directory, false).unwrap();
+        assert!(repaired.changed);
+        assert!(!directory.join("events.000003.seg").exists());
+        assert!(!directory.join("events.000003.idx").exists());
+        assert!(directory.join("events.000003.jsonl").exists());
+        assert!(directory.join("events.000001.seg").exists());
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 
