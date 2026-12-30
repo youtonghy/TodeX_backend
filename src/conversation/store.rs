@@ -194,7 +194,7 @@ pub struct ConversationStore {
     locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// Replay indexes, LRU-bounded. Only touched under the conversation
     /// lock and never held across an await.
-    indexes: Arc<std::sync::Mutex<LruCache<String, JournalIndex>>>,
+    indexes: Arc<std::sync::Mutex<LruCache<String, Arc<JournalIndex>>>>,
     tails: Arc<LruMap<JournalTail>>,
     /// Journal file listings, so appends need one `stat` of the active file
     /// instead of a directory listing. Only touched under the conversation
@@ -229,6 +229,14 @@ pub struct ConversationStore {
     /// [`Self::fail_next_manifest_write`]).
     #[cfg(test)]
     manifest_write_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test hook: the next `snapshot.json` write fails (see
+    /// [`Self::fail_next_snapshot_write`]).
+    #[cfg(test)]
+    snapshot_write_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test hook: counts how many times `persist_manifest_locked` actually
+    /// attempted to write/check-write `snapshot.json` (0 on intact warm hits).
+    #[cfg(test)]
+    snapshot_write_attempts: Arc<std::sync::atomic::AtomicUsize>,
     /// Open streaming-text merge window per conversation. Opened, replaced
     /// and flushed only while the conversation lock is held, so any other
     /// write flushes it first and journal order matches emission order;
@@ -293,6 +301,48 @@ pub use listing::ConversationListSnapshot;
 pub(super) use replay::PageBudget;
 pub use replay::ReplayDetail;
 
+/// Lightweight metadata fingerprint of `snapshot.json`, used to detect
+/// external deletion or modification with a single `stat` (no file reads).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SnapshotStamp {
+    pub(super) len: u64,
+    pub(super) modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    pub(super) dev: u64,
+    #[cfg(unix)]
+    pub(super) ino: u64,
+}
+
+impl SnapshotStamp {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            })
+        }
+    }
+
+    pub(super) async fn read(path: &Path) -> Option<Self> {
+        let metadata = tokio::fs::metadata(path).await.ok()?;
+        Self::from_metadata(&metadata)
+    }
+}
+
 pub(super) struct CachedManifest {
     pub(super) manifest: ConversationManifest,
     /// The entry is newer than `manifest.json`. Only appends that keep the
@@ -304,6 +354,12 @@ pub(super) struct CachedManifest {
     /// metadata-only manifest writes skip rewriting an unchanged snapshot.
     /// `None` on cold cache load until verified or written in this process.
     pub(super) persisted_snapshot: Option<ConversationSnapshot>,
+    /// Lightweight `stat` stamp of `snapshot.json` when `persisted_snapshot`
+    /// was last written or verified, so external deletion or modification is
+    /// caught without reading the file.
+    pub(super) snapshot_stamp: Option<SnapshotStamp>,
+    /// `snapshot.json` write failed or needs repair on the next flush.
+    pub(super) snapshot_dirty: bool,
 }
 
 /// One journal file in sequence order: a sealed `events.NNNNNN.seg`, a
@@ -410,10 +466,14 @@ impl ConversationStore {
             digest_idx_fallback_reads: Arc::default(),
             #[cfg(test)]
             manifest_write_fault: Arc::default(),
+            #[cfg(test)]
+            snapshot_write_fault: Arc::default(),
+            #[cfg(test)]
+            snapshot_write_attempts: Arc::default(),
         })
     }
 
-    fn index_cache(&self) -> std::sync::MutexGuard<'_, LruCache<String, JournalIndex>> {
+    fn index_cache(&self) -> std::sync::MutexGuard<'_, LruCache<String, Arc<JournalIndex>>> {
         self.indexes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -424,7 +484,13 @@ impl ConversationStore {
         conversation_id: &str,
         read: impl FnOnce(&JournalIndex) -> R,
     ) -> Option<R> {
-        self.index_cache().get(conversation_id).map(read)
+        self.index_cache()
+            .get(conversation_id)
+            .map(|index| read(index))
+    }
+
+    fn index_arc(&self, conversation_id: &str) -> Option<Arc<JournalIndex>> {
+        self.index_cache().get(conversation_id).cloned()
     }
 
     fn index_update<R>(
@@ -432,11 +498,16 @@ impl ConversationStore {
         conversation_id: &str,
         update: impl FnOnce(&mut JournalIndex) -> R,
     ) -> Option<R> {
-        self.index_cache().get_mut(conversation_id).map(update)
+        self.index_cache()
+            .get_mut(conversation_id)
+            .map(|index| update(Arc::make_mut(index)))
     }
 
-    fn index_put(&self, conversation_id: &str, index: JournalIndex) {
-        self.index_cache().put(conversation_id.to_owned(), index);
+    fn index_put(&self, conversation_id: &str, index: JournalIndex) -> Arc<JournalIndex> {
+        let index = Arc::new(index);
+        self.index_cache()
+            .put(conversation_id.to_owned(), Arc::clone(&index));
+        index
     }
 
     /// Drops the replay index and, with it, the cached file listing: every
@@ -814,12 +885,35 @@ async fn rotate_journal(
     if !terminated {
         terminate_journal(&active_path).await?;
     }
-    let next = files
+    let seg_numbers: Vec<u64> = files
+        .iter()
+        .filter(|file| file.is_sealed_segment())
+        .filter_map(JournalFile::number)
+        .collect();
+    let max_from_files = files
         .iter()
         .filter_map(JournalFile::number)
         .max()
-        .unwrap_or(0)
-        + 1;
+        .unwrap_or(0);
+    // Sealed segments may have merged multiple plaintext shards (e.g.
+    // `events.000001.jsonl` + `events.000002.jsonl` -> `events.000001.seg`).
+    // Account for consumed source numbers in existing `.idx` files so the next
+    // rotation never reuses a filename listed in an earlier segment's `sources`.
+    let max_from_sources = if seg_numbers.is_empty() {
+        0
+    } else {
+        let dir = directory.to_owned();
+        tokio::task::spawn_blocking(move || {
+            seg_numbers
+                .into_iter()
+                .filter_map(|number| segment::index_max_source_number(&dir, number))
+                .max()
+                .unwrap_or(0)
+        })
+        .await
+        .map_err(blocking_error)?
+    };
+    let next = max_from_files.max(max_from_sources) + 1;
     let sealed_name = format!("events.{next:06}.jsonl");
     let sealed_path = directory.join(&sealed_name);
     // Taken before the rename, which keeps size and mtime, so nothing after

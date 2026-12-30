@@ -551,7 +551,7 @@ impl ConversationStore {
     pub(super) async fn validate_journal_locked(
         &self,
         conversation_id: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<Arc<JournalIndex>, AppError> {
         let directory = self.directory(conversation_id)?;
         for _ in 0..4 {
             let files = self.files_locked(conversation_id, &directory).await?;
@@ -673,7 +673,7 @@ impl ConversationStore {
                     self.tails.remove(conversation_id);
                 }
             }
-            self.index_put(
+            let index = self.index_put(
                 conversation_id,
                 JournalIndex {
                     files,
@@ -681,7 +681,7 @@ impl ConversationStore {
                     fully_validated: true,
                 },
             );
-            return Ok(());
+            return Ok(index);
         }
         Err(AppError::Conflict(format!(
             "conversation {conversation_id} journal kept changing while it was repaired"
@@ -925,7 +925,10 @@ impl ConversationStore {
         }
         const INITIAL_TAIL_WINDOW: u64 = 64 * 1024;
         let path = directory.join(&last.name);
-        let max_window = (MAX_RECORD_LINE_BYTES as u64).min(last.bytes);
+        // Allow +2 bytes over MAX_RECORD_LINE_BYTES so a final record filling
+        // MAX_RECORD_LINE_BYTES still fits together with its preceding '\n'
+        // delimiter and optional trailing '\n'.
+        let max_window = (MAX_RECORD_LINE_BYTES as u64 + 2).min(last.bytes);
         let mut window = INITIAL_TAIL_WINDOW.min(max_window);
         let mut file = tokio::fs::File::open(&path).await?;
         let mut raw = Vec::new();
@@ -959,15 +962,30 @@ impl ConversationStore {
                     let start = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
                     (start, start + trimmed.len())
                 });
-            if line_range.is_none() && window < max_window {
-                window = window.saturating_mul(4).min(max_window);
-                continue;
+            if line_range.is_none() {
+                if window < max_window {
+                    window = window.saturating_mul(4).min(max_window);
+                    continue;
+                }
+                if window < last.bytes {
+                    // We did not scan the full file and discarding the partial
+                    // leading line left no non-empty record: fall back via Err
+                    // instead of treating a non-empty journal as empty.
+                    return Err(AppError::InvalidRequest(
+                        "conversation journal event exceeds the payload limit".to_owned(),
+                    ));
+                }
             }
             break (line_range, terminated);
         };
         let Some((start, end)) = line_range else {
             return Ok((None, terminated));
         };
+        if end - start > MAX_RECORD_LINE_BYTES {
+            return Err(AppError::InvalidRequest(
+                "conversation journal event exceeds the payload limit".to_owned(),
+            ));
+        }
         let line = &raw[start..end];
         let event = decode_journal_record(line, conversation_id).map_err(|error| {
             AppError::InvalidRequest(format!(

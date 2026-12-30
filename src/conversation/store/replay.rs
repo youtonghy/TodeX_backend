@@ -431,7 +431,8 @@ impl ConversationStore {
                     .ephemeral_replay(conversation_id, sequence - 1, 1)?
                     .events;
                 let Some(event) = read.into_iter().find(|event| {
-                    event.sequence == sequence && crate::conversation::digest::is_user_message(event)
+                    event.sequence == sequence
+                        && crate::conversation::digest::is_user_message(event)
                 }) else {
                     first_read = index;
                     continue;
@@ -446,11 +447,12 @@ impl ConversationStore {
             events.reverse();
             (events, serde_json::Map::new(), first_read)
         } else {
-            let directory = self.replay_journal(conversation_id).await?;
+            let (directory, index) = self.replay_journal_with_index(conversation_id).await?;
             let (events, frames, rel_first_read) = self
                 .read_user_messages_batch(
                     conversation_id,
                     &directory,
+                    index,
                     &sequences[start..end],
                     detail,
                 )
@@ -472,45 +474,80 @@ impl ConversationStore {
     }
 
     /// Batched sparse reader for [`Self::user_messages`]: reads `target_sequences`
-    /// newest-first in a single blocking pass per attempt while preserving the
-    /// exact 3-attempt self-healing retry semantics of [`Self::read_indexed_page`].
+    /// newest-first in a single blocking pass per attempt under the ~8 MiB
+    /// (`MAX_REPLAY_PAGE_BYTES`) byte-budget estimate matching
+    /// [`Self::read_plain_slice`] / [`Self::read_sealed_slice`] (on-disk v3 line
+    /// bytes plus estimated base64 sealed-frame or copied-frame bytes). Holds an
+    /// owned `Arc<JournalIndex>` so concurrent evictions from the global
+    /// 64-entry index cache can never turn targets into `OutOfBounds`, and gives
+    /// each distinct corrupt segment up to 3 salvage attempts (plus up to 3
+    /// plain validations) so a page spanning multiple corrupt segments heals
+    /// all of them while terminating cleanly on persistent corruption.
     async fn read_user_messages_batch(
         &self,
         conversation_id: &str,
         directory: &Path,
+        mut index: Arc<JournalIndex>,
         target_sequences: &[u64],
         detail: ReplayDetail,
-    ) -> Result<(Vec<ConversationEvent>, serde_json::Map<String, Value>, usize), AppError> {
+    ) -> Result<
+        (
+            Vec<ConversationEvent>,
+            serde_json::Map<String, Value>,
+            usize,
+        ),
+        AppError,
+    > {
         if target_sequences.is_empty() {
             return Ok((Vec::new(), serde_json::Map::new(), 0));
         }
-        let mut attempt = 0;
+        let mut sealed_attempts: HashMap<u64, u8> = HashMap::new();
+        let mut plain_attempts: u8 = 0;
         loop {
-            attempt += 1;
             let error = match self
-                .read_user_messages_attempt(conversation_id, directory, target_sequences, detail)
+                .read_user_messages_attempt(
+                    conversation_id,
+                    directory,
+                    &index,
+                    target_sequences,
+                    detail,
+                )
                 .await
             {
                 Ok(result) => return Ok(result),
                 Err(error) => error,
             };
             match error {
-                PageError::Sealed(number, error) if attempt < 3 => {
-                    tracing::warn!(conversation_id, number, error = %error, "unreadable sealed journal segment; salvaging it");
-                    self.salvage_segment_locked(conversation_id, directory, number)
-                        .await?;
-                    self.replay_journal(conversation_id).await?;
+                PageError::Sealed(number, error) => {
+                    let attempts = sealed_attempts.entry(number).or_insert(0);
+                    *attempts += 1;
+                    if *attempts <= 3 {
+                        tracing::warn!(
+                            conversation_id,
+                            number,
+                            error = %error,
+                            "unreadable sealed journal segment; salvaging it"
+                        );
+                        self.salvage_segment_locked(conversation_id, directory, number)
+                            .await?;
+                        (_, index) = self.replay_journal_with_index(conversation_id).await?;
+                    } else {
+                        return Err(error);
+                    }
                 }
-                PageError::Plain(error)
-                    if attempt < 3
-                        && !self
-                            .index_get(conversation_id, |index| index.fully_validated)
-                            .unwrap_or(true) =>
-                {
-                    tracing::warn!(conversation_id, error = %error, "unreadable record behind the fast journal index; running full validation");
-                    self.validate_journal_locked(conversation_id).await?;
+                PageError::Plain(error) => {
+                    plain_attempts += 1;
+                    if plain_attempts <= 3 && !index.fully_validated {
+                        tracing::warn!(
+                            conversation_id,
+                            error = %error,
+                            "unreadable record behind the fast journal index; running full validation"
+                        );
+                        index = self.validate_journal_locked(conversation_id).await?;
+                    } else {
+                        return Err(error);
+                    }
                 }
-                PageError::Plain(error) | PageError::Sealed(_, error) => return Err(error),
             }
         }
     }
@@ -519,63 +556,56 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
         directory: &Path,
+        index: &JournalIndex,
         target_sequences: &[u64],
         detail: ReplayDetail,
-    ) -> Result<(Vec<ConversationEvent>, serde_json::Map<String, Value>, usize), PageError> {
+    ) -> Result<
+        (
+            Vec<ConversationEvent>,
+            serde_json::Map<String, Value>,
+            usize,
+        ),
+        PageError,
+    > {
         enum UserMessageLocation {
             OutOfBounds,
-            Sealed {
-                segment: Arc<SealedSegment>,
-            },
-            Plain {
-                name: String,
-                offset: (u64, u64),
-            },
+            Sealed { segment: Arc<SealedSegment> },
+            Plain { name: String, offset: (u64, u64) },
         }
 
+        // Resolve every target sequence against the owned index BEFORE any
+        // `.await` so global index cache evictions cannot drop locations.
+        let targets: Vec<(u64, UserMessageLocation)> = target_sequences
+            .iter()
+            .copied()
+            .map(|sequence| {
+                let part_pos = index
+                    .parts
+                    .partition_point(|part| part.first() + part.count() <= sequence);
+                let location = match index.parts.get(part_pos) {
+                    Some(IndexPart::Sealed(segment))
+                        if segment.count() > 0 && sequence >= segment.first =>
+                    {
+                        UserMessageLocation::Sealed {
+                            segment: Arc::clone(segment),
+                        }
+                    }
+                    Some(IndexPart::Plain {
+                        file,
+                        first,
+                        offsets,
+                    }) if !offsets.is_empty() && sequence >= *first => UserMessageLocation::Plain {
+                        name: index.files[*file].name.clone(),
+                        offset: offsets[(sequence - *first) as usize],
+                    },
+                    _ => UserMessageLocation::OutOfBounds,
+                };
+                (sequence, location)
+            })
+            .collect();
         let has_copied_frames = tokio::fs::metadata(directory.join(COPIED_FRAMES_DIR))
             .await
             .is_ok_and(|metadata| metadata.is_dir());
-        let targets: Vec<(u64, UserMessageLocation)> = self
-            .index_get(conversation_id, |index| {
-                target_sequences
-                    .iter()
-                    .copied()
-                    .map(|sequence| {
-                        let part_pos = index
-                            .parts
-                            .partition_point(|part| part.first() + part.count() <= sequence);
-                        let location = match index.parts.get(part_pos) {
-                            Some(IndexPart::Sealed(segment))
-                                if segment.count() > 0 && sequence >= segment.first =>
-                            {
-                                UserMessageLocation::Sealed {
-                                    segment: Arc::clone(segment),
-                                }
-                            }
-                            Some(IndexPart::Plain {
-                                file,
-                                first,
-                                offsets,
-                            }) if !offsets.is_empty() && sequence >= *first => {
-                                UserMessageLocation::Plain {
-                                    name: index.files[*file].name.clone(),
-                                    offset: offsets[(sequence - *first) as usize],
-                                }
-                            }
-                            _ => UserMessageLocation::OutOfBounds,
-                        };
-                        (sequence, location)
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                target_sequences
-                    .iter()
-                    .copied()
-                    .map(|sequence| (sequence, UserMessageLocation::OutOfBounds))
-                    .collect()
-            });
 
         let directory = directory.to_owned();
         let cache = self.frames.clone();
@@ -642,15 +672,10 @@ impl ConversationStore {
                         let reader = match sealed_readers.entry(number) {
                             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::hash_map::Entry::Vacant(entry) => {
-                                let opened =
-                                    SegmentReader::open(&directory, segment, &cache, &id).map_err(
-                                        |error| {
-                                            PageError::Sealed(
-                                                number,
-                                                segment_error(&id, number, error),
-                                            )
-                                        },
-                                    )?;
+                                let opened = SegmentReader::open(&directory, segment, &cache, &id)
+                                    .map_err(|error| {
+                                        PageError::Sealed(number, segment_error(&id, number, error))
+                                    })?;
                                 entry.insert(opened)
                             }
                         };

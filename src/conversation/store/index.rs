@@ -203,31 +203,21 @@ impl ConversationStore {
             return Ok(read(&digest));
         }
         self.digests.remove(conversation_id);
-        let index_files =
-            |store: &Self| store.index_get(conversation_id, |index| index.files.clone());
         // One pass normally suffices; a second follows a salvage rewrite.
         for _ in 0..3 {
-            let (directory, mut sealed_digests) =
+            let (directory, index, mut sealed_digests) =
                 self.replay_journal_inner(conversation_id, true).await?;
-            let Some(start_files) = index_files(self) else {
-                return Err(AppError::InvalidRequest(format!(
-                    "conversation {conversation_id} journal index is missing"
-                )));
-            };
-            let ranges: Vec<(Option<u64>, u64, u64)> = self
-                .index_get(conversation_id, |index| {
-                    index
-                        .parts
-                        .iter()
-                        .map(|part| match part {
-                            IndexPart::Sealed(segment) => {
-                                (Some(segment.number), part.first(), part.count())
-                            }
-                            IndexPart::Plain { .. } => (None, part.first(), part.count()),
-                        })
-                        .collect()
+            let start_files = index.files.clone();
+            let ranges: Vec<(Option<u64>, u64, u64)> = index
+                .parts
+                .iter()
+                .map(|part| match part {
+                    IndexPart::Sealed(segment) => {
+                        (Some(segment.number), part.first(), part.count())
+                    }
+                    IndexPart::Plain { .. } => (None, part.first(), part.count()),
                 })
-                .unwrap_or_default();
+                .collect();
             let mut digest = JournalDigest::default();
             let mut complete = true;
             'parts: for (number, first, count) in ranges {
@@ -271,7 +261,7 @@ impl ConversationStore {
                         )
                         .await?;
                     let (to, events) = (page.to, page.events);
-                    if index_files(self).as_ref() != Some(&start_files) {
+                    if self.files_locked(conversation_id, &directory).await? != start_files {
                         complete = false;
                         break 'parts;
                     }
@@ -284,7 +274,7 @@ impl ConversationStore {
                     from = to;
                 }
             }
-            if complete && index_files(self).as_ref() == Some(&start_files) {
+            if complete && self.files_locked(conversation_id, &directory).await? == start_files {
                 let result = read(&digest);
                 self.digests.insert(
                     conversation_id,
@@ -346,8 +336,18 @@ impl ConversationStore {
     /// the conversation directory replay pages read segments from.
     /// Callers hold the conversation lock.
     pub(super) async fn replay_journal(&self, conversation_id: &str) -> Result<PathBuf, AppError> {
-        let (directory, _) = self.replay_journal_inner(conversation_id, false).await?;
+        let (directory, _, _) = self.replay_journal_inner(conversation_id, false).await?;
         Ok(directory)
+    }
+
+    /// [`Self::replay_journal`] returning the owned `Arc<JournalIndex>` so
+    /// callers stay immune to concurrent evictions from the global LRU cache.
+    pub(super) async fn replay_journal_with_index(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(PathBuf, Arc<JournalIndex>), AppError> {
+        let (directory, index, _) = self.replay_journal_inner(conversation_id, false).await?;
+        Ok((directory, index))
     }
 
     /// [`Self::replay_journal`] that optionally returns the sealed-segment
@@ -357,7 +357,7 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
         collect_digests: bool,
-    ) -> Result<(PathBuf, HashMap<u64, JournalDigest>), AppError> {
+    ) -> Result<(PathBuf, Arc<JournalIndex>, HashMap<u64, JournalDigest>), AppError> {
         let directory = self.directory(conversation_id)?;
         if !tokio::fs::try_exists(directory.join(MANIFEST_FILE)).await? {
             return Err(AppError::NotFound(format!(
@@ -368,23 +368,23 @@ impl ConversationStore {
         if files.is_empty() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
         }
-        let valid_index = self
-            .index_get(conversation_id, |index| index.files == files)
-            .unwrap_or(false);
-        let mut sealed_digests = HashMap::new();
-        if !valid_index {
-            match self
-                .index_journal_fast(conversation_id, &directory, files, collect_digests)
-                .await?
-            {
-                Some(digests) => sealed_digests = digests,
-                None => {
-                    // Validate and repair once; the index is only a rebuildable cache.
-                    self.validate_journal_locked(conversation_id).await?;
-                }
+        if let Some(index) = self
+            .index_arc(conversation_id)
+            .filter(|index| index.files == files)
+        {
+            return Ok((directory, index, HashMap::new()));
+        }
+        match self
+            .index_journal_fast(conversation_id, &directory, files, collect_digests)
+            .await?
+        {
+            Some((index, digests)) => Ok((directory, index, digests)),
+            None => {
+                // Validate and repair once; the index is only a rebuildable cache.
+                let index = self.validate_journal_locked(conversation_id).await?;
+                Ok((directory, index, HashMap::new()))
             }
         }
-        Ok((directory, sealed_digests))
     }
 
     /// Cold index build without deserializing every record: each sealed
@@ -399,7 +399,7 @@ impl ConversationStore {
         directory: &Path,
         files: Vec<JournalFile>,
         collect_digests: bool,
-    ) -> Result<Option<HashMap<u64, JournalDigest>>, AppError> {
+    ) -> Result<Option<(Arc<JournalIndex>, HashMap<u64, JournalDigest>)>, AppError> {
         let path = directory.to_owned();
         let id = conversation_id.to_owned();
         let scan_files = files.clone();
@@ -426,7 +426,7 @@ impl ConversationStore {
                 },
             );
         }
-        self.index_put(
+        let index = self.index_put(
             conversation_id,
             JournalIndex {
                 files,
@@ -434,6 +434,6 @@ impl ConversationStore {
                 fully_validated: false,
             },
         );
-        Ok(Some(sealed_digests))
+        Ok(Some((index, sealed_digests)))
     }
 }

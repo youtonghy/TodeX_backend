@@ -65,6 +65,7 @@ impl DeltaFragment {
 
 /// The open merge window of one stream. `target` is whatever the owner needs
 /// to write the merged event later (a sink or a publish hub).
+#[derive(Clone)]
 pub struct PendingDelta<T> {
     target: T,
     event_type: String,
@@ -136,6 +137,10 @@ impl<T> PendingDelta<T> {
         }
         self.payload = payload;
         Ok(())
+    }
+
+    pub fn event_type(&self) -> &str {
+        &self.event_type
     }
 
     pub fn into_parts(self) -> (T, String, Value) {

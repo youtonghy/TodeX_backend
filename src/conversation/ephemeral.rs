@@ -111,6 +111,8 @@ impl ConversationStore {
                 dirty: false,
                 flush_scheduled: false,
                 persisted_snapshot: None,
+                snapshot_stamp: None,
+                snapshot_dirty: false,
             },
         );
         self.note_manifest_changed(manifest);

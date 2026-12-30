@@ -470,6 +470,24 @@ pub(super) fn stored_record(
     Ok((event, record))
 }
 
+/// Outcome of a failed [`append_journal_line`] call.
+pub(super) enum JournalWriteError {
+    /// No bytes of the new line remain in the journal (the failure occurred
+    /// before writing, or truncation cleanly restored the pre-append length).
+    RolledBack(std::io::Error),
+    /// The write or post-sync step failed and the on-disk journal state is
+    /// uncertain (e.g. rollback truncation itself failed).
+    Uncertain(std::io::Error),
+}
+
+impl JournalWriteError {
+    fn into_io(self) -> std::io::Error {
+        match self {
+            Self::RolledBack(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 /// Appends `line` to the active journal file and syncs it, in one blocking
 /// call. A file this append creates is made owner-only and its directory
 /// entry synced before the record is written. Returns the file's metadata
@@ -486,20 +504,26 @@ pub(super) fn append_journal_line(
     created: bool,
     line: &[u8],
     fault: Option<usize>,
-) -> std::io::Result<std::fs::Metadata> {
+) -> Result<std::fs::Metadata, JournalWriteError> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
+        .open(path)
+        .map_err(JournalWriteError::RolledBack)?;
     if created {
-        crate::secure_fs::set_owner_only(path, false)?;
+        crate::secure_fs::set_owner_only(path, false).map_err(JournalWriteError::RolledBack)?;
         #[cfg(unix)]
-        std::fs::File::open(directory)?.sync_all()?;
+        std::fs::File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .map_err(JournalWriteError::RolledBack)?;
     }
     #[cfg(not(unix))]
     let _ = directory;
-    let length = file.metadata()?.len();
+    let length = file
+        .metadata()
+        .map_err(JournalWriteError::RolledBack)?
+        .len();
     let mut write = || {
         if let Some(stored) = fault {
             file.write_all(&line[..stored.min(line.len())])?;
@@ -518,16 +542,21 @@ pub(super) fn append_journal_line(
                 file.set_len(length)?;
                 file.sync_data()
             });
-        if let Err(cut) = cut {
-            tracing::error!(
-                path = %path.display(),
-                error = %cut,
-                "could not cut a failed conversation journal write back off; recovery quarantines it"
-            );
-        }
-        return Err(error);
+        return match cut {
+            Ok(()) => Err(JournalWriteError::RolledBack(error)),
+            Err(cut) => {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %cut,
+                    "could not cut a failed conversation journal write back off; recovery quarantines it"
+                );
+                Err(JournalWriteError::Uncertain(error))
+            }
+        };
     }
-    file.metadata()
+    // `sync_data()` already succeeded; if reading metadata fails now, the
+    // committed state on disk is uncertain.
+    file.metadata().map_err(JournalWriteError::Uncertain)
 }
 
 /// Hub assignment for [`ConversationStore::append_batch_locked`].
@@ -543,7 +572,10 @@ pub(in crate::conversation) enum BatchHubs<'a> {
 }
 
 impl<'a> BatchHubs<'a> {
-    pub(in crate::conversation) fn for_index(&self, index: usize) -> Option<&'a ConversationEventHub> {
+    pub(in crate::conversation) fn for_index(
+        &self,
+        index: usize,
+    ) -> Option<&'a ConversationEventHub> {
         match self {
             Self::Uniform(hub) => *hub,
             Self::Split { first, rest } => {
@@ -635,7 +667,9 @@ impl ConversationStore {
                 .take_or_flush_pending_delta_locked(&conversation_id)
                 .await?
             {
-                Some((delta_hub, delta_type, delta_payload)) => {
+                Some(pending) => {
+                    let backup = pending.clone();
+                    let (delta_hub, delta_type, delta_payload) = pending.delta.into_parts();
                     let mut batch = Vec::with_capacity(events.len() + 1);
                     batch.push((delta_type, delta_payload));
                     batch.extend(events);
@@ -647,6 +681,7 @@ impl ConversationStore {
                                 first: delta_hub.as_ref(),
                                 rest: Some(&hub),
                             },
+                            Some(backup),
                         )
                         .await?;
                     appended.remove(0);
@@ -658,6 +693,7 @@ impl ConversationStore {
                             &conversation_id,
                             events,
                             BatchHubs::Uniform(Some(&hub)),
+                            None,
                         )
                         .await
                 }
@@ -756,7 +792,7 @@ impl ConversationStore {
         let dirty: Vec<String> = self
             .manifests
             .iter()
-            .filter(|entry| entry.dirty)
+            .filter(|entry| entry.dirty || entry.snapshot_dirty)
             .map(|entry| entry.key().clone())
             .collect();
         for conversation_id in dirty {
@@ -784,6 +820,15 @@ impl ConversationStore {
         }
     }
 
+    /// Restores a previously accepted pending delta when its journal write was
+    /// cleanly rolled back before commit (unless a newer delta already replaced
+    /// it). Callers hold the conversation lock.
+    pub(super) fn restore_pending_delta_locked(&self, conversation_id: &str, pending: StoreDelta) {
+        self.pending_deltas
+            .entry(conversation_id.to_owned())
+            .or_insert(pending);
+    }
+
     /// Callers hold the conversation lock.
     pub(super) async fn flush_pending_delta_locked(
         &self,
@@ -792,10 +837,16 @@ impl ConversationStore {
         let Some((_, pending)) = self.pending_deltas.remove(conversation_id) else {
             return Ok(());
         };
+        let backup = pending.clone();
         let (hub, event_type, payload) = pending.delta.into_parts();
-        self.append_locked(conversation_id, event_type, payload, hub.as_ref())
-            .await
-            .map(|_| ())
+        self.append_batch_locked(
+            conversation_id,
+            vec![(event_type, payload)],
+            BatchHubs::Uniform(hub.as_ref()),
+            Some(backup),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Takes a pending delta so it can be batched ahead of the caller's
@@ -806,22 +857,23 @@ impl ConversationStore {
     pub(super) async fn take_or_flush_pending_delta_locked(
         &self,
         conversation_id: &str,
-    ) -> Result<Option<(Option<ConversationEventHub>, String, Value)>, AppError> {
+    ) -> Result<Option<StoreDelta>, AppError> {
         let Some((_, pending)) = self.pending_deltas.remove(conversation_id) else {
             return Ok(None);
         };
-        let (delta_hub, delta_type, delta_payload) = pending.delta.into_parts();
-        if may_change_status(&delta_type) {
-            self.append_locked(
+        if may_change_status(pending.delta.event_type()) {
+            let backup = pending.clone();
+            let (delta_hub, delta_type, delta_payload) = pending.delta.into_parts();
+            self.append_batch_locked(
                 conversation_id,
-                delta_type,
-                delta_payload,
-                delta_hub.as_ref(),
+                vec![(delta_type, delta_payload)],
+                BatchHubs::Uniform(delta_hub.as_ref()),
+                Some(backup),
             )
             .await?;
             return Ok(None);
         }
-        Ok(Some((delta_hub, delta_type, delta_payload)))
+        Ok(Some(pending))
     }
 
     pub(super) async fn append_inner(
@@ -843,7 +895,9 @@ impl ConversationStore {
                 .take_or_flush_pending_delta_locked(&conversation_id)
                 .await?
             {
-                Some((delta_hub, delta_type, delta_payload)) => {
+                Some(pending) => {
+                    let backup = pending.clone();
+                    let (delta_hub, delta_type, delta_payload) = pending.delta.into_parts();
                     let mut events = store
                         .append_batch_locked(
                             &conversation_id,
@@ -852,6 +906,7 @@ impl ConversationStore {
                                 first: delta_hub.as_ref(),
                                 rest: hub.as_ref(),
                             },
+                            Some(backup),
                         )
                         .await?;
                     Ok(events.pop().expect("caller event was appended"))
@@ -890,6 +945,7 @@ impl ConversationStore {
                 conversation_id,
                 vec![(event_type, payload)],
                 BatchHubs::Uniform(hub),
+                None,
             )
             .await?;
         Ok(events.pop().expect("one event was appended"))
@@ -897,238 +953,304 @@ impl ConversationStore {
 
     /// Appends `entries` as consecutive records in one journal write and
     /// sync. Callers hold the conversation lock and pass at least one entry.
+    ///
+    /// Outcomes are strictly separated:
+    /// 1. Failure BEFORE journal commit (or a failed write cleanly rolled back
+    ///    to the pre-append length): no hub publish; if `restorable_delta` was
+    ///    merged, it is restored to `self.pending_deltas` (not restored when
+    ///    rollback itself failed so disk state is uncertain).
+    /// 2. Journal write/sync SUCCEEDED and `persist_manifest_locked` FAILED:
+    ///    manifest is marked dirty, all committed events are published to their
+    ///    respective `hubs` in strict sequence order while still holding the
+    ///    conversation lock, and the manifest error is returned.
+    /// 3. Full success: publish all events and return `Ok(events)`.
     pub(super) async fn append_batch_locked(
         &self,
         conversation_id: &str,
         entries: Vec<(String, Value)>,
         hubs: BatchHubs<'_>,
+        restorable_delta: Option<StoreDelta>,
     ) -> Result<Vec<ConversationEvent>, AppError> {
         debug_assert!(!entries.is_empty());
-        let mut prepared = Vec::with_capacity(entries.len());
-        let mut encode_blocking = false;
-        for (event_type, mut payload) in entries {
-            redact_secrets(&mut payload);
-            rename_reserved_encrypted_field(conversation_id, &event_type, &mut payload);
-            if let Some(original_bytes) = cap_tool_output(&event_type, &mut payload) {
-                tracing::debug!(
-                    conversation_id,
-                    original_bytes,
-                    "tool output truncated to its head and tail"
-                );
-            }
-            let bounded = bound_event_payload(&mut payload)?;
-            if let Some(original_bytes) = bounded.original_bytes {
-                tracing::warn!(
-                    conversation_id,
-                    event_type,
-                    original_bytes,
-                    bounded_bytes = bounded.bytes,
-                    "oversized conversation event payload truncated"
-                );
-            }
-            // Safety net: bounding always lands under the budget, so this only
-            // trips if that invariant is ever broken.
-            if bounded.bytes > MAX_EVENT_PAYLOAD_BYTES {
-                return Err(AppError::InvalidRequest(format!(
-                    "conversation event payload exceeds {MAX_EVENT_PAYLOAD_BYTES} bytes"
-                )));
-            }
-            encode_blocking |= bounded.bytes >= BLOCKING_ENCODE_BYTES;
-            prepared.push((event_type, payload));
-        }
-        if self.is_ephemeral(conversation_id) {
-            return self
-                .append_ephemeral_locked(conversation_id, prepared, hubs)
-                .await;
-        }
-        let directory = self.directory(conversation_id)?;
-        let mut manifest = self.get_unlocked(conversation_id).await?;
-        if manifest.legacy_plaintext {
-            // Legacy plaintext history is read-only (§8); every writer that
-            // reaches the journal is refused here as a last line of defence.
-            return Err(AppError::HistoryReadOnly);
-        }
-        let persisted_status = manifest.status;
-        // One directory listing serves the tail check and the write below;
-        // nothing else changes the journal while the lock is held.
-        let mut files = self.files_locked(conversation_id, &directory).await?;
-        let (last_event, mut terminated) = self
-            .read_last_event_in(conversation_id, &directory, &files)
-            .await?;
-        let journal_sequence = last_event.as_ref().map_or(0, |event| event.sequence);
-        if manifest.last_sequence != journal_sequence {
-            // The journal is the commit point, so it wins in both directions.
-            // Behind: appends that keep the status only reach manifest.json
-            // through the debounced flush, so a crash can leave it any number
-            // of events behind. Its status is still right, because every
-            // status change is written before its append returns; only the
-            // newest event can have lost that write to a crash, so it alone
-            // is replayed onto the status. Ahead: tail recovery cut records
-            // off the journal.
-            tracing::warn!(
-                conversation_id,
-                manifest_sequence = manifest.last_sequence,
-                journal_sequence,
-                "conversation manifest disagrees with its journal; following the journal"
-            );
-            if let Some(last_event) = last_event
-                .as_ref()
-                .filter(|_| journal_sequence > manifest.last_sequence)
-            {
-                manifest.status = status_after_conversation_event(manifest.status, last_event);
-                manifest.updated_at = last_event.time;
-            }
-            if journal_sequence < manifest.last_sequence {
-                // The sequences about to be reused were sealed under the
-                // current key and may persist (a quarantine copy, freed
-                // blocks); they must not get a second ciphertext under it.
-                self.abandon_record_key(conversation_id).await;
-            }
-            manifest.last_sequence = journal_sequence;
-        }
-        let events = prepared
-            .into_iter()
-            .zip(1_u64..)
-            .map(|((event_type, payload), offset)| {
-                let mut event = ConversationEvent::new(
-                    conversation_id,
-                    manifest.last_sequence.saturating_add(offset),
-                    event_type,
-                    payload,
-                );
-                event.provider = Some(manifest.provider);
-                // v3 records store microseconds; the published event matches
-                // what a later replay decodes.
-                event.time = truncate_to_micros(event.time);
-                event
-            })
-            .collect::<Vec<_>>();
-        let event_path = directory.join(EVENTS_FILE);
-        // A torn final record (a write interrupted before its newline) must
-        // be closed before anything else is appended. When it is the active
-        // file's tail the separator is prepended to the new line below; when
-        // a sealed plaintext file owns it (the active file is missing or
-        // empty) it is terminated in place so the records never glue across
-        // the file boundary. Sealed `.seg` files are always complete.
-        if !terminated {
-            match files.iter().rev().find(|file| file.bytes > 0) {
-                Some(file) if file.name == EVENTS_FILE || file.is_sealed_segment() => {
-                    // Handled by the separator prepended to `line` below.
+        // Outcome 1 helper: any error before `append_journal_line` never
+        // modified the journal, so a merged pending delta can be restored.
+        let prepared_result: Result<(Vec<(String, Value)>, bool), AppError> = (|| {
+            let mut prepared = Vec::with_capacity(entries.len());
+            let mut encode_blocking = false;
+            for (event_type, mut payload) in entries {
+                redact_secrets(&mut payload);
+                rename_reserved_encrypted_field(conversation_id, &event_type, &mut payload);
+                if let Some(original_bytes) = cap_tool_output(&event_type, &mut payload) {
+                    tracing::debug!(
+                        conversation_id,
+                        original_bytes,
+                        "tool output truncated to its head and tail"
+                    );
                 }
-                Some(file) => {
-                    terminate_journal(&directory.join(&file.name)).await?;
-                    // The sealed file grew by its newline; list it again.
-                    self.file_lists.remove(conversation_id);
-                    files = self.files_locked(conversation_id, &directory).await?;
-                    terminated = true;
-                }
-                None => terminated = true,
-            }
-        }
-        // A DEK about to be replaced for its age is sealed out together with
-        // its records (when the active file is worth a segment): the
-        // segment is built while the key is still in memory, instead of
-        // ending up passthrough if the daemon restarts first.
-        let key_expiring = match (&self.history, self.proactive_seal_min_bytes()) {
-            (Some(keys), Some(min_bytes))
-                if files
-                    .last()
-                    .is_some_and(|file| file.name == EVENTS_FILE && file.bytes >= min_bytes) =>
-            {
-                keys.deks().active_key_expired(conversation_id).await
-            }
-            _ => false,
-        };
-        // Nothing may change on disk for a record that cannot be encrypted
-        // (no recipient and no key left in memory): check before rotating.
-        // An expiring key is replaced here, so the key below is already the
-        // fresh file's.
-        let mut key = self.record_key(conversation_id).await?;
-        // Seal the active file once it passed its target size and start a
-        // fresh `events.jsonl`. Sealing only renames the active file, so a
-        // matching cached index survives by retagging its file list: the
-        // sealed file holds exactly the bytes the active file held and the
-        // fresh file starts empty. Conversion to a compressed segment runs
-        // in the background.
-        if key_expiring
-            || files.last().is_some_and(|file| {
-                file.name == EVENTS_FILE && file.bytes >= journal_segment_bytes()
-            })
-        {
-            let previous = files.clone();
-            match rotate_journal(&directory, &files, terminated).await {
-                Ok((sealed, fresh)) => {
-                    *files.last_mut().expect("active segment is present") = sealed;
-                    // Without the fresh file the append below creates it.
-                    files.extend(fresh);
-                    self.index_update(conversation_id, |index| {
-                        if index.files == previous {
-                            index.files = files.clone();
-                        }
-                    });
-                    self.digests.with(conversation_id, |cached| {
-                        if cached.files == previous {
-                            cached.files = files.clone();
-                        }
-                    });
-                    terminated = true;
-                    self.maintenance.request(conversation_id);
-                    // Each DEK's records normally stay inside one sealed
-                    // file, which is what lets the seal converter repack
-                    // them and then drop the key. A key that expired was
-                    // just replaced by one that has sealed nothing yet. When
-                    // no new key can be had (every recipient revoked), the
-                    // running turn continues under the previous key in the
-                    // fresh file; the converter keeps that key until the
-                    // fresh file is sealed too (`release_repacked_locked`).
-                    if let Some(keys) = self.history.as_ref().filter(|_| !key_expiring) {
-                        keys.deks().rotate(conversation_id).await;
-                        key = self.record_key(conversation_id).await?;
-                    }
-                }
-                Err(error) => {
-                    // The active file has no size limit, so a failed seal
-                    // (the file locked by a scanner, say) must not cost a
-                    // running turn its event: keep appending to it, under
-                    // its key, and try again on the next append.
+                let bounded = bound_event_payload(&mut payload)?;
+                if let Some(original_bytes) = bounded.original_bytes {
                     tracing::warn!(
                         conversation_id,
-                        error = %error,
-                        "could not seal the active conversation journal; appending to it"
+                        event_type,
+                        original_bytes,
+                        bounded_bytes = bounded.bytes,
+                        "oversized conversation event payload truncated"
                     );
-                    if !terminated {
-                        // The attempt may have closed the torn record
-                        // already; the separator below must match the file.
+                }
+                // Safety net: bounding always lands under the budget, so this only
+                // trips if that invariant is ever broken.
+                if bounded.bytes > MAX_EVENT_PAYLOAD_BYTES {
+                    return Err(AppError::InvalidRequest(format!(
+                        "conversation event payload exceeds {MAX_EVENT_PAYLOAD_BYTES} bytes"
+                    )));
+                }
+                encode_blocking |= bounded.bytes >= BLOCKING_ENCODE_BYTES;
+                prepared.push((event_type, payload));
+            }
+            Ok((prepared, encode_blocking))
+        })();
+        let (prepared, encode_blocking) = match prepared_result {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(pending) = restorable_delta {
+                    self.restore_pending_delta_locked(conversation_id, pending);
+                }
+                return Err(error);
+            }
+        };
+        if self.is_ephemeral(conversation_id) {
+            return match self
+                .append_ephemeral_locked(conversation_id, prepared, hubs)
+                .await
+            {
+                Ok(events) => Ok(events),
+                Err(error) => {
+                    if let Some(pending) = restorable_delta {
+                        self.restore_pending_delta_locked(conversation_id, pending);
+                    }
+                    Err(error)
+                }
+            };
+        }
+        let pre_write = async {
+            let directory = self.directory(conversation_id)?;
+            let mut manifest = self.get_unlocked(conversation_id).await?;
+            if manifest.legacy_plaintext {
+                // Legacy plaintext history is read-only (§8); every writer that
+                // reaches the journal is refused here as a last line of defence.
+                return Err(AppError::HistoryReadOnly);
+            }
+            let persisted_status = manifest.status;
+            // One directory listing serves the tail check and the write below;
+            // nothing else changes the journal while the lock is held.
+            let mut files = self.files_locked(conversation_id, &directory).await?;
+            let (last_event, mut terminated) = self
+                .read_last_event_in(conversation_id, &directory, &files)
+                .await?;
+            let journal_sequence = last_event.as_ref().map_or(0, |event| event.sequence);
+            if manifest.last_sequence != journal_sequence {
+                // The journal is the commit point, so it wins in both directions.
+                // Behind: appends that keep the status only reach manifest.json
+                // through the debounced flush, so a crash can leave it any number
+                // of events behind. Its status is still right, because every
+                // status change is written before its append returns; only the
+                // newest event can have lost that write to a crash, so it alone
+                // is replayed onto the status. Ahead: tail recovery cut records
+                // off the journal.
+                tracing::warn!(
+                    conversation_id,
+                    manifest_sequence = manifest.last_sequence,
+                    journal_sequence,
+                    "conversation manifest disagrees with its journal; following the journal"
+                );
+                if let Some(last_event) = last_event
+                    .as_ref()
+                    .filter(|_| journal_sequence > manifest.last_sequence)
+                {
+                    manifest.status = status_after_conversation_event(manifest.status, last_event);
+                    manifest.updated_at = last_event.time;
+                }
+                if journal_sequence < manifest.last_sequence {
+                    // The sequences about to be reused were sealed under the
+                    // current key and may persist (a quarantine copy, freed
+                    // blocks); they must not get a second ciphertext under it.
+                    self.abandon_record_key(conversation_id).await;
+                }
+                manifest.last_sequence = journal_sequence;
+            }
+            let events = prepared
+                .into_iter()
+                .zip(1_u64..)
+                .map(|((event_type, payload), offset)| {
+                    let mut event = ConversationEvent::new(
+                        conversation_id,
+                        manifest.last_sequence.saturating_add(offset),
+                        event_type,
+                        payload,
+                    );
+                    event.provider = Some(manifest.provider);
+                    // v3 records store microseconds; the published event matches
+                    // what a later replay decodes.
+                    event.time = truncate_to_micros(event.time);
+                    event
+                })
+                .collect::<Vec<_>>();
+            let event_path = directory.join(EVENTS_FILE);
+            // A torn final record (a write interrupted before its newline) must
+            // be closed before anything else is appended. When it is the active
+            // file's tail the separator is prepended to the new line below; when
+            // a sealed plaintext file owns it (the active file is missing or
+            // empty) it is terminated in place so the records never glue across
+            // the file boundary. Sealed `.seg` files are always complete.
+            if !terminated {
+                match files.iter().rev().find(|file| file.bytes > 0) {
+                    Some(file) if file.name == EVENTS_FILE || file.is_sealed_segment() => {
+                        // Handled by the separator prepended to `line` below.
+                    }
+                    Some(file) => {
+                        terminate_journal(&directory.join(&file.name)).await?;
+                        // The sealed file grew by its newline; list it again.
+                        self.file_lists.remove(conversation_id);
                         files = self.files_locked(conversation_id, &directory).await?;
-                        terminated = self
-                            .read_last_event_in(conversation_id, &directory, &files)
-                            .await?
-                            .1;
+                        terminated = true;
+                    }
+                    None => terminated = true,
+                }
+            }
+            // A DEK about to be replaced for its age is sealed out together with
+            // its records (when the active file is worth a segment): the
+            // segment is built while the key is still in memory, instead of
+            // ending up passthrough if the daemon restarts first.
+            let key_expiring = match (&self.history, self.proactive_seal_min_bytes()) {
+                (Some(keys), Some(min_bytes))
+                    if files.last().is_some_and(|file| {
+                        file.name == EVENTS_FILE && file.bytes >= min_bytes
+                    }) =>
+                {
+                    keys.deks().active_key_expired(conversation_id).await
+                }
+                _ => false,
+            };
+            // Nothing may change on disk for a record that cannot be encrypted
+            // (no recipient and no key left in memory): check before rotating.
+            // An expiring key is replaced here, so the key below is already the
+            // fresh file's.
+            let mut key = self.record_key(conversation_id).await?;
+            // Seal the active file once it passed its target size and start a
+            // fresh `events.jsonl`. Sealing only renames the active file, so a
+            // matching cached index survives by retagging its file list: the
+            // sealed file holds exactly the bytes the active file held and the
+            // fresh file starts empty. Conversion to a compressed segment runs
+            // in the background.
+            if key_expiring
+                || files.last().is_some_and(|file| {
+                    file.name == EVENTS_FILE && file.bytes >= journal_segment_bytes()
+                })
+            {
+                let previous = files.clone();
+                match rotate_journal(&directory, &files, terminated).await {
+                    Ok((sealed, fresh)) => {
+                        *files.last_mut().expect("active segment is present") = sealed;
+                        // Without the fresh file the append below creates it.
+                        files.extend(fresh);
+                        self.index_update(conversation_id, |index| {
+                            if index.files == previous {
+                                index.files = files.clone();
+                            }
+                        });
+                        self.digests.with(conversation_id, |cached| {
+                            if cached.files == previous {
+                                cached.files = files.clone();
+                            }
+                        });
+                        terminated = true;
+                        self.maintenance.request(conversation_id);
+                        // Each DEK's records normally stay inside one sealed
+                        // file, which is what lets the seal converter repack
+                        // them and then drop the key. A key that expired was
+                        // just replaced by one that has sealed nothing yet. When
+                        // no new key can be had (every recipient revoked), the
+                        // running turn continues under the previous key in the
+                        // fresh file; the converter keeps that key until the
+                        // fresh file is sealed too (`release_repacked_locked`).
+                        if let Some(keys) = self.history.as_ref().filter(|_| !key_expiring) {
+                            keys.deks().rotate(conversation_id).await;
+                            key = self.record_key(conversation_id).await?;
+                        }
+                    }
+                    Err(error) => {
+                        // The active file has no size limit, so a failed seal
+                        // (the file locked by a scanner, say) must not cost a
+                        // running turn its event: keep appending to it, under
+                        // its key, and try again on the next append.
+                        tracing::warn!(
+                            conversation_id,
+                            error = %error,
+                            "could not seal the active conversation journal; appending to it"
+                        );
+                        if !terminated {
+                            // The attempt may have closed the torn record
+                            // already; the separator below must match the file.
+                            files = self.files_locked(conversation_id, &directory).await?;
+                            terminated = self
+                                .read_last_event_in(conversation_id, &directory, &files)
+                                .await?
+                                .1;
+                        }
                     }
                 }
             }
+            // With history encryption on, the record is sealed now — after any
+            // rotation, so it uses the new file's key — and the stored form
+            // (envelope plus `$enc`) is what is journalled, published and
+            // folded into the digest.
+            // Large payloads are sealed and encoded on the blocking pool; the
+            // conversation lock is still held, so journal order is unchanged.
+            // A tap gets its projection of the plaintext, delivered once the
+            // records are committed; it never reaches the journal or the hub.
+            let tapped = self.taps.project(conversation_id, &events);
+            let encode = move || {
+                events
+                    .into_iter()
+                    .map(|event| stored_record(event, key.clone()))
+                    .collect::<Result<Vec<_>, AppError>>()
+            };
+            let stored = if encode_blocking {
+                tokio::task::spawn_blocking(encode)
+                    .await
+                    .map_err(blocking_error)??
+            } else {
+                encode()?
+            };
+            Ok::<_, AppError>((
+                directory,
+                manifest,
+                persisted_status,
+                files,
+                terminated,
+                event_path,
+                tapped,
+                stored,
+            ))
         }
-        // With history encryption on, the record is sealed now — after any
-        // rotation, so it uses the new file's key — and the stored form
-        // (envelope plus `$enc`) is what is journalled, published and
-        // folded into the digest.
-        // Large payloads are sealed and encoded on the blocking pool; the
-        // conversation lock is still held, so journal order is unchanged.
-        // A tap gets its projection of the plaintext, delivered once the
-        // records are committed; it never reaches the journal or the hub.
-        let tapped = self.taps.project(conversation_id, &events);
-        let encode = move || {
-            events
-                .into_iter()
-                .map(|event| stored_record(event, key.clone()))
-                .collect::<Result<Vec<_>, AppError>>()
-        };
-        let stored = if encode_blocking {
-            tokio::task::spawn_blocking(encode)
-                .await
-                .map_err(blocking_error)??
-        } else {
-            encode()?
+        .await;
+        let (
+            directory,
+            mut manifest,
+            persisted_status,
+            mut files,
+            terminated,
+            event_path,
+            tapped,
+            stored,
+        ) = match pre_write {
+            Ok(ready) => ready,
+            Err(error) => {
+                if let Some(pending) = restorable_delta {
+                    self.restore_pending_delta_locked(conversation_id, pending);
+                }
+                return Err(error);
+            }
         };
         // `create` normally made the journal and rotation always creates the
         // fresh active file; only here does a missing one get created, and
@@ -1192,14 +1314,26 @@ impl ConversationStore {
             let fault = None;
             append_journal_line(&write_directory, &event_path, created, &line, fault)
         })
-        .await
-        .map_err(blocking_error)
-        .and_then(|written| written.map_err(AppError::from));
+        .await;
         let metadata = match written {
-            Ok(written) => written,
-            Err(error) => {
+            Ok(Ok(written)) => {
+                // Committed: never restore the merged pending delta.
+                drop(restorable_delta);
+                written
+            }
+            Ok(Err(write_error)) => {
+                let rolled_back = matches!(write_error, JournalWriteError::RolledBack(_));
                 self.abandon_failed_append(conversation_id).await;
-                return Err(error);
+                if rolled_back {
+                    if let Some(pending) = restorable_delta {
+                        self.restore_pending_delta_locked(conversation_id, pending);
+                    }
+                }
+                return Err(AppError::from(write_error.into_io()));
+            }
+            Err(join_error) => {
+                self.abandon_failed_append(conversation_id).await;
+                return Err(blocking_error(join_error));
             }
         };
         let last = files.last_mut().expect("active segment is present");
@@ -1265,15 +1399,23 @@ impl ConversationStore {
         let status_changed = manifest.status != persisted_status;
         let next_status = manifest.status;
         let next_updated_at = manifest.updated_at;
-        if !status_changed {
+        let manifest_result = if !status_changed {
             self.mark_manifest_dirty_locked(manifest);
+            Ok(())
         } else {
-            self.persist_manifest_locked(&manifest).await?;
-        }
+            self.persist_manifest_locked(&manifest).await
+        };
+        // Outcome 2 & 3: the journal commit already succeeded, so publish every
+        // committed event to its hub in strict sequence order while still
+        // holding the conversation lock — even if the manifest mirror write
+        // failed — so live subscribers never miss committed history.
         for (index, event) in events.iter().enumerate() {
             if let Some(hub) = hubs.for_index(index) {
                 hub.publish(event.clone());
             }
+        }
+        if let Err(error) = manifest_result {
+            return Err(error);
         }
         if status_changed {
             self.publish_list_updated(
@@ -1646,6 +1788,19 @@ impl ConversationStore {
     #[cfg(test)]
     pub(super) fn fail_next_manifest_write(&self) {
         self.manifest_write_fault.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the next `snapshot.json` write fail, as a full disk would.
+    #[cfg(test)]
+    pub(super) fn fail_next_snapshot_write(&self) {
+        self.snapshot_write_fault.store(true, Ordering::SeqCst);
+    }
+
+    /// Count of `snapshot.json` write attempts performed by
+    /// `persist_manifest_locked`.
+    #[cfg(test)]
+    pub(super) fn snapshot_write_attempts(&self) -> usize {
+        self.snapshot_write_attempts.load(Ordering::SeqCst)
     }
 
     /// Stop segment commits after `step`, simulating a crash.

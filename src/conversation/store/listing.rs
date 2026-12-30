@@ -38,6 +38,7 @@ pub(super) fn content_etag(bytes: &[u8]) -> String {
     etag
 }
 
+#[derive(Clone)]
 pub(super) struct StoreDelta {
     pub(super) generation: u64,
     pub(super) delta: PendingDelta<Option<ConversationEventHub>>,

@@ -359,6 +359,7 @@ impl ConversationStore {
             let _ = tokio::fs::remove_dir_all(&temporary).await;
             return Err(error);
         }
+        let snapshot_stamp = SnapshotStamp::read(&directory.join(SNAPSHOT_FILE)).await;
         self.manifests.insert(
             manifest.id.clone(),
             CachedManifest {
@@ -366,6 +367,8 @@ impl ConversationStore {
                 dirty: false,
                 flush_scheduled: false,
                 persisted_snapshot: Some(snapshot),
+                snapshot_stamp,
+                snapshot_dirty: false,
             },
         );
         self.note_manifest_changed(&manifest);
@@ -713,15 +716,18 @@ impl ConversationStore {
                 dirty: false,
                 flush_scheduled: false,
                 persisted_snapshot: None,
+                snapshot_stamp: None,
+                snapshot_dirty: false,
             },
         );
         self.note_manifest_changed(&manifest);
         Ok(manifest)
     }
 
-    /// Write the manifest and, when its snapshot changed (or has not yet been
-    /// verified on disk in this process), its snapshot. A failed write leaves
-    /// the cache authoritative and dirty so the debounce timer retries it.
+    /// Write the manifest and, when its snapshot changed, is dirty, was not yet
+    /// verified in this process, or its on-disk `stat` stamp no longer matches
+    /// (external delete/modification), its snapshot. A failed write leaves the
+    /// cache authoritative and dirty so the debounce timer retries it.
     /// Callers hold the conversation lock.
     pub(in crate::conversation) async fn persist_manifest_locked(
         &self,
@@ -733,31 +739,72 @@ impl ConversationStore {
         }
         let directory = self.directory(&manifest.id)?;
         let snapshot = ConversationSnapshot::from_manifest(manifest);
-        let persisted_snapshot = self
+        let (persisted_snapshot, snapshot_stamp, snapshot_dirty) = self
             .manifests
             .get(&manifest.id)
-            .and_then(|cached| cached.persisted_snapshot.clone());
-        let written = async {
+            .map(|cached| {
+                (
+                    cached.persisted_snapshot.clone(),
+                    cached.snapshot_stamp.clone(),
+                    cached.snapshot_dirty,
+                )
+            })
+            .unwrap_or((None, None, false));
+        let manifest_written = async {
             #[cfg(test)]
             if self.manifest_write_fault.swap(false, Ordering::SeqCst) {
                 return Err(AppError::from(std::io::Error::other(
                     "injected manifest write failure",
                 )));
             }
-            write_atomic_json(&directory.join(MANIFEST_FILE), manifest).await?;
-            match persisted_snapshot.as_ref() {
-                Some(persisted) if *persisted == snapshot => Ok(()),
-                Some(_) => write_atomic_json(&directory.join(SNAPSHOT_FILE), &snapshot).await,
-                None => write_atomic_json_if_changed(&directory.join(SNAPSHOT_FILE), &snapshot)
-                    .await
-                    .map(|_| ()),
-            }
+            write_atomic_json(&directory.join(MANIFEST_FILE), manifest).await
         }
         .await;
-        if let Err(error) = written {
-            self.mark_manifest_dirty_locked(manifest.clone());
+        if let Err(error) = manifest_written {
+            let needs_snapshot = snapshot_dirty || persisted_snapshot.as_ref() != Some(&snapshot);
+            self.mark_manifest_dirty_with_snapshot_locked(manifest.clone(), needs_snapshot);
             return Err(error);
         }
+
+        let snapshot_path = directory.join(SNAPSHOT_FILE);
+        let unchanged_in_cache = !snapshot_dirty && persisted_snapshot.as_ref() == Some(&snapshot);
+        let stamp_matches = if unchanged_in_cache {
+            let current = SnapshotStamp::read(&snapshot_path).await;
+            current.is_some() && current == snapshot_stamp
+        } else {
+            false
+        };
+
+        let next_stamp = if unchanged_in_cache && stamp_matches {
+            snapshot_stamp
+        } else {
+            #[cfg(test)]
+            self.snapshot_write_attempts.fetch_add(1, Ordering::SeqCst);
+            let snapshot_written = async {
+                #[cfg(test)]
+                if self.snapshot_write_fault.swap(false, Ordering::SeqCst) {
+                    return Err(AppError::from(std::io::Error::other(
+                        "injected snapshot write failure",
+                    )));
+                }
+                if persisted_snapshot.is_none() || persisted_snapshot.as_ref() == Some(&snapshot) {
+                    write_atomic_json_if_changed(&snapshot_path, &snapshot)
+                        .await
+                        .map(|_| ())
+                } else {
+                    write_atomic_json(&snapshot_path, &snapshot).await
+                }
+            }
+            .await;
+            if let Err(error) = snapshot_written {
+                // Keep `persisted_snapshot` unchanged, mark `snapshot_dirty`
+                // so the dirty retry repairs `snapshot.json`, and propagate.
+                self.mark_manifest_dirty_with_snapshot_locked(manifest.clone(), true);
+                return Err(error);
+            }
+            SnapshotStamp::read(&snapshot_path).await
+        };
+
         let mut cached = self
             .manifests
             .entry(manifest.id.clone())
@@ -766,10 +813,14 @@ impl ConversationStore {
                 dirty: false,
                 flush_scheduled: false,
                 persisted_snapshot: None,
+                snapshot_stamp: None,
+                snapshot_dirty: false,
             });
         cached.manifest = manifest.clone();
         cached.dirty = false;
         cached.persisted_snapshot = Some(snapshot);
+        cached.snapshot_stamp = next_stamp;
+        cached.snapshot_dirty = false;
         drop(cached);
         self.note_manifest_changed(manifest);
         Ok(())
@@ -778,6 +829,17 @@ impl ConversationStore {
     /// Cache a manifest newer than `manifest.json` and make sure a flush is
     /// pending. Callers hold the conversation lock.
     pub(super) fn mark_manifest_dirty_locked(&self, manifest: ConversationManifest) {
+        self.mark_manifest_dirty_with_snapshot_locked(manifest, false);
+    }
+
+    /// [`Self::mark_manifest_dirty_locked`] that optionally marks
+    /// `snapshot_dirty` so [`Self::flush_manifest_locked`] repairs
+    /// `snapshot.json` as well.
+    pub(super) fn mark_manifest_dirty_with_snapshot_locked(
+        &self,
+        manifest: ConversationManifest,
+        mark_snapshot_dirty: bool,
+    ) {
         if manifest.ephemeral {
             self.cache_ephemeral_manifest(&manifest);
             return;
@@ -791,9 +853,14 @@ impl ConversationStore {
                 dirty: true,
                 flush_scheduled: false,
                 persisted_snapshot: None,
+                snapshot_stamp: None,
+                snapshot_dirty: mark_snapshot_dirty,
             });
         cached.manifest = manifest.clone();
         cached.dirty = true;
+        if mark_snapshot_dirty {
+            cached.snapshot_dirty = true;
+        }
         let already_scheduled = cached.flush_scheduled;
         if !already_scheduled {
             cached.flush_scheduled = true;
@@ -823,18 +890,34 @@ impl ConversationStore {
         }
     }
 
-    /// Write a dirty cached manifest. Callers hold the conversation lock.
+    /// Write a dirty cached manifest (and repair `snapshot.json` when
+    /// `snapshot_dirty` is set). Callers hold the conversation lock.
     pub(super) async fn flush_manifest_locked(
         &self,
         conversation_id: &str,
     ) -> Result<(), AppError> {
-        let manifest = match self.manifests.get(conversation_id) {
-            Some(cached) if cached.dirty => cached.manifest.clone(),
+        let (manifest, dirty, snapshot_dirty) = match self.manifests.get(conversation_id) {
+            Some(cached) if cached.dirty || cached.snapshot_dirty => {
+                (cached.manifest.clone(), cached.dirty, cached.snapshot_dirty)
+            }
             _ => return Ok(()),
         };
         let directory = self.directory(conversation_id)?;
-        write_atomic_json(&directory.join(MANIFEST_FILE), &manifest).await?;
-        if let Some(mut cached) = self.manifests.get_mut(conversation_id) {
+        if dirty {
+            write_atomic_json(&directory.join(MANIFEST_FILE), &manifest).await?;
+        }
+        if snapshot_dirty {
+            let snapshot = ConversationSnapshot::from_manifest(&manifest);
+            let snapshot_path = directory.join(SNAPSHOT_FILE);
+            write_atomic_json(&snapshot_path, &snapshot).await?;
+            let stamp = SnapshotStamp::read(&snapshot_path).await;
+            if let Some(mut cached) = self.manifests.get_mut(conversation_id) {
+                cached.dirty = false;
+                cached.persisted_snapshot = Some(snapshot);
+                cached.snapshot_stamp = stamp;
+                cached.snapshot_dirty = false;
+            }
+        } else if let Some(mut cached) = self.manifests.get_mut(conversation_id) {
             cached.dirty = false;
         }
         Ok(())

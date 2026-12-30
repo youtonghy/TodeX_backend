@@ -400,6 +400,54 @@ pub(super) fn load_index(directory: &Path, number: u64) -> Result<LoadedIndex, S
     Ok(LoadedIndex { segment, body })
 }
 
+/// Highest plaintext source segment number listed in `events.<number>.idx`,
+/// if the index is readable and passes its checksum. Used during journal
+/// rotation so merged segments never cause a reused plaintext shard number.
+pub(super) fn index_max_source_number(directory: &Path, number: u64) -> Option<u64> {
+    let loaded = load_index(directory, number).ok()?;
+    loaded
+        .body
+        .sources
+        .iter()
+        .filter_map(|source| numbered(source, ".jsonl"))
+        .max()
+}
+
+/// Returns `true` only when `path` is readable, holds at least one valid
+/// journal record (with no corrupt lines), and EVERY record's sequence falls
+/// strictly within `first_sequence..=last_sequence`. Any I/O error, empty
+/// file, corrupt line, or out-of-range sequence returns `false` so crash
+/// reconciliation preserves the file instead of deleting potentially unique
+/// events.
+fn plain_file_covered_by_segment(path: &Path, first_sequence: u64, last_sequence: u64) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut line = Vec::new();
+    let mut count = 0u64;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = decode_journal_record(trimmed, "") else {
+            return false;
+        };
+        if event.sequence < first_sequence || event.sequence > last_sequence {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
 /// Hash the whole `.seg` and compare it with its index.
 pub(super) fn verify_segment_file(path: &Path, body: &SegmentIndexBody) -> std::io::Result<bool> {
     let mut file = std::fs::File::open(path)?;
@@ -1758,18 +1806,25 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
             }
             match load_index(directory, number) {
                 Ok(loaded) => {
-                    let leftovers: Vec<&String> = loaded
+                    let covered_leftovers: Vec<&String> = loaded
                         .body
                         .sources
                         .iter()
-                        .filter(|source| plain_names.contains(source.as_str()))
+                        .filter(|source| {
+                            plain_names.contains(source.as_str())
+                                && plain_file_covered_by_segment(
+                                    &directory.join(source.as_str()),
+                                    loaded.body.first_sequence,
+                                    loaded.body.last_sequence,
+                                )
+                        })
                         .collect();
-                    if leftovers.is_empty() {
+                    if covered_leftovers.is_empty() {
                         continue;
                     }
                     outcome.changed = true;
                     if verify_segment_file(&directory.join(segment_name(number)), &loaded.body)? {
-                        for source in leftovers {
+                        for source in covered_leftovers {
                             remove(source.clone())?;
                         }
                     } else {
@@ -2379,6 +2434,70 @@ mod tests {
         assert!(!directory.join("events.000003.idx").exists());
         assert!(directory.join("events.000003.jsonl").exists());
         assert!(directory.join("events.000001.seg").exists());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reconcile_directory_preserves_uncovered_or_corrupt_plain_files_matching_sources() {
+        let directory = temp_dir();
+        let events = history(60);
+        write_plain(&directory, "events.000001.jsonl", &events[..20]);
+        write_plain(&directory, "events.000002.jsonl", &events[20..40]);
+
+        let seg1 = build_from_plain(
+            &directory,
+            CONVERSATION,
+            1,
+            &[
+                "events.000001.jsonl".to_owned(),
+                "events.000002.jsonl".to_owned(),
+            ],
+            1,
+            &SealPolicy::default(),
+        )
+        .unwrap();
+        commit_prepared(&directory, &seg1, None).unwrap();
+        assert!(!directory.join("events.000001.jsonl").exists());
+        assert!(!directory.join("events.000002.jsonl").exists());
+
+        // Case 1: `events.000002.jsonl` holds NEWER sequences (> last_sequence 40).
+        write_plain(&directory, "events.000002.jsonl", &events[40..50]);
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(!outcome.changed);
+        assert!(directory.join("events.000002.jsonl").exists());
+        assert!(directory.join("events.000001.seg").exists());
+
+        // Case 2: `events.000002.jsonl` holds corrupt/unparseable content.
+        std::fs::write(directory.join("events.000002.jsonl"), b"{corrupt\n").unwrap();
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(!outcome.changed);
+        assert!(directory.join("events.000002.jsonl").exists());
+
+        // Case 3: `events.000002.jsonl` is empty.
+        std::fs::write(directory.join("events.000002.jsonl"), b"").unwrap();
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(!outcome.changed);
+        assert!(directory.join("events.000002.jsonl").exists());
+
+        // Case 4: mixed covered (seq 21) + out-of-range (seq 41) records.
+        write_plain(
+            &directory,
+            "events.000002.jsonl",
+            &[events[20].clone(), events[40].clone()],
+        );
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(!outcome.changed);
+        assert!(directory.join("events.000002.jsonl").exists());
+
+        // Case 5: genuinely covered leftover (21..=40) is deleted while an
+        // uncovered file (41..=50) sharing another source name is preserved.
+        write_plain(&directory, "events.000001.jsonl", &events[40..50]);
+        write_plain(&directory, "events.000002.jsonl", &events[20..40]);
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(outcome.changed);
+        assert!(directory.join("events.000001.jsonl").exists());
+        assert!(!directory.join("events.000002.jsonl").exists());
 
         std::fs::remove_dir_all(directory).unwrap();
     }
