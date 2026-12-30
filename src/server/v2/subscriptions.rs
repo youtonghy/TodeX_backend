@@ -27,9 +27,13 @@ pub(super) const MAX_WS_SUBSCRIPTIONS: usize = 128;
 /// Subscription backfills run beside the read loop, at most this many at once
 /// per connection.
 pub(super) const MAX_WS_CONCURRENT_BACKFILLS: usize = 4;
-/// Sealed-frame bytes one subscription backfill may repeat across its
+/// Sealed-frame bytes one subscription backfill may carry across its
 /// messages before it stops early with `hasMore` (history encryption).
 pub(super) const MAX_WS_BACKFILL_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Repeated sealed-frame bytes one subscription backfill may re-send across
+/// self-contained messages before stopping early with `hasMore` so the client
+/// switches to HTTP page-level frame deduplication.
+pub(super) const MAX_WS_BACKFILL_REPEATED_FRAME_BYTES: usize = 256 * 1024;
 pub(super) const MAX_WS_IN_FLIGHT_OPERATIONS: usize = 16;
 /// Lane commands one connection may have queued or running. A client past
 /// it is not refused: the read loop waits for room, as it did when every
@@ -818,10 +822,13 @@ impl SubscriptionWorker {
                 .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
                 .min(high_water)
         });
-        // Every socket message carries the sealed frames it refers to, so
-        // encrypted sealed history repeats them; past this budget the rest
-        // is left to HTTP pages (`hasMore`), which send each frame once.
+        // Every socket message stays self-contained and carries the sealed
+        // frames it refers to. Past either the total frame budget or the
+        // repeated-frame amplification budget, stop early with `hasMore` so
+        // the client catches up via HTTP page-level frame deduplication.
         let mut frame_bytes = 0usize;
+        let mut repeated_frame_bytes = 0usize;
+        let mut seen_frame_ids: HashSet<String> = HashSet::new();
         'pages: while replay_cursor < backfill_end {
             let remaining = usize::try_from(backfill_end - replay_cursor).unwrap_or(usize::MAX);
             let replay = self
@@ -843,15 +850,26 @@ impl SubscriptionWorker {
             {
                 let prepared = encoded_frames.prepare(&event)?;
                 let carried = prepared.frame_bytes();
-                if carried > 0
-                    && frame_bytes > 0
-                    && frame_bytes + carried > MAX_WS_BACKFILL_FRAME_BYTES
+                let event_repeated_bytes =
+                    encoded_frames.repeated_frame_bytes(&prepared, &seen_frame_ids);
+                if frame_bytes > 0
+                    && ((carried > 0 && frame_bytes + carried > MAX_WS_BACKFILL_FRAME_BYTES)
+                        || (event_repeated_bytes > 0
+                            && repeated_frame_bytes + event_repeated_bytes
+                                > MAX_WS_BACKFILL_REPEATED_FRAME_BYTES))
                 {
                     break 'pages;
                 }
+                let new_frame_ids: Vec<String> = prepared
+                    .frame_ids()
+                    .filter(|id| !seen_frame_ids.contains(*id))
+                    .map(str::to_owned)
+                    .collect();
                 crate::conversation::present_event(&mut event, self.summary);
                 let message = encoded_frames.encode_prepared("replay", &event, prepared)?;
                 frame_bytes += carried;
+                repeated_frame_bytes += event_repeated_bytes;
+                seen_frame_ids.extend(new_frame_ids);
                 replay_cursor = event.sequence;
                 advanced = true;
                 queue_frame(&self.outgoing, Outbound::Text(message.text))

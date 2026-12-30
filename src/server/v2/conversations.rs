@@ -302,9 +302,13 @@ pub(super) struct PreparedEventFrames<'a> {
     frame_bytes: usize,
 }
 
-impl PreparedEventFrames<'_> {
+impl<'a> PreparedEventFrames<'a> {
     pub(super) fn frame_bytes(&self) -> usize {
         self.frame_bytes
+    }
+
+    pub(super) fn frame_ids(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.ids[..self.count].iter().flatten().copied()
     }
 }
 
@@ -319,6 +323,20 @@ impl<'a> EncodedFrames<'a> {
     #[cfg(test)]
     pub(super) fn cached_count(&self) -> usize {
         self.encoded.len()
+    }
+
+    /// Total serialized entry bytes for frames referenced by `prepared` that
+    /// were already sent earlier in this backfill.
+    pub(super) fn repeated_frame_bytes(
+        &self,
+        prepared: &PreparedEventFrames<'a>,
+        seen: &std::collections::HashSet<String>,
+    ) -> usize {
+        prepared
+            .frame_ids()
+            .filter(|id| seen.contains(*id))
+            .map(|id| self.encoded[id].1)
+            .sum()
     }
 
     /// Resolves and caches the serialized entries for the frames `event`

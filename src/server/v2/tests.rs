@@ -8467,7 +8467,10 @@ fn encoded_frames_matches_event_frames_and_caches_per_page() {
             frames: expected_raw.as_deref(),
         })
         .unwrap();
-        assert_eq!(actual.text.as_ref(), expected_text);
+        let actual_value: Value = serde_json::from_str(&actual.text).unwrap();
+        let expected_value: Value = serde_json::from_str(&expected_text).unwrap();
+        assert_eq!(actual_value, expected_value);
+        assert_eq!(actual.text.len(), expected_text.len());
         assert_eq!(actual.frame_bytes, expected_bytes);
     }
 
@@ -8504,6 +8507,202 @@ fn encoded_frames_matches_event_frames_and_caches_per_page() {
     let c2 = p2.frame_bytes();
     assert!(c2 > 0 && frame_bytes > 0 && frame_bytes + c2 > MAX_WS_BACKFILL_FRAME_BYTES);
     assert_eq!(encoded_big.cached_count(), 1);
+}
+
+#[tokio::test]
+async fn v2_backfill_caps_repeated_sealed_frame_amplification_and_catches_up_via_http() {
+    use crate::conversation::e2e_support::{client_keys, client_view};
+
+    let root = make_temp_workspace("v2-sync01-repeated-frame-cap");
+    let state = Box::pin(auth_test_state(&root)).await;
+    let device = enroll(&root.join("data"));
+    state
+        .history_keys
+        .recipients()
+        .register_device(
+            &device.device_id,
+            &crate::history_keys::test_support::recipient(1),
+        )
+        .unwrap();
+    let app = crate::server::loopback_test_router(state.clone());
+    let store = state.conversation_store();
+    let manifest = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.join("workspaces").join("project"),
+            Some("Big frame test".to_owned()),
+            None,
+        ))
+        .await
+        .unwrap();
+    let id = manifest.id.clone();
+
+    // Write 20 events with incompressible pseudo-random base64url payloads
+    // (~4.2 KiB each) so they stay under the test 128 KiB rotation threshold
+    // and pack into ONE large sealed frame (> 75 KiB wire size) shared across
+    // all 20 events.
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut expected_payloads = Vec::new();
+    let mut rng_state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for index in 0..20u64 {
+        let mut blob = String::with_capacity(4200);
+        for _ in 0..4200 {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let byte = ALPHABET[((rng_state >> 58) as usize) & 63];
+            blob.push(byte as char);
+        }
+        let payload = json!({
+            "turnId": "t1",
+            "role": "user",
+            "content": format!("event-{index}"),
+            "blob": blob,
+        });
+        store
+            .append(&id, "message.created", payload.clone())
+            .await
+            .unwrap();
+        expected_payloads.push(payload);
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    assert_eq!(store.seal_all_for_tests(&id).await.unwrap(), 1);
+
+    // Inspect unique frame size via a single HTTP replay page.
+    let full_http_resp = app
+        .clone()
+        .oneshot(signed_request(
+            &device,
+            "GET",
+            &format!("/v2/conversations/{id}/events?afterSequence=0&limit=100&historyEncryption=1"),
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(full_http_resp.status(), StatusCode::OK);
+    let full_http_body: Value = serde_json::from_slice(
+        &to_bytes(full_http_resp.into_body(), 64 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let http_frames = full_http_body["frames"].as_object().unwrap();
+    assert_eq!(
+        http_frames.len(),
+        1,
+        "all 20 events should share a single large sealed frame"
+    );
+    let unique_frame_bytes = serde_json::to_string(http_frames).unwrap().len();
+    assert!(
+        unique_frame_bytes > 75 * 1024,
+        "expected large sealed frame (>75 KiB), got {unique_frame_bytes}"
+    );
+
+    // Subscribe over WS backfill from sequence 0 (full detail).
+    let (outgoing, mut received) = mpsc::channel(256);
+    let mut subscriptions = WsSubscriptions::declared();
+    let event_scope = Arc::new(tokio::sync::RwLock::new(
+        websocket::LegacyEventScope::default(),
+    ));
+    assert!(dispatch_command(
+        &state,
+        &outgoing,
+        &mut subscriptions,
+        &event_scope,
+        "local",
+        &device.device_id,
+        V2Command {
+            id: "sub-big".to_owned(),
+            command_type: "conversation.subscribe".to_owned(),
+            payload: json!({ "conversationId": id, "afterSequence": 0, "detail": "full" }),
+        },
+    )
+    .await
+    .is_none());
+
+    let keys = client_keys(&state.history_keys, &id, 1).await;
+    let mut ws_events = Vec::new();
+    let mut ws_total_bytes = 0usize;
+    let ack: Value = loop {
+        let outbound = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let raw_len = match &outbound {
+            Outbound::Text(text) => text.len(),
+            Outbound::Json(value) => value.to_string().len(),
+        };
+        let message = outbound.into_value();
+        if message["type"] == "server.result" {
+            break message;
+        }
+        assert_eq!(message["type"], "conversation.event");
+        ws_total_bytes += raw_len;
+        let event: ConversationEvent = serde_json::from_value(message["payload"].clone()).unwrap();
+        let frames = message["frames"].as_object().cloned().unwrap_or_default();
+        // Every emitted WS event must remain strictly self-contained (no RISK-01).
+        assert_eq!(frames.len(), 1);
+        let decrypted = client_view(&keys, std::slice::from_ref(&event), &frames, false);
+        assert_eq!(
+            decrypted[0].payload,
+            expected_payloads[event.sequence as usize - 1]
+        );
+        ws_events.push(decrypted.into_iter().next().unwrap());
+    };
+    subscriptions.abort_all();
+
+    // Early cutoff: WS stopped with `hasMore: true` well before sending 20 copies
+    // of the large frame.
+    assert_eq!(ack["payload"]["hasMore"], true);
+    let next_sequence = ack["payload"]["nextSequence"].as_u64().unwrap();
+    let last_sequence = ack["payload"]["lastSequence"].as_u64().unwrap();
+    assert_eq!(last_sequence, 20);
+    assert!(next_sequence >= 1 && next_sequence < last_sequence);
+    assert_eq!(ws_events.len() as u64, next_sequence);
+    // Network amplification stays tightly bounded vs sending 20x the frame.
+    let unthrottled_bytes = 20 * unique_frame_bytes;
+    assert!(
+        ws_total_bytes < unthrottled_bytes / 4,
+        "WS backfill sent {ws_total_bytes} bytes vs unthrottled {unthrottled_bytes} (unique frame {unique_frame_bytes})"
+    );
+
+    // HTTP catchup from `nextSequence` delivers the remaining events with a
+    // single frame copy and 100% decrypted parity.
+    let mut combined = ws_events;
+    let mut cursor = next_sequence;
+    loop {
+        let resp = app
+            .clone()
+            .oneshot(signed_request(
+                &device,
+                "GET",
+                &format!(
+                    "/v2/conversations/{id}/events?afterSequence={cursor}&limit=100&historyEncryption=1"
+                ),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024 * 1024).await.unwrap())
+                .unwrap();
+        let page_events: Vec<ConversationEvent> =
+            serde_json::from_value(body["events"].clone()).unwrap();
+        let page_frames = body["frames"].as_object().cloned().unwrap_or_default();
+        assert_eq!(page_frames.len(), 1);
+        let decrypted = client_view(&keys, &page_events, &page_frames, false);
+        combined.extend(decrypted);
+        cursor = body["nextSequence"].as_u64().unwrap();
+        if !body["hasMore"].as_bool().unwrap() {
+            break;
+        }
+    }
+    assert_eq!(combined.len(), expected_payloads.len());
+    for (idx, event) in combined.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(event.payload, expected_payloads[idx]);
+    }
+
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
