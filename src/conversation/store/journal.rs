@@ -618,6 +618,22 @@ fn may_change_status(event_type: &str) -> bool {
     )
 }
 
+/// Result of a batch append that reached the journal commit point.
+///
+/// Callers that must distinguish "journal never committed" (`Err`) from
+/// "journal committed and published to hubs, while the manifest mirror write
+/// failed and was queued for dirty healing" (`Ok` with `manifest_error: Some`)
+/// use [`ConversationStore::append_many_and_publish_outcome`].
+pub struct CommittedBatch {
+    pub events: Vec<ConversationEvent>,
+    pub manifest_error: Option<AppError>,
+}
+
+/// Bounded retry budget for timed pending-delta flushes whose journal write
+/// rolled back cleanly and restored the delta.
+const MAX_TIMED_DELTA_RETRY_ATTEMPTS: u32 = 3;
+const TIMED_DELTA_RETRY_BASE_MS: u64 = 200;
+
 impl ConversationStore {
     pub async fn append(
         &self,
@@ -646,14 +662,37 @@ impl ConversationStore {
     /// write and one sync, and are published in order. Only the last event
     /// may change the conversation status (crash recovery replays just the
     /// newest record onto a stale manifest status).
+    #[cfg(test)]
     pub async fn append_many_and_publish(
         &self,
         conversation_id: &str,
         events: Vec<(String, Value)>,
         hub: &ConversationEventHub,
     ) -> Result<Vec<ConversationEvent>, AppError> {
+        let committed = self
+            .append_many_and_publish_outcome(conversation_id, events, hub)
+            .await?;
+        if let Some(error) = committed.manifest_error {
+            return Err(error);
+        }
+        Ok(committed.events)
+    }
+
+    /// [`Self::append_many_and_publish`] returning [`CommittedBatch`] so callers
+    /// (such as turn startup) can distinguish a pre-commit journal failure
+    /// (`Err`) from a committed & published batch whose manifest mirror write
+    /// failed (`Ok(CommittedBatch { manifest_error: Some(_), .. })`).
+    pub async fn append_many_and_publish_outcome(
+        &self,
+        conversation_id: &str,
+        events: Vec<(String, Value)>,
+        hub: &ConversationEventHub,
+    ) -> Result<CommittedBatch, AppError> {
         if events.is_empty() {
-            return Ok(Vec::new());
+            return Ok(CommittedBatch {
+                events: Vec::new(),
+                manifest_error: None,
+            });
         }
         for (event_type, _) in &events {
             validate_event_type(event_type)?;
@@ -673,8 +712,8 @@ impl ConversationStore {
                     let mut batch = Vec::with_capacity(events.len() + 1);
                     batch.push((delta_type, delta_payload));
                     batch.extend(events);
-                    let mut appended = store
-                        .append_batch_locked(
+                    let mut committed = store
+                        .append_batch_locked_outcome(
                             &conversation_id,
                             batch,
                             BatchHubs::Split {
@@ -684,12 +723,12 @@ impl ConversationStore {
                             Some(backup),
                         )
                         .await?;
-                    appended.remove(0);
-                    Ok(appended)
+                    committed.events.remove(0);
+                    Ok(committed)
                 }
                 None => {
                     store
-                        .append_batch_locked(
+                        .append_batch_locked_outcome(
                             &conversation_id,
                             events,
                             BatchHubs::Uniform(Some(&hub)),
@@ -802,13 +841,72 @@ impl ConversationStore {
     }
 
     pub(super) async fn flush_expired_delta(&self, conversation_id: &str, generation: u64) {
-        let _guard = self.lock(conversation_id).await;
-        let current = self
-            .pending_deltas
-            .get(conversation_id)
-            .is_some_and(|pending| pending.generation == generation);
-        if current {
-            self.flush_pending_delta_logged(conversation_id).await;
+        for attempt in 0..=MAX_TIMED_DELTA_RETRY_ATTEMPTS {
+            let retry_delay = {
+                let _guard = self.lock(conversation_id).await;
+                let current = self
+                    .pending_deltas
+                    .get(conversation_id)
+                    .is_some_and(|pending| pending.generation == generation);
+                if !current {
+                    return;
+                }
+                self.flush_pending_delta_logged(conversation_id).await;
+                let still_pending = self
+                    .pending_deltas
+                    .get(conversation_id)
+                    .is_some_and(|pending| pending.generation == generation);
+                if still_pending && attempt < MAX_TIMED_DELTA_RETRY_ATTEMPTS {
+                    Some(std::time::Duration::from_millis(
+                        TIMED_DELTA_RETRY_BASE_MS << attempt,
+                    ))
+                } else {
+                    None
+                }
+            };
+            let Some(delay) = retry_delay else {
+                return;
+            };
+            tracing::warn!(
+                conversation_id,
+                attempt = attempt + 1,
+                retry_in_ms = delay.as_millis() as u64,
+                "timed pending-delta flush rolled back; retrying with backoff"
+            );
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Acquires the conversation lock and flushes any pending coalesced stream
+    /// delta inside a detached task that owns the lock guard for the entire
+    /// write/sync/rollback transaction. Aborting the caller (e.g. a WebSocket
+    /// replay task) mid-flush therefore never drops the pending delta or
+    /// releases the conversation lock while blocking journal I/O is in flight.
+    pub(super) async fn lock_and_flush_pending_delta(
+        &self,
+        conversation_id: &str,
+    ) -> OwnedMutexGuard<()> {
+        let guard = self.lock(conversation_id).await;
+        if !self.pending_deltas.contains_key(conversation_id) {
+            return guard;
+        }
+        let store = self.clone();
+        let id = conversation_id.to_owned();
+        match tokio::spawn(async move {
+            store.flush_pending_delta_logged(&id).await;
+            guard
+        })
+        .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::error!(
+                    conversation_id,
+                    error = %error,
+                    "detached pending-delta flush task panicked"
+                );
+                self.lock(conversation_id).await
+            }
         }
     }
 
@@ -971,6 +1069,22 @@ impl ConversationStore {
         hubs: BatchHubs<'_>,
         restorable_delta: Option<StoreDelta>,
     ) -> Result<Vec<ConversationEvent>, AppError> {
+        let committed = self
+            .append_batch_locked_outcome(conversation_id, entries, hubs, restorable_delta)
+            .await?;
+        if let Some(error) = committed.manifest_error {
+            return Err(error);
+        }
+        Ok(committed.events)
+    }
+
+    pub(super) async fn append_batch_locked_outcome(
+        &self,
+        conversation_id: &str,
+        entries: Vec<(String, Value)>,
+        hubs: BatchHubs<'_>,
+        restorable_delta: Option<StoreDelta>,
+    ) -> Result<CommittedBatch, AppError> {
         debug_assert!(!entries.is_empty());
         // Outcome 1 helper: any error before `append_journal_line` never
         // modified the journal, so a merged pending delta can be restored.
@@ -1023,7 +1137,10 @@ impl ConversationStore {
                 .append_ephemeral_locked(conversation_id, prepared, hubs)
                 .await
             {
-                Ok(events) => Ok(events),
+                Ok(events) => Ok(CommittedBatch {
+                    events,
+                    manifest_error: None,
+                }),
                 Err(error) => {
                     if let Some(pending) = restorable_delta {
                         self.restore_pending_delta_locked(conversation_id, pending);
@@ -1407,15 +1524,13 @@ impl ConversationStore {
         };
         // Outcome 2 & 3: the journal commit already succeeded, so publish every
         // committed event to its hub in strict sequence order while still
-        // holding the conversation lock — even if the manifest mirror write
-        // failed — so live subscribers never miss committed history.
+        // holding the conversation lock — and emit `conversation.list.updated`
+        // on status change — even if the manifest mirror write failed, so live
+        // subscribers and the global list stay consistent with committed history.
         for (index, event) in events.iter().enumerate() {
             if let Some(hub) = hubs.for_index(index) {
                 hub.publish(event.clone());
             }
-        }
-        if let Err(error) = manifest_result {
-            return Err(error);
         }
         if status_changed {
             self.publish_list_updated(
@@ -1427,7 +1542,10 @@ impl ConversationStore {
             )
             .await;
         }
-        Ok(events)
+        Ok(CommittedBatch {
+            events,
+            manifest_error: manifest_result.err(),
+        })
     }
 
     /// Taps `conversation_id`'s committed events in plaintext, reduced by
@@ -1786,8 +1904,33 @@ impl ConversationStore {
 
     /// Make the next manifest write fail, as a full disk would.
     #[cfg(test)]
-    pub(super) fn fail_next_manifest_write(&self) {
+    pub(crate) fn fail_next_manifest_write(&self) {
         self.manifest_write_fault.store(true, Ordering::SeqCst);
+    }
+
+    /// Deterministically evict the global 64-entry index LRU after each
+    /// plaintext page read inside `ensure_digest_locked`.
+    #[cfg(test)]
+    pub(super) fn set_evict_index_each_digest_page(&self, enabled: bool) {
+        self.evict_index_each_digest_page
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Overflow the global 64-entry index LRU with decoy entries so every
+    /// previously cached conversation index is evicted.
+    #[cfg(test)]
+    pub(super) fn evict_index_cache_for_tests(&self) {
+        let mut cache = self.index_cache();
+        for i in 0..=INDEX_CACHE_ENTRIES {
+            cache.put(
+                format!("__lru_evict_decoy_{i}__"),
+                Arc::new(JournalIndex {
+                    files: Vec::new(),
+                    parts: Vec::new(),
+                    fully_validated: true,
+                }),
+            );
+        }
     }
 
     /// Make the next `snapshot.json` write fail, as a full disk would.

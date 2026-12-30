@@ -5905,3 +5905,172 @@ async fn unknown_skill_resource_is_rejected() {
     assert!(error.to_string().contains("skill resource"));
     let _ = fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn opening_batch_manifest_failure_still_executes_committed_turn_and_announces_status() {
+    let (root, base_store, _, workspace) = control_fixture("todex-store04-opening-manifest").await;
+    let events_bus = crate::event::EventBus::new(64);
+    let mut bus_rx = events_bus.subscribe();
+    let store = base_store.with_events(events_bus);
+    let executable = write_provider_fixture(&root).to_string_lossy().to_string();
+    let workspace_root = workspace.parent().unwrap().to_path_buf();
+    let config = Arc::new(Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        network_enabled: true,
+        pairing_encryption: PairingEncryption::None,
+        data_dir: root.join("data"),
+        workspace_roots: vec![workspace_root],
+        history_retention_days: None,
+        history_seal_min_bytes: crate::config::DEFAULT_HISTORY_SEAL_MIN_BYTES,
+        keep_awake: false,
+        agent: AgentConfig {
+            default_agent: "codex".to_owned(),
+            codex_bin: executable.clone(),
+            claude_bin: executable.clone(),
+            pi_bin: executable.clone(),
+            grok_bin: executable,
+            grok_auth_method: None,
+            grok_env_allowlist: Vec::new(),
+            devin_bin: "devin".to_owned(),
+            devin_auth_method: None,
+            devin_api_key_env: None,
+            devin_env_allowlist: Vec::new(),
+            opencode_bin: "opencode".to_owned(),
+            opencode_env_allowlist: Vec::new(),
+            dsh_bin: "dsh".to_owned(),
+            dsh_env_allowlist: Vec::new(),
+            omp_bin: "omp".to_owned(),
+            omp_env_allowlist: Vec::new(),
+            antigravity_bin: "agy".to_owned(),
+            antigravity_env_allowlist: Vec::new(),
+            acp_profiles: BTreeMap::new(),
+            ssh_bin: "ssh".to_owned(),
+            provider_idle_timeout_minutes: 0,
+            provider_keepalive_seconds: 300,
+            provider_prewarm: false,
+            legacy_codex_gateway: false,
+        },
+        security: SecurityConfig {
+            enable_auth: true,
+            enable_tls: false,
+            ..Default::default()
+        },
+        api: Default::default(),
+        deployment: Default::default(),
+        ipc: Default::default(),
+        update: Default::default(),
+        checkpoints: Default::default(),
+    });
+    let supervisor =
+        ConversationSupervisor::new(config, store.clone(), ConversationEventHub::default());
+    let manifest = supervisor
+        .create_owned("owner-a", ProviderKind::Codex, workspace, None, None)
+        .await
+        .unwrap();
+    // Seed read position before injecting the manifest fault so the fault hits
+    // the opening batch (`message.created` + `turn.started`) specifically.
+    let _ = store.ensure_read_initialized(&manifest.id).await;
+    while bus_rx.try_recv().is_ok() {}
+
+    // Fail the opening batch's manifest write AFTER journal commit succeeds.
+    store.fail_next_manifest_write();
+    let mut sub = supervisor.subscribe(&manifest.id);
+
+    let turn_id = supervisor
+        .prompt_owned(
+            "owner-a",
+            &manifest.id,
+            ConversationPrompt {
+                client_request_id: Some("req-manifest-err".to_owned()),
+                text: "run even if manifest mirror failed".to_owned(),
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                work_mode: None,
+                permission_profile: None,
+                sandbox_mode: None,
+                approval_policy: None,
+                skills: Vec::new(),
+                content: Vec::new(),
+                after_plan: None,
+                replan: None,
+            },
+        )
+        .await
+        .expect("committed opening batch must still spawn and run the turn");
+
+    // Wait for the spawned turn to finish executing (proving it was NOT left
+    // stranded as an unexecuted turn).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut saw_terminal = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), sub.recv()).await {
+            Ok(Ok(event)) if event.event_type == "turn.completed" => {
+                assert_eq!(event.payload["turnId"], turn_id);
+                saw_terminal = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => {
+                let history = store.complete_history(&manifest.id).await.unwrap();
+                if history
+                    .iter()
+                    .any(|ev| ev.event_type == "turn.completed" && ev.payload["turnId"] == turn_id)
+                {
+                    saw_terminal = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_terminal,
+        "committed turn must execute to completion after opening manifest write failure"
+    );
+
+    // Verify `conversation.list.updated` was still emitted for the `Running`
+    // status transition even though the opening manifest write failed.
+    let mut saw_running_list_update = false;
+    while let Ok(event) = bus_rx.try_recv() {
+        if event.event_type == "conversation.list.updated"
+            && event.payload["conversationId"] == manifest.id
+            && event.payload["status"] == "running"
+        {
+            saw_running_list_update = true;
+        }
+    }
+    assert!(
+        saw_running_list_update,
+        "expected conversation.list.updated(running) even when opening manifest write failed"
+    );
+
+    // Verify `journal_has_turn_event` tri-state:
+    // - Ok(true) when recorded
+    // - Ok(false) when absent
+    // - Err(_) when digest/read fails (never collapsed into false)
+    assert_eq!(
+        supervisor
+            .journal_has_turn_event(&manifest.id, &turn_id, "turn.completed")
+            .await
+            .unwrap(),
+        true
+    );
+    assert_eq!(
+        supervisor
+            .journal_has_turn_event(&manifest.id, "nonexistent-turn", "turn.completed")
+            .await
+            .unwrap(),
+        false
+    );
+    assert!(supervisor
+        .journal_has_turn_event(&manifest.id, &turn_id, "not.a.terminal.event")
+        .await
+        .is_err());
+    assert!(supervisor
+        .journal_has_turn_event("nonexistent-conversation-id", &turn_id, "turn.completed")
+        .await
+        .is_err());
+
+    let _ = fs::remove_dir_all(root);
+}

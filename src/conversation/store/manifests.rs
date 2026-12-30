@@ -761,8 +761,10 @@ impl ConversationStore {
         }
         .await;
         if let Err(error) = manifest_written {
-            let needs_snapshot = snapshot_dirty || persisted_snapshot.as_ref() != Some(&snapshot);
-            self.mark_manifest_dirty_with_snapshot_locked(manifest.clone(), needs_snapshot);
+            // The snapshot stamp check below was not reached, so force the
+            // subsequent dirty flush to verify/repair `snapshot.json` in case
+            // it was also deleted or modified externally.
+            self.mark_manifest_dirty_with_snapshot_locked(manifest.clone(), true);
             return Err(error);
         }
 

@@ -3139,6 +3139,36 @@ async fn advance_read_skips_unchanged_snapshot_write_and_repairs_stale_or_missin
         serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     assert_eq!(after_advance.last_sequence, 6);
 
+    // Manifest write failure BEFORE reaching the snapshot stamp check must
+    // still mark `snapshot_dirty = true` so `flush_manifest_locked` repairs an
+    // externally deleted `snapshot.json` even when snapshot fields didn't change.
+    cold_missing
+        .append(&id, "turn.started", json!({ "turnId": "t3" }))
+        .await
+        .unwrap();
+    cold_missing
+        .append(&id, "turn.completed", json!({ "turnId": "t3" }))
+        .await
+        .unwrap();
+    // Warm-cache normal `advance_read` performs 0 snapshot writes/fsyncs.
+    let warm_attempts_before = cold_missing.snapshot_write_attempts();
+    assert_eq!(cold_missing.advance_read(&id, 7).await.unwrap(), (7, true));
+    assert_eq!(cold_missing.snapshot_write_attempts(), warm_attempts_before);
+
+    fs::remove_file(&snapshot_path).unwrap();
+    assert!(!snapshot_path.exists());
+    cold_missing.fail_next_manifest_write();
+    assert!(cold_missing.advance_read(&id, 8).await.is_err());
+    assert!(!snapshot_path.exists());
+    {
+        let _guard = cold_missing.lock(&id).await;
+        cold_missing.flush_manifest_locked(&id).await.unwrap();
+    }
+    assert!(snapshot_path.exists());
+    let repaired_after_manifest_err: ConversationSnapshot =
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(repaired_after_manifest_err.last_sequence, 8);
+
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -3793,6 +3823,9 @@ async fn user_messages_handles_index_eviction_multi_segment_salvage_and_budget_e
         healed.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
         vec![5]
     );
+    assert_eq!(healed.sequences.as_ref(), &vec![5]);
+    assert!(!healed.has_more);
+    assert_eq!(healed.before_sequence, 0);
     assert_eq!(healed.events[0].payload["content"], "active-survivor");
 
     // 3. Budget estimate vs actual serialized JSON size comparison on an ~8 MiB
@@ -3840,6 +3873,345 @@ async fn user_messages_handles_index_eviction_multi_segment_salvage_and_budget_e
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(multi_root).unwrap();
     fs::remove_dir_all(budget_root).unwrap();
+}
+
+#[tokio::test]
+async fn missing_idx_with_partial_leftover_plain_preserves_seg_and_recovers_full_history() {
+    let root = temp_dir("todex-store03-missing-idx-partial");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let dir = root.join("conversations").join(&id);
+
+    // Build shard 1 (`1..=20`) and shard 2 (`21..=40`).
+    for seq in 1..=20u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    let shard1_bytes = fs::read(dir.join("events.000001.jsonl")).unwrap();
+
+    for seq in 21..=40u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+
+    // Merge both shards (`1..=40`) into `events.000001.seg`.
+    assert_eq!(store.seal_all_for_tests(&id).await.unwrap(), 1);
+    assert!(dir.join("events.000001.seg").exists());
+    assert!(dir.join("events.000001.idx").exists());
+    assert!(!dir.join("events.000001.jsonl").exists());
+    assert!(!dir.join("events.000002.jsonl").exists());
+
+    // Simulate missing `.idx` while `events.000001.jsonl` (only `1..=20`)
+    // remains on disk and `events.000002.jsonl` (`21..=40`) is gone.
+    fs::remove_file(dir.join("events.000001.idx")).unwrap();
+    fs::write(dir.join("events.000001.jsonl"), &shard1_bytes).unwrap();
+
+    // Reopen and verify `.seg` is NOT deleted and `complete_history()`
+    // recovers ALL `1..=40` events intact.
+    let reopened = ConversationStore::new(root.clone()).await.unwrap();
+    let history = reopened.complete_history(&id).await.unwrap();
+    assert!(dir.join("events.000001.seg").exists());
+    assert!(dir.join("events.000001.idx").exists());
+    assert_eq!(history.len(), 40);
+    for (idx, event) in history.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(event.payload["n"], (idx + 1) as u64);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn same_number_seg_and_newer_plain_preserve_all_events_end_to_end() {
+    let root = temp_dir("todex-store03-same-number-order");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let dir = root.join("conversations").join(&id);
+
+    // Create `events.000001.seg` holding sequences `1..=40`.
+    for seq in 1..=20u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    for seq in 21..=40u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    assert_eq!(store.seal_all_for_tests(&id).await.unwrap(), 1);
+    assert!(dir.join("events.000001.seg").exists());
+
+    // Create a newer plaintext shard holding `41..=50`, then rename it to
+    // `events.000001.jsonl` (same segment number as `events.000001.seg`).
+    for seq in 41..=50u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    let newest_plain = dir.join("events.000003.jsonl");
+    assert!(newest_plain.exists());
+    fs::rename(&newest_plain, dir.join("events.000001.jsonl")).unwrap();
+
+    // Cold reopen: both `complete_history()` (fast index path) AND
+    // `recover_with_history()` (full `validate_journal_locked` path) MUST
+    // preserve ALL `1..=50` events without quarantining `41..=50`.
+    let reopened = ConversationStore::new(root.clone()).await.unwrap();
+    let history = reopened.complete_history(&id).await.unwrap();
+    assert_eq!(history.len(), 50);
+    for (idx, event) in history.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(event.payload["n"], (idx + 1) as u64);
+    }
+
+    let full_check = ConversationStore::new(root.clone()).await.unwrap();
+    let (manifest, validated_history) = full_check.recover_with_history(&id).await.unwrap();
+    assert_eq!(manifest.last_sequence, 50);
+    assert_eq!(validated_history.len(), 50);
+    for (idx, event) in validated_history.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(event.payload["n"], (idx + 1) as u64);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn ensure_digest_survives_deterministic_mid_build_lru_eviction() {
+    let root = temp_dir("todex-store02-digest-evict");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+
+    // Write > MAX_REPLAY_LIMIT (1000) events in plaintext so `ensure_digest_locked`
+    // MUST paginate across multiple pages.
+    let total_events = (MAX_REPLAY_LIMIT as u64) + 250;
+    let mut expected_user_seqs = Vec::new();
+    for seq in 1..=total_events {
+        if seq % 25 == 1 {
+            store
+                .append(
+                    &id,
+                    "message.created",
+                    json!({ "role": "user", "content": format!("u-{seq}") }),
+                )
+                .await
+                .unwrap();
+            expected_user_seqs.push(seq);
+        } else {
+            store
+                .append(&id, "provider.event", json!({ "n": seq }))
+                .await
+                .unwrap();
+        }
+    }
+
+    // Reopen cold and deterministically overflow/evict the 64-entry global
+    // index LRU after EVERY plaintext page inside `ensure_digest_locked`.
+    let cold = ConversationStore::new(root.clone()).await.unwrap();
+    cold.set_evict_index_each_digest_page(true);
+
+    let (digest_last_seq, digest_user_seqs) = cold
+        .digest(&id, |digest| {
+            (
+                digest.last_sequence(),
+                digest.user_messages().unwrap().to_vec(),
+            )
+        })
+        .await
+        .unwrap();
+    // Confirm the global LRU entry for `id` actually got evicted mid-build.
+    assert!(cold.index_get(&id, |_| ()).is_none());
+    assert_eq!(digest_last_seq, total_events);
+    assert_eq!(digest_user_seqs, expected_user_seqs);
+
+    // Also run `recover()` under fresh cold eviction and verify
+    // `manifest.last_sequence` never regresses.
+    let cold_recover = ConversationStore::new(root.clone()).await.unwrap();
+    cold_recover.set_evict_index_each_digest_page(true);
+    let recovered = cold_recover.recover(&id).await.unwrap();
+    assert_eq!(recovered.last_sequence, total_events);
+
+    // And `user_messages().sequences` is 100% complete under cold eviction too.
+    let cold_outline = ConversationStore::new(root.clone()).await.unwrap();
+    cold_outline.set_evict_index_each_digest_page(true);
+    let outline = cold_outline
+        .user_messages(&id, 0, None, 200, ReplayDetail::Full)
+        .await
+        .unwrap();
+    assert_eq!(outline.sequences.as_ref(), &expected_user_seqs);
+    assert_eq!(
+        outline
+            .events
+            .iter()
+            .map(|e| e.sequence)
+            .collect::<Vec<_>>(),
+        expected_user_seqs
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn replay_pending_delta_flush_completes_cleanly_when_caller_aborted() {
+    let root = temp_dir("todex-store04-replay-abort");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+
+    let hub = ConversationEventHub::default();
+    let mut rx = hub.subscribe(&id);
+    store
+        .append_delta_and_publish(
+            &id,
+            "message.delta",
+            json!({ "turnId": "t-abort", "delta": "must-not-drop" }),
+            DeltaFragment::keyed("blk-abort", &["/delta"]),
+            &hub,
+        )
+        .await
+        .unwrap();
+
+    // Pause blocking journal writes so the replay-triggered flush is caught
+    // deterministically mid-I/O when the caller task is aborted.
+    let writes_before = store.journal_writes_started();
+    let hold = store.hold_journal_writes();
+
+    let replay_store = store.clone();
+    let replay_id = id.clone();
+    let replay_task = tokio::spawn(async move { replay_store.replay(&replay_id, 0, 50).await });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while store.journal_writes_started() == writes_before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for replay-triggered delta flush to enter journal write"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // Abort the replay caller while the flush's blocking journal write is held.
+    replay_task.abort();
+    let join_err = replay_task.await.unwrap_err();
+    assert!(join_err.is_cancelled());
+
+    // Release the hold: the detached flush must finish committing cleanly and
+    // release the conversation lock with no dropped delta.
+    drop(hold);
+
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("detached flush must publish committed delta")
+        .unwrap();
+    assert_eq!(committed.sequence, 1);
+    assert_eq!(committed.payload["delta"], "must-not-drop");
+
+    // Subsequent writes/reads acquire the conversation lock cleanly (no dangling lock).
+    let next = store
+        .append(&id, "provider.event", json!({ "after": true }))
+        .await
+        .unwrap();
+    assert_eq!(next.sequence, 2);
+
+    let history = store.complete_history(&id).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].payload["delta"], "must-not-drop");
+    assert_eq!(history[1].sequence, 2);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn timed_delta_flush_retries_after_clean_rollback() {
+    let root = temp_dir("todex-store04-timed-retry");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+
+    let hub = ConversationEventHub::default();
+    let mut rx = hub.subscribe(&id);
+
+    // Inject a single clean-rollback journal write fault before the timed flush fires.
+    store.fail_next_journal_write(8);
+    store
+        .append_delta_and_publish(
+            &id,
+            "message.delta",
+            json!({ "turnId": "t-retry", "delta": "retried-delta" }),
+            DeltaFragment::keyed("blk-retry", &["/delta"]),
+            &hub,
+        )
+        .await
+        .unwrap();
+
+    // Without calling any manual flush or follow-up append, the timed flush
+    // fails once, restores the delta, and retries after backoff (~200ms).
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed delta flush must retry after rollback and publish")
+        .unwrap();
+    assert_eq!(ev.sequence, 1);
+    assert_eq!(ev.payload["delta"], "retried-delta");
+
+    let history = store.complete_history(&id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].payload["delta"], "retried-delta");
+
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn temp_dir(prefix: &str) -> PathBuf {

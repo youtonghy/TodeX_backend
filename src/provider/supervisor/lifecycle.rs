@@ -858,13 +858,25 @@ impl ConversationSupervisor {
                 "read position before turn start was not initialized"
             );
         }
-        if let Err(error) = self
+        match self
             .store
-            .append_many_and_publish(conversation_id, opening, &self.hub)
+            .append_many_and_publish_outcome(conversation_id, opening, &self.hub)
             .await
         {
-            self.active.remove(conversation_id);
-            return Err(error);
+            Ok(committed) => {
+                if let Some(error) = committed.manifest_error {
+                    tracing::warn!(
+                        conversation_id,
+                        turn_id,
+                        error = %error,
+                        "turn opening events committed to journal, but manifest write failed; continuing turn execution with dirty manifest healing"
+                    );
+                }
+            }
+            Err(error) => {
+                self.active.remove(conversation_id);
+                return Err(error);
+            }
         }
 
         tracing::info!(
@@ -1196,17 +1208,29 @@ impl ConversationSupervisor {
                 "read position before provider turn start was not initialized"
             );
         }
-        if let Err(error) = self
+        match self
             .store
-            .append_many_and_publish(
+            .append_many_and_publish_outcome(
                 conversation_id,
                 vec![("turn.started".to_owned(), started)],
                 &self.hub,
             )
             .await
         {
-            self.active.remove(conversation_id);
-            return Err(error);
+            Ok(committed) => {
+                if let Some(error) = committed.manifest_error {
+                    tracing::warn!(
+                        conversation_id,
+                        turn_id,
+                        error = %error,
+                        "provider-initiated turn.started committed to journal, but manifest write failed; continuing turn execution with dirty manifest healing"
+                    );
+                }
+            }
+            Err(error) => {
+                self.active.remove(conversation_id);
+                return Err(error);
+            }
         }
         tracing::info!(
             conversation_id,
@@ -1440,12 +1464,15 @@ impl ConversationSupervisor {
         let result = retry_with_backoff(&TERMINAL_EVENT_RETRY_DELAYS, |attempt| {
             let payload = payload.clone();
             async move {
-                if attempt > 0
-                    && self
+                if attempt > 0 {
+                    match self
                         .journal_has_turn_event(conversation_id, turn_id, event_type)
                         .await
-                {
-                    return Ok(());
+                    {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 self.emit(conversation_id, event_type, payload).await
             }
@@ -1478,7 +1505,7 @@ impl ConversationSupervisor {
         conversation_id: &str,
         turn_id: &str,
         event_type: &str,
-    ) -> bool {
+    ) -> Result<bool, AppError> {
         let recorded = self
             .store
             .digest(conversation_id, |digest| {
@@ -1492,13 +1519,14 @@ impl ConversationSupervisor {
                     ))
                 })
             });
-        match recorded {
-            Ok(recorded) => recorded,
-            Err(error) => {
-                tracing::warn!(conversation_id, error = %error, "failed to read the journal before retrying a terminal event");
-                false
-            }
+        if let Err(error) = &recorded {
+            tracing::warn!(
+                conversation_id,
+                error = %error,
+                "failed to read the journal before retrying a terminal event"
+            );
         }
+        recorded
     }
 
     #[allow(dead_code)]
