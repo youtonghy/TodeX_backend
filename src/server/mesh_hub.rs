@@ -8,6 +8,7 @@
 //! in its info.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -71,25 +72,18 @@ pub(super) fn observed_frame(url: Option<&str>) -> String {
 /// Sends a link's state only when it changed since the last frame.
 #[derive(Default)]
 pub(super) struct StateSync {
-    last: Option<String>,
+    last: HashMap<String, String>,
 }
 
 impl StateSync {
-    /// The `state` frame for `peer` when it changed; `None` while it did
-    /// not, or while no hub joins the two.
+    /// The `state` frame for `peer` containing only the groups that changed
+    /// since the last call; `None` while none changed, or while no hub joins
+    /// the two.
     pub(super) fn next(&mut self, mesh: &MeshStore, peer: &str) -> Option<String> {
-        // The digest is cheap; the state (whole chains) is built only when
-        // it changed.
-        let digest = mesh.hub_state_digest(peer);
-        if self.last.as_deref() == Some(digest.as_str()) {
-            return None;
-        }
-        let groups = mesh.hub_state(peer);
+        let groups = mesh.hub_state_diff(peer, &mut self.last);
         if groups.is_empty() {
-            self.last = None;
             return None;
         }
-        self.last = Some(digest);
         Some(json!({ "t": "state", "groups": groups }).to_string())
     }
 }
@@ -247,6 +241,117 @@ fn is_public(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_sync_diffs_per_group_tracks_own_info_and_resends_after_rejoin() {
+        use crate::mesh::roster::{test_support::*, verify_chain, Member, SignedDoc, NODE_INFO_DOMAIN, NODE_INFO_TYPE};
+        use crate::mesh::NodeFacts;
+
+        let root = std::env::temp_dir().join(format!(
+            "todex-mesh-hub-sync-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mesh = MeshStore::load(&root).unwrap();
+        let hub_vk = crate::mesh::roster::parse_signing_public_key(&mesh.node_public_key()).unwrap();
+
+        let creator = device_key(1);
+        let peer_key = device_key(2);
+        let peer_vk = peer_key.verifying_key();
+
+        let make_group = |seed: u8| {
+            let chain = genesis(&creator, seed);
+            let me = verify_chain(&chain).unwrap().head().members[0].clone();
+            let mut hub = node_member(&hub_vk, &me.id);
+            hub.hub = Some(true);
+            let peer = node_member(&peer_vk, &me.id);
+            let joined = append(&chain, &creator, vec![me, hub, peer.clone()]);
+            let group_id = verify_chain(&joined).unwrap().group_id;
+            (group_id, joined, peer.id)
+        };
+
+        let (g1, c1, peer_id) = make_group(10);
+        let (g2, c2, _) = make_group(20);
+        mesh.accept_chain(&c1).unwrap();
+        mesh.accept_chain(&c2).unwrap();
+
+        let group_ids_in = |frame: String| -> Vec<String> {
+            let Some(Frame::State(groups)) = parse_frame(&frame) else {
+                panic!("expected state frame");
+            };
+            let mut ids: Vec<String> = groups.into_iter().map(|g| g.group_id).collect();
+            ids.sort();
+            ids
+        };
+
+        let mut sync = StateSync::default();
+        // Initial sync sends both shared groups.
+        let mut expected_both = vec![g1.clone(), g2.clone()];
+        expected_both.sort();
+        assert_eq!(
+            group_ids_in(sync.next(&mesh, &peer_id).unwrap()),
+            expected_both
+        );
+        // Unchanged -> None.
+        assert!(sync.next(&mesh, &peer_id).is_none());
+
+        // Update only `g1` with a peer node info -> only `g1` is emitted.
+        let peer_info = SignedDoc::sign(
+            NODE_INFO_DOMAIN,
+            &serde_json::to_vec(&crate::mesh::roster::NodeInfoBody {
+                doc_type: NODE_INFO_TYPE.to_owned(),
+                v: 1,
+                node_id: peer_id.clone(),
+                public_key: base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    peer_vk.as_bytes(),
+                ),
+                seq: 1,
+                name: "peer".to_owned(),
+                transport_protocol: "x25519".to_owned(),
+                transport_public_key: "AAAA".to_owned(),
+                urls: vec!["http://10.0.0.9:7345".to_owned()],
+                signed_at: 1,
+            })
+            .unwrap(),
+            &peer_key,
+        );
+        assert!(mesh.accept_node_infos(&g1, &[peer_info]).unwrap());
+        assert_eq!(group_ids_in(sync.next(&mesh, &peer_id).unwrap()), vec![g1.clone()]);
+        assert!(sync.next(&mesh, &peer_id).is_none());
+
+        // Updating this node's own info bumps `own_seq` -> both groups resend.
+        mesh.node_info(NodeFacts {
+            name: "hub".to_owned(),
+            transport_protocol: "x25519".to_owned(),
+            transport_public_key: "BBBB".to_owned(),
+            urls: vec!["http://10.0.0.1:7345".to_owned()],
+        })
+        .unwrap();
+        assert_eq!(
+            group_ids_in(sync.next(&mesh, &peer_id).unwrap()),
+            expected_both
+        );
+        assert!(sync.next(&mesh, &peer_id).is_none());
+
+        // Removing the hub from `g2` prunes `g2` from `last`, so re-joining
+        // with the exact same chain head still resends `g2`.
+        let head2 = verify_chain(&c2).unwrap().head().members.clone();
+        let without_hub: Vec<Member> = head2
+            .iter()
+            .filter(|m| m.id != mesh.node_id())
+            .cloned()
+            .collect();
+        let left_c2 = append(&c2, &creator, without_hub);
+        assert!(mesh.accept_chain(&left_c2).unwrap().left);
+        assert!(sync.next(&mesh, &peer_id).is_none());
+
+        assert!(mesh.accept_chain(&c2).unwrap().joined);
+        assert_eq!(group_ids_in(sync.next(&mesh, &peer_id).unwrap()), vec![g2.clone()]);
+        assert!(sync.next(&mesh, &peer_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn frames_parse_and_unknown_ones_are_ignored() {

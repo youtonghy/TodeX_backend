@@ -760,6 +760,7 @@ impl MeshStore {
 
     /// [`Self::hub_groups`] with their chains and the node infos this node
     /// holds, its own included: what it hands `peer`.
+    #[cfg(test)]
     pub(crate) fn hub_state(&self, peer: &str) -> Vec<GroupDocs> {
         let groups = self.hub_groups(peer);
         let Ok(inner) = self.lock() else {
@@ -784,28 +785,48 @@ impl MeshStore {
             .collect()
     }
 
-    /// What [`Self::hub_state`] carries, in short: each group's head and the
-    /// `seq` of every node info. It changes whenever the state does.
-    pub(crate) fn hub_state_digest(&self, peer: &str) -> String {
-        let groups = self.hub_groups(peer);
+    /// Groups shared with `peer` through a hub whose state changed since `last`
+    /// (per-group digest map, updated in place). Unshared or removed groups are
+    /// pruned from `last` so re-joining or re-sharing resends them.
+    pub(crate) fn hub_state_diff(
+        &self,
+        peer: &str,
+        last: &mut std::collections::HashMap<String, String>,
+    ) -> Vec<GroupDocs> {
         let Ok(inner) = self.lock() else {
-            return String::new();
+            return Vec::new();
         };
-        let mut digest = inner
-            .node_info
-            .as_ref()
-            .map_or(0, |(_, body)| body.seq)
-            .to_string();
-        for group_id in &groups {
-            let Some(group) = inner.groups.get(group_id) else {
+        let own_seq = inner.node_info.as_ref().map_or(0, |(_, body)| body.seq);
+        let own = inner.node_info.as_ref().map(|(doc, _)| doc);
+        let mut active = std::collections::HashSet::new();
+        let mut changed = Vec::new();
+        for (group_id, group) in &inner.groups {
+            if !(shares_hub(group, &self.node_id, peer) || shares_hub(group, peer, &self.node_id)) {
                 continue;
-            };
-            digest.push_str(&format!(" {group_id}:{}", group.chain.head_hash_b64()));
-            for (node_id, (_, seq)) in &group.node_infos {
-                digest.push_str(&format!(",{node_id}={seq}"));
             }
+            active.insert(group_id.as_str());
+            let mut digest = format!("{own_seq}:{}", group.chain.head_hash_b64());
+            for (node_id, (_, seq)) in &group.node_infos {
+                use std::fmt::Write as _;
+                let _ = write!(digest, ",{node_id}={seq}");
+            }
+            if last.get(group_id.as_str()).map(String::as_str) == Some(digest.as_str()) {
+                continue;
+            }
+            last.insert(group_id.clone(), digest);
+            changed.push(GroupDocs {
+                group_id: group_id.clone(),
+                chain: group.chain.docs.clone(),
+                node_infos: group
+                    .node_infos
+                    .values()
+                    .map(|(doc, _)| doc.clone())
+                    .chain(own.cloned())
+                    .collect(),
+            });
         }
-        digest
+        last.retain(|group_id, _| active.contains(group_id.as_str()));
+        changed
     }
 
     /// The `urls` of `node`'s info as this node holds it.
