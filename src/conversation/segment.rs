@@ -374,11 +374,11 @@ pub(super) struct LoadedIndex {
     pub body: SegmentIndexBody,
 }
 
-/// Read and check `events.NNNNNN.idx` against its `.seg`: the index
-/// checksum, the frame table, and the `.seg` length and header id. The
-/// `.seg` content itself is only hashed by [`verify_segment_file`] (crash
-/// recovery) — every frame read verifies the frame's CRC-32.
-pub(super) fn load_index(directory: &Path, number: u64) -> Result<LoadedIndex, SegmentError> {
+/// Parse and checksum `events.NNNNNN.idx` without opening `.seg`.
+fn load_index_body(
+    directory: &Path,
+    number: u64,
+) -> Result<(SealedSegment, SegmentIndexBody), SegmentError> {
     let raw = std::fs::read(directory.join(index_name(number)))?;
     let file: IndexFileIn<'_> = serde_json::from_slice(&raw)?;
     if hex(&Sha256::digest(file.body.get().as_bytes())) != file.sha256 {
@@ -386,6 +386,15 @@ pub(super) fn load_index(directory: &Path, number: u64) -> Result<LoadedIndex, S
     }
     let body: SegmentIndexBody = serde_json::from_str(file.body.get())?;
     let segment = SealedSegment::from_body(number, &body)?;
+    Ok((segment, body))
+}
+
+/// Read and check `events.NNNNNN.idx` against its `.seg`: the index
+/// checksum, the frame table, and the `.seg` length and header id. The
+/// `.seg` content itself is only hashed by [`verify_segment_file`] (crash
+/// recovery) — every frame read verifies the frame's CRC-32.
+pub(super) fn load_index(directory: &Path, number: u64) -> Result<LoadedIndex, SegmentError> {
+    let (segment, body) = load_index_body(directory, number)?;
     let mut seg = std::fs::File::open(directory.join(segment_name(number)))?;
     if seg.metadata()?.len() != body.seg_bytes {
         return Err(invalid("segment file length does not match its index"));
@@ -413,47 +422,170 @@ pub(super) fn index_max_source_number(directory: &Path, number: u64) -> Option<u
         .max()
 }
 
-/// Returns `true` only when `path` is readable, holds at least one valid
-/// journal record (with no corrupt lines), and EVERY record's sequence falls
-/// strictly within `first_sequence..=last_sequence`. Any I/O error, empty
-/// file, corrupt line, or out-of-range sequence returns `false` so crash
-/// reconciliation preserves the file instead of deleting potentially unique
-/// events.
-fn plain_file_covered_by_segment(path: &Path, first_sequence: u64, last_sequence: u64) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+/// Returns `Some((min_seq, max_seq, contiguous))` only when `path` is readable,
+/// holds at least one valid journal record (with no corrupt lines), and EVERY
+/// record's sequence falls strictly within `first_sequence..=last_sequence`.
+/// `contiguous` is `true` iff the file's records form an unbroken ascending
+/// sequence `min_seq..=max_seq`. Any I/O error, empty file, corrupt line, or
+/// out-of-range sequence returns `None` so crash reconciliation preserves the
+/// file instead of deleting potentially unique events.
+fn plain_file_covered_range(
+    path: &Path,
+    first_sequence: u64,
+    last_sequence: u64,
+) -> Option<(u64, u64, bool)> {
+    let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut line = Vec::new();
+    let mut min_seq = u64::MAX;
+    let mut max_seq = 0u64;
+    let mut prev_seq: Option<u64> = None;
+    let mut contiguous = true;
     let mut count = 0u64;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => return false,
+            Err(_) => return None,
         }
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(event) = decode_journal_record(trimmed, "") else {
-            return false;
-        };
+        let event = decode_journal_record(trimmed, "").ok()?;
         if event.sequence < first_sequence || event.sequence > last_sequence {
-            return false;
+            return None;
         }
+        if let Some(prev) = prev_seq {
+            if event.sequence != prev.saturating_add(1) {
+                contiguous = false;
+            }
+        }
+        prev_seq = Some(event.sequence);
+        min_seq = min_seq.min(event.sequence);
+        max_seq = max_seq.max(event.sequence);
         count += 1;
     }
-    count > 0
+    (count > 0).then_some((min_seq, max_seq, contiguous))
 }
 
-/// Hash the whole `.seg` and compare it with its index.
+/// Returns `true` iff the union of closed intervals `ranges` covers every
+/// integer in `first_sequence..=last_sequence` without gaps.
+fn ranges_cover_completely(
+    ranges: impl IntoIterator<Item = (u64, u64)>,
+    first_sequence: u64,
+    last_sequence: u64,
+) -> bool {
+    if first_sequence > last_sequence {
+        return false;
+    }
+    let mut intervals: Vec<(u64, u64)> = ranges.into_iter().collect();
+    intervals.sort_unstable();
+    let mut covered_until: Option<u64> = None;
+    for (lo, hi) in intervals {
+        match covered_until {
+            None => {
+                if lo > first_sequence {
+                    return false;
+                }
+                covered_until = Some(hi);
+            }
+            Some(end) => {
+                if lo > end.saturating_add(1) {
+                    return false;
+                }
+                covered_until = Some(end.max(hi));
+            }
+        }
+        if covered_until.is_some_and(|end| end >= last_sequence) {
+            return true;
+        }
+    }
+    covered_until.is_some_and(|end| end >= last_sequence)
+}
+
+/// Sequence range `(first, last)` of segment `number`, read from its `.idx`
+/// when valid or by walking frame headers in `.seg` when `.idx` is missing or
+/// unreadable. Blocking.
+pub(super) fn segment_sequence_range(directory: &Path, number: u64) -> Option<(u64, u64)> {
+    if let Ok(loaded) = load_index(directory, number) {
+        return Some((loaded.segment.first, loaded.segment.last));
+    }
+    let frames = walk_frames(&directory.join(segment_name(number))).ok()?;
+    let range_of = |only_envelopes: bool| {
+        let mut first = u64::MAX;
+        let mut last = 0u64;
+        let mut found = false;
+        for frame in &frames {
+            if frame.count == 0 || (only_envelopes && frame.stream != STREAM_ENVELOPE) {
+                continue;
+            }
+            first = first.min(frame.first);
+            last = last.max(frame.first + u64::from(frame.count) - 1);
+            found = true;
+        }
+        found.then_some((first, last))
+    };
+    range_of(true).or_else(|| range_of(false))
+}
+
+/// Removes numbered plaintext shards (`events.NNNNNN.jsonl`, never active
+/// `events.jsonl`) whose records are completely covered by
+/// `first_sequence..=last_sequence`. Used after lossless segment salvage so
+/// leftover source shards do not remain alongside the rebuilt segment.
+/// Blocking.
+pub(super) fn remove_covered_plain_leftovers(
+    directory: &Path,
+    first_sequence: u64,
+    last_sequence: u64,
+) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if numbered(&name, ".jsonl").is_none() {
+            continue;
+        }
+        let path = entry.path();
+        if plain_file_covered_range(&path, first_sequence, last_sequence).is_some() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if removed {
+        sync_directory_blocking(directory)?;
+    }
+    Ok(removed)
+}
+
+/// Hash the whole `.seg` and check its header, length, and SHA-256 against its index.
 pub(super) fn verify_segment_file(path: &Path, body: &SegmentIndexBody) -> std::io::Result<bool> {
     let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != body.seg_bytes {
+        return Ok(false);
+    }
+    let mut header = [0u8; SEGMENT_HEADER_BYTES as usize];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(false);
+    }
+    if &header[..SEGMENT_MAGIC.len()] != SEGMENT_MAGIC
+        || hex(&header[SEGMENT_MAGIC.len()..]) != body.segment_id
+    {
+        return Ok(false);
+    }
     let mut hasher = Sha256::new();
+    hasher.update(header);
     let mut buffer = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
+    let mut total = SEGMENT_HEADER_BYTES;
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -1726,13 +1858,14 @@ pub(super) struct Reconciled {
 /// Restore the §4.1 invariants after a crash. An interrupted
 /// replacement swap of an older version is finished or rolled back first. Then for every
 /// `.seg`/`.idx`: an `.idx` without its `.seg` is removed; a pair whose
-/// plaintext sources still exist is kept (and the sources removed) only
-/// when the whole `.seg` hashes to its index, otherwise the pair is
-/// removed and the sources stay; a `.seg` whose index is unusable is
-/// removed when a plaintext file of the same number exists (the conversion
-/// is redone) and otherwise left for segment salvage. Leftover build
-/// temporaries are removed unless `building` says a build is writing them.
-/// Blocking.
+/// plaintext sources still exist is kept (and the covered sources removed) only
+/// when the whole `.seg` hashes to its index; if verification fails, the pair
+/// is rolled back only when every listed source is still present and proves
+/// complete coverage of `first_sequence..=last_sequence`, otherwise `.seg`/`.idx`
+/// stays for salvage; a `.seg` whose `.idx` is missing or unreadable is always
+/// preserved for salvage (a same-numbered `.jsonl` may only hold one shard of a
+/// merged segment). Leftover build temporaries are removed unless `building`
+/// says a build is writing them. Blocking.
 pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::Result<Reconciled> {
     let mut outcome = Reconciled::default();
     let mut segs = BTreeSet::new();
@@ -1804,30 +1937,46 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
             if !has_candidate_plain {
                 continue;
             }
-            match load_index(directory, number) {
-                Ok(loaded) => {
-                    let covered_leftovers: Vec<&String> = loaded
-                        .body
+            match load_index_body(directory, number) {
+                Ok((_, body)) => {
+                    let covered_leftovers: Vec<(&String, (u64, u64, bool))> = body
                         .sources
                         .iter()
-                        .filter(|source| {
-                            plain_names.contains(source.as_str())
-                                && plain_file_covered_by_segment(
-                                    &directory.join(source.as_str()),
-                                    loaded.body.first_sequence,
-                                    loaded.body.last_sequence,
-                                )
+                        .filter_map(|source| {
+                            if !plain_names.contains(source.as_str()) {
+                                return None;
+                            }
+                            let range = plain_file_covered_range(
+                                &directory.join(source.as_str()),
+                                body.first_sequence,
+                                body.last_sequence,
+                            )?;
+                            Some((source, range))
                         })
                         .collect();
                     if covered_leftovers.is_empty() {
                         continue;
                     }
-                    outcome.changed = true;
-                    if verify_segment_file(&directory.join(segment_name(number)), &loaded.body)? {
-                        for source in covered_leftovers {
+                    if verify_segment_file(&directory.join(segment_name(number)), &body)? {
+                        outcome.changed = true;
+                        for (source, _) in covered_leftovers {
                             remove(source.clone())?;
                         }
-                    } else {
+                    } else if !body.sources.is_empty()
+                        && covered_leftovers.len() == body.sources.len()
+                        && covered_leftovers
+                            .iter()
+                            .all(|(_, (_, _, contiguous))| *contiguous)
+                        && ranges_cover_completely(
+                            covered_leftovers.iter().map(|(_, (lo, hi, _))| (*lo, *hi)),
+                            body.first_sequence,
+                            body.last_sequence,
+                        )
+                    {
+                        // Every source shard is still present and proves full
+                        // contiguous coverage of the segment's sequence range,
+                        // so rolling back the failed `.seg`/`.idx` is lossless.
+                        outcome.changed = true;
                         remove(segment_name(number))?;
                         remove(index_name(number))?;
                     }
@@ -1836,11 +1985,9 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
                     return Err(error);
                 }
                 Err(_) => {
-                    if plains.contains(&number) {
-                        remove(segment_name(number))?;
-                        remove(index_name(number))?;
-                        outcome.changed = true;
-                    }
+                    // An unreadable or missing `.idx` cannot prove which
+                    // plaintext shards were merged into `.seg`. Preserve `.seg`
+                    // so salvage recovers every intact record from it.
                 }
             }
         }
@@ -2425,13 +2572,14 @@ mod tests {
         assert!(!clean.changed);
         assert!(directory.join("events.000003.seg").exists());
 
-        // When a plain file of segment 3's number DOES exist alongside its corrupt
-        // `.idx`, segment 3 falls in range and the corrupt `.seg`/`.idx` pair is removed.
+        // Even when a plain file of segment 3's number exists alongside its
+        // corrupt `.idx`, `reconcile_directory` must NOT delete `.seg` because
+        // a corrupt/missing `.idx` cannot prove whether `.seg` merged multiple
+        // shards; preserve `.seg` for salvage instead.
         write_plain(&directory, "events.000003.jsonl", &events[40..]);
-        let repaired = reconcile_directory(&directory, false).unwrap();
-        assert!(repaired.changed);
-        assert!(!directory.join("events.000003.seg").exists());
-        assert!(!directory.join("events.000003.idx").exists());
+        let preserved = reconcile_directory(&directory, false).unwrap();
+        assert!(!preserved.changed);
+        assert!(directory.join("events.000003.seg").exists());
         assert!(directory.join("events.000003.jsonl").exists());
         assert!(directory.join("events.000001.seg").exists());
 
@@ -2498,6 +2646,21 @@ mod tests {
         assert!(outcome.changed);
         assert!(directory.join("events.000001.jsonl").exists());
         assert!(!directory.join("events.000002.jsonl").exists());
+
+        // Case 6: partial leftover (only shard 1 of 2 present) alongside a
+        // segment that fails hash verification MUST preserve `.seg`/`.idx` for
+        // salvage instead of deleting `.seg` and losing shard 2 (`21..=40`).
+        write_plain(&directory, "events.000001.jsonl", &events[..20]);
+        let seg_path = directory.join("events.000001.seg");
+        let mut damaged = std::fs::read(&seg_path).unwrap();
+        let last_idx = damaged.len() - 1;
+        damaged[last_idx] ^= 0xff;
+        std::fs::write(&seg_path, &damaged).unwrap();
+        let outcome = reconcile_directory(&directory, false).unwrap();
+        assert!(!outcome.changed);
+        assert!(seg_path.exists());
+        assert!(directory.join("events.000001.idx").exists());
+        assert!(directory.join("events.000001.jsonl").exists());
 
         std::fs::remove_dir_all(directory).unwrap();
     }

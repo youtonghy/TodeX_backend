@@ -290,16 +290,15 @@ pub(super) fn boundary_sequence(
     last: bool,
 ) -> Result<Option<u64>, AppError> {
     if file.is_sealed_segment() {
+        let number = file.number().unwrap_or_default();
         return Ok(
-            segment::load_index(directory, file.number().unwrap_or_default())
-                .ok()
-                .map(|loaded| {
-                    if last {
-                        loaded.segment.last
-                    } else {
-                        loaded.segment.first
-                    }
-                }),
+            segment::segment_sequence_range(directory, number).map(|(first, last_seq)| {
+                if last {
+                    last_seq
+                } else {
+                    first
+                }
+            }),
         );
     }
     let bytes = match std::fs::read(directory.join(&file.name)) {
@@ -404,11 +403,17 @@ impl ConversationStore {
         let id = conversation_id.to_owned();
         let lost = tokio::task::spawn_blocking(move || {
             let salvaged = segment::salvage_segment(&path, &id, number, first, last, &backup_name)?;
+            let salvaged_first = salvaged.prepared.body.first_sequence;
+            let salvaged_last = salvaged.prepared.body.last_sequence;
             if let Err(error) =
                 segment::replace_with_salvaged(&path, &salvaged.prepared, &backup_name)
             {
                 salvaged.prepared.discard();
                 return Err(error);
+            }
+            if salvaged.lost == 0 {
+                let _ =
+                    segment::remove_covered_plain_leftovers(&path, salvaged_first, salvaged_last);
             }
             Ok(salvaged.lost)
         })
@@ -423,6 +428,7 @@ impl ConversationStore {
         );
         self.index_remove(conversation_id);
         self.digests.remove(conversation_id);
+        self.user_message_scans.remove(conversation_id);
         self.tails.remove(conversation_id);
         Ok(())
     }
@@ -448,6 +454,7 @@ impl ConversationStore {
         let before = files[..position].to_vec();
         let after = files[position + 1..].to_vec();
         tokio::task::spawn_blocking(move || {
+            let seg_walked = segment::segment_sequence_range(&path, number);
             let first = match before.last() {
                 None => 1,
                 Some(file) => boundary_sequence(&path, file, &id, true)?
@@ -458,10 +465,21 @@ impl ConversationStore {
                         ))
                     })?,
             };
-            let last = match after.iter().find(|file| file.bytes > 0) {
-                None => None,
-                Some(file) => boundary_sequence(&path, file, &id, false)?.map(|next| next - 1),
-            };
+            // Skip any leftover plaintext shard whose sequences fall inside
+            // this segment's own range so salvage does not truncate to `last < first`.
+            let min_next = seg_walked.map_or(first, |(_, walked_last)| walked_last.max(first));
+            let mut last = None;
+            for file in &after {
+                if file.bytes == 0 {
+                    continue;
+                }
+                if let Some(next) = boundary_sequence(&path, file, &id, false)? {
+                    if next > min_next {
+                        last = Some(next - 1);
+                        break;
+                    }
+                }
+            }
             Ok::<_, AppError>((first, last))
         })
         .await
@@ -477,8 +495,7 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
     ) -> Result<(Option<ConversationEvent>, bool), AppError> {
-        let _guard = self.lock(conversation_id).await;
-        self.flush_pending_delta_logged(conversation_id).await;
+        let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
         if self.is_ephemeral(conversation_id) {
             return Ok((self.ephemeral_last_event(conversation_id)?, true));
         }
@@ -504,8 +521,7 @@ impl ConversationStore {
     /// sequence, time and status (an unfinished turn becomes `Interrupted`)
     /// come from the digest, so the journal is never loaded whole.
     pub async fn recover(&self, conversation_id: &str) -> Result<ConversationManifest, AppError> {
-        let _guard = self.lock(conversation_id).await;
-        self.flush_pending_delta_logged(conversation_id).await;
+        let _guard = self.lock_and_flush_pending_delta(conversation_id).await;
         let mut manifest = self.get_unlocked(conversation_id).await?;
         if manifest.ephemeral {
             return self.ephemeral_recover_locked(conversation_id, manifest);

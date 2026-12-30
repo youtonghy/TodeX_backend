@@ -225,6 +225,10 @@ pub struct ConversationStore {
     /// when a segment's digest was not already collected during cold index build.
     #[cfg(test)]
     digest_idx_fallback_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test hook: when set, `ensure_digest_locked` deterministically evicts the
+    /// global 64-entry index LRU after each plaintext page read.
+    #[cfg(test)]
+    evict_index_each_digest_page: Arc<std::sync::atomic::AtomicBool>,
     /// Test hook: the next status-changing manifest write fails (see
     /// [`Self::fail_next_manifest_write`]).
     #[cfg(test)]
@@ -464,6 +468,8 @@ impl ConversationStore {
             journal_write_fault: Arc::default(),
             #[cfg(test)]
             digest_idx_fallback_reads: Arc::default(),
+            #[cfg(test)]
+            evict_index_each_digest_page: Arc::default(),
             #[cfg(test)]
             manifest_write_fault: Arc::default(),
             #[cfg(test)]
@@ -804,15 +810,47 @@ fn sealed_segment_number(name: &str) -> Option<u64> {
     segment::numbered(name, ".jsonl")
 }
 
+/// First valid record sequence in a plaintext journal file, or `None` when the
+/// file has no decodable record. Blocking.
+fn first_plain_sequence_blocking(path: &Path) -> Option<u64> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        let trimmed = trim_ascii(&line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(event) = decode_journal_record(trimmed, "") {
+            return Some(event.sequence);
+        }
+    }
+}
+
 /// Ordered journal files of a conversation directory: sealed segments
 /// (`events.NNNNNN.seg`, or `events.NNNNNN.jsonl` awaiting conversion) by
 /// number followed by the active `events.jsonl` when present. Everything
 /// else — `.idx` siblings, `events.corrupt.*` backups, manifests,
 /// temporaries — is ignored. The list is the journal's identity: any
 /// rename, append, conversion or truncation changes it.
+///
+/// When a `.seg` and a `.jsonl` share the same segment number (for example,
+/// legacy shard reuse where `events.000001.jsonl` holds newer sequences after
+/// `events.000001.seg`, or a leftover shard beside a `.seg` whose `.idx` is
+/// missing), `.seg` sorts before `.jsonl` unless `.jsonl`'s first valid
+/// sequence is strictly below the segment's first sequence.
 pub(super) async fn journal_files(directory: &Path) -> Result<Vec<JournalFile>, AppError> {
     let mut sealed: Vec<((u64, bool), JournalFile)> = Vec::new();
     let mut active = None;
+    let mut plain_numbers = HashSet::new();
+    let mut seg_numbers = HashSet::new();
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -824,9 +862,9 @@ pub(super) async fn journal_files(directory: &Path) -> Result<Vec<JournalFile>, 
         let key = if is_active {
             None
         } else if let Some(number) = sealed_segment_number(&name) {
-            Some((number, false))
+            Some((number, true))
         } else {
-            segment::numbered(&name, ".seg").map(|number| (number, true))
+            segment::numbered(&name, ".seg").map(|number| (number, false))
         };
         if !is_active && key.is_none() {
             continue;
@@ -842,7 +880,44 @@ pub(super) async fn journal_files(directory: &Path) -> Result<Vec<JournalFile>, 
         };
         match key {
             None => active = Some(file),
-            Some(key) => sealed.push((key, file)),
+            Some((number, is_plain)) => {
+                if is_plain {
+                    plain_numbers.insert(number);
+                } else {
+                    seg_numbers.insert(number);
+                }
+                sealed.push(((number, is_plain), file));
+            }
+        }
+    }
+    // Only perform boundary inspection when a segment number actually has both
+    // `.seg` and `.jsonl` present on disk.
+    let colliding: Vec<u64> = seg_numbers.intersection(&plain_numbers).copied().collect();
+    if !colliding.is_empty() {
+        let dir = directory.to_owned();
+        let plain_before_seg: HashSet<u64> = tokio::task::spawn_blocking(move || {
+            let mut before = HashSet::new();
+            for number in colliding {
+                let plain_path = dir.join(format!("events.{number:06}.jsonl"));
+                if let (Some(plain_first), Some((seg_first, _))) = (
+                    first_plain_sequence_blocking(&plain_path),
+                    segment::segment_sequence_range(&dir, number),
+                ) {
+                    if plain_first < seg_first {
+                        before.insert(number);
+                    }
+                }
+            }
+            before
+        })
+        .await
+        .map_err(blocking_error)?;
+        if !plain_before_seg.is_empty() {
+            for ((number, is_plain), _) in &mut sealed {
+                if plain_before_seg.contains(number) {
+                    *is_plain = !*is_plain;
+                }
+            }
         }
     }
     sealed.sort_by_key(|(key, _)| *key);
