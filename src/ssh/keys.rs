@@ -15,9 +15,15 @@ use std::{
     time::Duration,
 };
 
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine as _,
+};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ssh_key::{public::KeyData, Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey};
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 use super::{SshService, ASKPASS_DIR};
@@ -42,10 +48,19 @@ const KEYGEN_LIMITS: CommandLimits = CommandLimits {
     timeout: Duration::from_secs(30),
     output_limit: 64 * 1024,
 };
+const QUERY_LIMITS: CommandLimits = CommandLimits {
+    timeout: Duration::from_secs(5),
+    output_limit: 64 * 1024,
+};
 /// Files OpenSSH gives a meaning other than "key"; never listed or created.
 const RESERVED_PREFIXES: &[&str] = &["config", "known_hosts", "authorized_keys", "environment"];
 
 const OPENSSH_HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+const OPENSSH_FOOTER: &str = "-----END OPENSSH PRIVATE KEY-----";
+const OPENSSH_KEY_MAGIC: &[u8] = b"openssh-key-v1\0";
+const PQ_KEY_OPENSSH_ALG: &str = "ssh-mldsa44-ed25519";
+const PQ_KEY_KIND_NAME: &str = "mldsa44-ed25519";
+const CLASSIC_KEY_KINDS: &[&str] = &["ed25519", "rsa", "ecdsa"];
 /// Legacy PEM private keys: PKCS#1 RSA/DSA, SEC1 EC, PKCS#8 (plain/encrypted).
 const PEM_HEADERS: &[(&str, &str)] = &[
     ("-----BEGIN RSA PRIVATE KEY-----", "ssh-rsa"),
@@ -84,6 +99,7 @@ pub(crate) struct SshKeyView {
 pub(crate) struct SshKeyList {
     pub ssh_directory: String,
     pub agent_available: bool,
+    pub supported_algorithms: Vec<String>,
     pub keys: Vec<SshKeyView>,
 }
 
@@ -105,6 +121,8 @@ pub(crate) enum KeyKind {
     Ed25519,
     Rsa,
     Ecdsa,
+    #[serde(rename = "mldsa44-ed25519")]
+    Mldsa44Ed25519,
 }
 
 #[derive(Deserialize)]
@@ -171,8 +189,12 @@ impl SshService {
                 .map_err(|error| AppError::Anyhow(error.into()))?
                 .map_err(AppError::from)
         };
-        let (scanned, agent, hosts) =
-            tokio::join!(scan, self.agent_fingerprints(), self.list_hosts());
+        let (scanned, agent, hosts, supported_algorithms) = tokio::join!(
+            scan,
+            self.agent_fingerprints(),
+            self.list_hosts(),
+            self.supported_key_algorithms()
+        );
         let mut keys = scanned?;
         let identity_users = match hosts {
             Ok(hosts) => {
@@ -212,8 +234,40 @@ impl SshService {
         Ok(SshKeyList {
             ssh_directory: dir.display().to_string(),
             agent_available: agent.is_some(),
+            supported_algorithms,
             keys,
         })
+    }
+
+    /// Key generation algorithms supported right now on this backend host.
+    /// Classical algorithms are always generated in-process; hybrid
+    /// post-quantum `mldsa44-ed25519` is included when the local `ssh` binary
+    /// advertises `ssh-mldsa44-ed25519` via `ssh -Q key`.
+    pub(crate) async fn supported_key_algorithms(&self) -> Vec<String> {
+        let mut algorithms: Vec<String> = CLASSIC_KEY_KINDS
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect();
+        if self.supports_pq_key().await {
+            algorithms.push(PQ_KEY_KIND_NAME.to_owned());
+        }
+        algorithms
+    }
+
+    async fn supports_pq_key(&self) -> bool {
+        let mut command = external_command::secure_command(&self.inner.ssh_bin);
+        command.args(["-Q", "key"]);
+        prepare_captured(&mut command, false);
+        match external_command::run(command, None, QUERY_LIMITS).await {
+            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.trim() == PQ_KEY_OPENSSH_ALG),
+            Ok(_) => false,
+            Err(error) => {
+                tracing::debug!(%error, "ssh -Q key failed; assuming classical key algorithms only");
+                false
+            }
+        }
     }
 
     /// SHA256 fingerprints of the identities in the user's ssh-agent, or
@@ -271,8 +325,8 @@ impl SshService {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(|line| {
-                PublicKey::from_openssh(line)
-                    .map_err(|_| invalid("publicKey is not a valid OpenSSH public key"))
+                ParsedPublicKey::parse_openssh(line)
+                    .ok_or_else(|| invalid("publicKey is not a valid OpenSSH public key"))
             })
             .transpose()?;
         let mut private =
@@ -302,13 +356,10 @@ impl SshService {
                     .keygen(&["-l", "-E", "sha256"], &private, None)
                     .await?
                     .map_err(|_| invalid("privateKey is encrypted; provide its passphrase"))?;
-                if listed.split_whitespace().nth(1)
-                    != Some(sha256_fingerprint(supplied.key_data()).as_str())
-                {
+                if listed.split_whitespace().nth(1) != Some(supplied.fingerprint.as_str()) {
                     return Err(invalid("publicKey does not match privateKey"));
                 }
-                let public = supplied.to_openssh().map_err(encoding_error)?;
-                return Ok((private, public));
+                return Ok((private, supplied.openssh_line));
             }
         };
         let derived = derived.lines().next().unwrap_or_default().trim();
@@ -323,11 +374,10 @@ impl SshService {
                 fn key_of(line: &str) -> Vec<&str> {
                     line.split_whitespace().take(2).collect()
                 }
-                let supplied = supplied.to_openssh().map_err(encoding_error)?;
-                if key_of(&supplied) != key_of(derived) {
+                if key_of(&supplied.openssh_line) != key_of(derived) {
                     return Err(invalid("publicKey does not match privateKey"));
                 }
-                supplied
+                supplied.openssh_line
             }
             None => derived.to_owned(),
         };
@@ -395,22 +445,118 @@ impl SshService {
             )));
         }
         let comment = comment.to_owned();
-        let passphrase = checked_passphrase(request.passphrase.as_deref())?.map(str::to_owned);
+        let passphrase = checked_passphrase(request.passphrase.as_deref())?
+            .map(|value| zeroize::Zeroizing::new(value.to_owned()));
         let dir = self.ssh_dir()?;
         let name = request.name.clone();
         let kind = request.algorithm;
         drop(request);
         let file_name = name.clone();
+        if kind == KeyKind::Mldsa44Ed25519 {
+            if !self.supports_pq_key().await {
+                return Err(AppError::Unsupported(format!(
+                    "local OpenSSH does not support {PQ_KEY_OPENSSH_ALG} keys (requires OpenSSH 10.6+)"
+                )));
+            }
+            let (private, public) = self
+                .generate_pq_pair(&comment, passphrase.as_deref().map(String::as_str))
+                .await?;
+            drop(passphrase);
+            tokio::task::spawn_blocking(move || {
+                write_key_pair(&dir, &file_name, &private, &public)
+            })
+            .await
+            .map_err(|error| AppError::Anyhow(error.into()))??;
+            return self.key_view(&name).await;
+        }
         tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            let mut passphrase = passphrase;
-            let result = generate_pair(kind, &comment, passphrase.as_deref())
+            let result = generate_pair(kind, &comment, passphrase.as_deref().map(String::as_str))
                 .and_then(|(private, public)| write_key_pair(&dir, &file_name, &private, &public));
-            passphrase.zeroize();
+            drop(passphrase);
             result
         })
         .await
         .map_err(|error| AppError::Anyhow(error.into()))??;
         self.key_view(&name).await
+    }
+
+    /// Generates an `mldsa44-ed25519` key pair via the system `ssh-keygen`
+    /// into an owner-only temporary path under [`ASKPASS_DIR`]. When a
+    /// passphrase is provided, it is delivered strictly via `SSH_ASKPASS`
+    /// from a one-shot owner-only file, never argv or the environment.
+    async fn generate_pq_pair(
+        &self,
+        comment: &str,
+        passphrase: Option<&str>,
+    ) -> Result<(zeroize::Zeroizing<String>, String), AppError> {
+        let askpass_dir = self.inner.dir.join(ASKPASS_DIR);
+        let passphrase = passphrase.map(|value| zeroize::Zeroizing::new(value.to_owned()));
+        let (guard, secret) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            secure_fs::ensure_owner_only_dir(&askpass_dir)?;
+            let base = askpass_dir.join(format!("keygen-{}", Uuid::new_v4().simple()));
+            let guard = TempKeyPairGuard::new(base);
+            let secret = match passphrase {
+                Some(passphrase) => Some(AskpassSecret::create(&askpass_dir, &passphrase)?),
+                None => None,
+            };
+            Ok((guard, secret))
+        })
+        .await
+        .map_err(|error| AppError::Anyhow(error.into()))??;
+
+        let mut command =
+            external_command::secure_command(ssh_tool(&self.inner.ssh_bin, "ssh-keygen"));
+        command
+            .args(["-q", "-t", PQ_KEY_KIND_NAME, "-C"])
+            .arg(comment)
+            .arg("-f")
+            .arg(&guard.private);
+        if let Some(secret) = &secret {
+            command
+                .env("SSH_ASKPASS", keygen_askpass()?)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env(askpass::FILE_ENV, secret.path());
+        } else {
+            command.args(["-N", ""]);
+        }
+        prepare_captured(&mut command, false);
+        let output = external_command::run(command, None, KEYGEN_LIMITS)
+            .await
+            .map_err(|error| match error {
+                ExternalCommandError::NotFound => {
+                    AppError::Unsupported("ssh-keygen executable not found".to_owned())
+                }
+                error => AppError::Anyhow(anyhow::anyhow!("ssh-keygen failed: {error}")),
+            })?;
+        drop(secret);
+        if !output.status.success() {
+            let path = guard.private.display().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).replace(&path, "privateKey");
+            drop(guard);
+            return Err(AppError::Anyhow(anyhow::anyhow!(
+                "ssh-keygen failed to generate {PQ_KEY_KIND_NAME} key: {}",
+                keygen_reason(&stderr)
+            )));
+        }
+        let result = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let mut private = zeroize::Zeroizing::new(
+                fs::read_to_string(&guard.private)?.replace("\r\n", "\n"),
+            );
+            if !private.ends_with('\n') {
+                private.push('\n');
+            }
+            let public = fs::read_to_string(&guard.public)?.trim().to_owned();
+            drop(guard);
+            Ok((private, public))
+        })
+        .await
+        .map_err(|error| AppError::Anyhow(error.into()))??;
+        if ParsedPublicKey::parse_openssh(&result.1).is_none() {
+            return Err(AppError::Anyhow(anyhow::anyhow!(
+                "ssh-keygen wrote an unreadable public key"
+            )));
+        }
+        Ok(result)
     }
 
     pub(super) async fn key_view(&self, name: &str) -> Result<SshKeyView, AppError> {
@@ -491,16 +637,227 @@ pub(super) fn expand_home(file: &str, home: &Path) -> PathBuf {
     PathBuf::from(file)
 }
 
+pub(super) fn is_post_quantum_key_algorithm(algorithm: &str) -> bool {
+    let lower = algorithm.trim().to_ascii_lowercase();
+    lower == PQ_KEY_KIND_NAME
+        || lower == PQ_KEY_OPENSSH_ALG
+        || lower == "ssh-mldsa44-ed25519-cert"
+        || lower.starts_with("ssh-mldsa")
+}
+
+struct TempKeyPairGuard {
+    private: PathBuf,
+    public: PathBuf,
+}
+
+impl TempKeyPairGuard {
+    fn new(private: PathBuf) -> Self {
+        let mut public = private.as_os_str().to_os_string();
+        public.push(".pub");
+        Self {
+            private,
+            public: PathBuf::from(public),
+        }
+    }
+}
+
+impl Drop for TempKeyPairGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.private);
+        let _ = fs::remove_file(&self.public);
+    }
+}
+
 fn agent_fingerprints_from(stdout: &str) -> HashSet<String> {
     stdout
         .lines()
-        .filter_map(|line| PublicKey::from_openssh(line.trim()).ok())
-        .map(|key| sha256_fingerprint(key.key_data()))
+        .filter_map(|line| ParsedPublicKey::parse_openssh(line.trim()))
+        .map(|key| key.fingerprint)
         .collect()
 }
 
 fn sha256_fingerprint(key: &KeyData) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+fn sha256_blob_fingerprint(blob: &[u8]) -> String {
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(blob)))
+}
+
+fn split_first_ws(text: &str) -> Option<(&str, &str)> {
+    let index = text.find(char::is_whitespace)?;
+    Some((&text[..index], &text[index..]))
+}
+
+fn is_valid_openssh_key_algorithm(alg: &str) -> bool {
+    if alg.is_empty() || alg.len() > 128 {
+        return false;
+    }
+    let has_known_prefix =
+        alg.starts_with("ssh-") || alg.starts_with("ecdsa-") || alg.starts_with("sk-");
+    has_known_prefix
+        && alg.split_once('-').is_some_and(|(_, tail)| !tail.is_empty())
+        && alg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'@' | b'_'))
+}
+
+fn read_ssh_u32(buf: &[u8]) -> Option<(u32, &[u8])> {
+    let bytes: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+    Some((u32::from_be_bytes(bytes), &buf[4..]))
+}
+
+fn read_ssh_string(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = read_ssh_u32(buf)?;
+    let len = usize::try_from(len).ok()?;
+    if rest.len() < len {
+        return None;
+    }
+    Some((&rest[..len], &rest[len..]))
+}
+
+#[derive(Clone, Debug)]
+struct ParsedPublicKey {
+    algorithm: String,
+    bits: Option<u32>,
+    fingerprint: String,
+    comment: String,
+    openssh_line: String,
+}
+
+impl ParsedPublicKey {
+    fn from_ssh_key(key: &PublicKey) -> Option<Self> {
+        let openssh_line = key.to_openssh().ok()?;
+        Some(Self {
+            algorithm: key.algorithm().as_str().to_owned(),
+            bits: key_bits(key.key_data()),
+            fingerprint: sha256_fingerprint(key.key_data()),
+            comment: key.comment().to_owned(),
+            openssh_line,
+        })
+    }
+
+    fn parse_openssh(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
+            return None;
+        }
+        if let Ok(key) = PublicKey::from_openssh(trimmed) {
+            return Self::from_ssh_key(&key);
+        }
+        let (alg, rest) = split_first_ws(trimmed)?;
+        if !is_valid_openssh_key_algorithm(alg) {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let (blob_str, comment) = match split_first_ws(rest) {
+            Some((blob_str, tail)) => (blob_str, tail.trim()),
+            None => (rest, ""),
+        };
+        if blob_str.is_empty() {
+            return None;
+        }
+        let blob = STANDARD.decode(blob_str).ok()?;
+        let (blob_alg, payload) = read_ssh_string(&blob)?;
+        if blob_alg != alg.as_bytes() || payload.is_empty() {
+            return None;
+        }
+        let canonical_b64 = STANDARD.encode(&blob);
+        let openssh_line = if comment.is_empty() {
+            format!("{alg} {canonical_b64}")
+        } else {
+            format!("{alg} {canonical_b64} {comment}")
+        };
+        Some(Self {
+            algorithm: alg.to_owned(),
+            bits: None,
+            fingerprint: sha256_blob_fingerprint(&blob),
+            comment: comment.to_owned(),
+            openssh_line,
+        })
+    }
+
+    fn from_blob(blob: &[u8]) -> Option<Self> {
+        let (alg_bytes, payload) = read_ssh_string(blob)?;
+        if payload.is_empty() {
+            return None;
+        }
+        let alg = std::str::from_utf8(alg_bytes).ok()?;
+        if !is_valid_openssh_key_algorithm(alg) {
+            return None;
+        }
+        let canonical_b64 = STANDARD.encode(blob);
+        let openssh_line = format!("{alg} {canonical_b64}");
+        if let Ok(key) = PublicKey::from_openssh(&openssh_line) {
+            return Self::from_ssh_key(&key);
+        }
+        Some(Self {
+            algorithm: alg.to_owned(),
+            bits: None,
+            fingerprint: sha256_blob_fingerprint(blob),
+            comment: String::new(),
+            openssh_line,
+        })
+    }
+
+    fn with_comment_if_empty(mut self, comment: &str) -> Self {
+        let comment = comment.trim();
+        if self.comment.is_empty() && !comment.is_empty() && !comment.contains(['\n', '\r', '\0']) {
+            self.comment = comment.to_owned();
+            self.openssh_line.push(' ');
+            self.openssh_line.push_str(comment);
+        }
+        self
+    }
+}
+
+/// Parses an OpenSSH v1 private key container's clear-text header and first
+/// public key blob when `ssh-key` cannot decode the algorithm or padding.
+fn parse_openssh_private_generic(text: &str) -> Option<(ParsedPublicKey, bool)> {
+    let mut lines = text.lines().map(str::trim);
+    if lines.next()? != OPENSSH_HEADER {
+        return None;
+    }
+    let mut body = zeroize::Zeroizing::new(String::new());
+    let mut found_end = false;
+    for line in lines {
+        if line == OPENSSH_FOOTER {
+            found_end = true;
+            break;
+        }
+        if !line.is_empty() {
+            body.push_str(line);
+        }
+    }
+    if !found_end || body.is_empty() {
+        return None;
+    }
+    let raw = zeroize::Zeroizing::new(STANDARD.decode(body.as_bytes()).ok()?);
+    let rest = raw.strip_prefix(OPENSSH_KEY_MAGIC)?;
+    let (cipher_bytes, rest) = read_ssh_string(rest)?;
+    let cipher = std::str::from_utf8(cipher_bytes).ok()?;
+    if cipher.is_empty() {
+        return None;
+    }
+    let (_kdf_bytes, rest) = read_ssh_string(rest)?;
+    let (_kdf_options, rest) = read_ssh_string(rest)?;
+    let (num_keys, mut rest) = read_ssh_u32(rest)?;
+    if num_keys == 0 || num_keys > 64 {
+        return None;
+    }
+    let (pub_blob, after_first) = read_ssh_string(rest)?;
+    rest = after_first;
+    for _ in 1..num_keys {
+        let (_, next) = read_ssh_string(rest)?;
+        rest = next;
+    }
+    let (priv_blob, _) = read_ssh_string(rest)?;
+    if priv_blob.is_empty() {
+        return None;
+    }
+    let public = ParsedPublicKey::from_blob(pub_blob)?;
+    let encrypted = cipher != "none";
+    Some((public, encrypted))
 }
 
 fn key_bits(key: &KeyData) -> Option<u32> {
@@ -533,6 +890,12 @@ fn encoding_error(error: ssh_key::Error) -> AppError {
 /// What a file's content says about it being a private key.
 enum PrivateContent {
     OpenSsh(Box<PrivateKey>),
+    /// OpenSSH container parsed via header/public-blob fallback (e.g.
+    /// `ssh-mldsa44-ed25519` or non-standard padding).
+    OpenSshGeneric {
+        public: ParsedPublicKey,
+        encrypted: bool,
+    },
     /// OpenSSH armor whose body does not parse (corrupt or unsupported).
     OpenSshInvalid,
     Pem {
@@ -546,7 +909,10 @@ fn classify_private(text: &str) -> Option<PrivateContent> {
     if text.starts_with(OPENSSH_HEADER) {
         return Some(match PrivateKey::from_openssh(text) {
             Ok(key) => PrivateContent::OpenSsh(Box::new(key)),
-            Err(_) => PrivateContent::OpenSshInvalid,
+            Err(_) => match parse_openssh_private_generic(text) {
+                Some((public, encrypted)) => PrivateContent::OpenSshGeneric { public, encrypted },
+                None => PrivateContent::OpenSshInvalid,
+            },
         });
     }
     PEM_HEADERS
@@ -589,7 +955,7 @@ fn read_candidate(ssh_dir: &Path, path: &Path) -> io::Result<Option<zeroize::Zer
 #[derive(Default)]
 struct ScannedPair {
     private: Option<(PathBuf, PrivateContent)>,
-    public: Option<(PathBuf, PublicKey)>,
+    public: Option<(PathBuf, ParsedPublicKey)>,
 }
 
 /// Lists key pairs in `dir` (non-recursive). Agent state and host usage are
@@ -627,7 +993,7 @@ fn scan_keys(dir: &Path) -> io::Result<Vec<SshKeyView>> {
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty() && !line.starts_with('#'));
-            if let Some(key) = line.and_then(|line| PublicKey::from_openssh(line).ok()) {
+            if let Some(key) = line.and_then(ParsedPublicKey::parse_openssh) {
                 pairs.entry(stem.to_owned()).or_default().public = Some((path, key));
             }
             continue;
@@ -648,13 +1014,20 @@ fn key_view(name: String, pair: ScannedPair) -> SshKeyView {
         Some(PrivateContent::OpenSsh(private)) => {
             // OpenSSH keeps the public half in clear even for encrypted keys;
             // the comment is only readable when unencrypted.
-            let mut public = private.public_key().clone();
-            if public.comment().is_empty() {
-                if let Some(file_public) = file_public {
-                    public.set_comment(file_public.comment());
+            let public = ParsedPublicKey::from_ssh_key(private.public_key()).map(|parsed| {
+                match file_public {
+                    Some(file_public) => parsed.with_comment_if_empty(&file_public.comment),
+                    None => parsed,
                 }
+            });
+            (public, Some(private.is_encrypted()), None)
+        }
+        Some(PrivateContent::OpenSshGeneric { public, encrypted }) => {
+            let mut public = public.clone();
+            if let Some(file_public) = file_public {
+                public = public.with_comment_if_empty(&file_public.comment);
             }
-            (Some(public), Some(private.is_encrypted()), None)
+            (Some(public), Some(*encrypted), None)
         }
         Some(PrivateContent::OpenSshInvalid) => (file_public.cloned(), None, None),
         Some(PrivateContent::Pem {
@@ -664,7 +1037,7 @@ fn key_view(name: String, pair: ScannedPair) -> SshKeyView {
         None => (file_public.cloned(), None, None),
     };
     let algorithm = match (&public, algorithm_hint) {
-        (Some(public), _) => public.algorithm().as_str().to_owned(),
+        (Some(public), _) => public.algorithm.clone(),
         (None, Some(hint)) => hint.to_owned(),
         (None, None) => "unknown".to_owned(),
     };
@@ -679,17 +1052,15 @@ fn key_view(name: String, pair: ScannedPair) -> SshKeyView {
             .as_ref()
             .map(|(path, _)| path.display().to_string()),
         algorithm,
-        bits: public.as_ref().and_then(|key| key_bits(key.key_data())),
-        fingerprint: public
-            .as_ref()
-            .map(|key| sha256_fingerprint(key.key_data())),
+        bits: public.as_ref().and_then(|key| key.bits),
+        fingerprint: public.as_ref().map(|key| key.fingerprint.clone()),
         comment: public
             .as_ref()
-            .map(|key| key.comment().to_owned())
+            .map(|key| key.comment.clone())
             .filter(|comment| !comment.is_empty()),
         encrypted,
         loaded_in_agent: false,
-        public_key: public.as_ref().and_then(|key| key.to_openssh().ok()),
+        public_key: public.as_ref().map(|key| key.openssh_line.clone()),
         used_by: Vec::new(),
     }
 }
@@ -733,6 +1104,11 @@ fn generate_pair(
         KeyKind::Ecdsa => Algorithm::Ecdsa {
             curve: EcdsaCurve::NistP256,
         },
+        KeyKind::Mldsa44Ed25519 => {
+            return Err(AppError::Unsupported(format!(
+                "{PQ_KEY_OPENSSH_ALG} keys must be generated via ssh-keygen"
+            )));
+        }
     };
     let mut private = PrivateKey::random(&mut OsRng, algorithm)
         .map_err(|error| AppError::Anyhow(anyhow::anyhow!("key generation failed: {error}")))?;
@@ -887,6 +1263,81 @@ mod pure_tests {
             "name": "k", "bits": 2048
         }));
         assert!(unknown.is_err());
+        let pq: KeyGenerateRequest = serde_json::from_value(serde_json::json!({
+            "name": "id_mldsa44_ed25519",
+            "algorithm": "mldsa44-ed25519",
+        }))
+        .unwrap();
+        assert_eq!(pq.algorithm, KeyKind::Mldsa44Ed25519);
+    }
+
+    fn encode_ssh_string(data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn synthetic_pq_public_blob() -> Vec<u8> {
+        let mut blob = encode_ssh_string(PQ_KEY_OPENSSH_ALG.as_bytes());
+        blob.extend(encode_ssh_string(&[0x42u8; 48]));
+        blob
+    }
+
+    fn synthetic_pq_private_pem(cipher: &str) -> String {
+        let pub_blob = synthetic_pq_public_blob();
+        let mut raw = OPENSSH_KEY_MAGIC.to_vec();
+        raw.extend(encode_ssh_string(cipher.as_bytes()));
+        raw.extend(encode_ssh_string(if cipher == "none" {
+            b"none"
+        } else {
+            b"bcrypt"
+        }));
+        raw.extend(encode_ssh_string(&[]));
+        raw.extend(1u32.to_be_bytes());
+        raw.extend(encode_ssh_string(&pub_blob));
+        raw.extend(encode_ssh_string(&[0x99u8; 32]));
+        let encoded = STANDARD.encode(&raw);
+        let lines: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(70)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        format!("{OPENSSH_HEADER}\n{}\n{OPENSSH_FOOTER}\n", lines.join("\n"))
+    }
+
+    #[test]
+    fn parses_generic_openssh_public_and_private_keys() {
+        let blob = synthetic_pq_public_blob();
+        let b64 = STANDARD.encode(&blob);
+        let expected_fp = sha256_blob_fingerprint(&blob);
+        let line = format!("{PQ_KEY_OPENSSH_ALG} {b64} alice@pq host");
+
+        let parsed = ParsedPublicKey::parse_openssh(&line).unwrap();
+        assert_eq!(parsed.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(parsed.fingerprint, expected_fp);
+        assert_eq!(parsed.comment, "alice@pq host");
+        assert_eq!(parsed.openssh_line, line);
+        assert!(is_post_quantum_key_algorithm(&parsed.algorithm));
+
+        let agent = agent_fingerprints_from(&format!("{line}\ninvalid line\n"));
+        assert!(agent.contains(&expected_fp));
+
+        // Reject mismatched algorithm prefix, invalid algorithm name, bad base64, newlines.
+        assert!(ParsedPublicKey::parse_openssh(&format!("ssh-ed25519 {b64}")).is_none());
+        assert!(ParsedPublicKey::parse_openssh(&format!("bad-alg {b64}")).is_none());
+        assert!(ParsedPublicKey::parse_openssh(&format!("{PQ_KEY_OPENSSH_ALG} !!!")).is_none());
+        assert!(ParsedPublicKey::parse_openssh(&format!("{line}\nextra")).is_none());
+
+        let plain_pem = synthetic_pq_private_pem("none");
+        let (priv_pub, encrypted) = parse_openssh_private_generic(&plain_pem).unwrap();
+        assert!(!encrypted);
+        assert_eq!(priv_pub.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(priv_pub.fingerprint, expected_fp);
+
+        let enc_pem = synthetic_pq_private_pem("aes256-ctr");
+        let (enc_pub, encrypted) = parse_openssh_private_generic(&enc_pem).unwrap();
+        assert!(encrypted);
+        assert_eq!(enc_pub.fingerprint, expected_fp);
     }
 }
 
@@ -1275,5 +1726,230 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mode(&dir), 0o700);
+    }
+
+    fn system_ssh() -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("ssh"))
+            .find(|path| path.is_file())
+            .expect("ssh on PATH")
+    }
+
+    fn local_ssh_supports_mldsa() -> bool {
+        std::process::Command::new(system_ssh())
+            .args(["-Q", "key"])
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|line| line.trim() == PQ_KEY_OPENSSH_ALG)
+            })
+    }
+
+    /// Configures a fixture with a fake `ssh` that reports either classic-only
+    /// or PQ-enabled `-Q key`, paired with the real `ssh-keygen`.
+    async fn pq_fixture(support_pq: bool) -> Fixture {
+        let fixture = keygen_fixture().await;
+        let root = fixture.root.display().to_string();
+        let q_keys = if support_pq {
+            "ssh-ed25519\\nssh-rsa\\necdsa-sha2-nistp256\\nssh-mldsa44-ed25519\\n"
+        } else {
+            "ssh-ed25519\\nssh-rsa\\necdsa-sha2-nistp256\\n"
+        };
+        let script = format!(
+            r#"#!/bin/sh
+last=""; for arg in "$@"; do last="$arg"; done
+case " $* " in
+  *" -Q key "*) printf '{q_keys}'; exit 0;;
+  *" -G "*) printf 'hostname %s.example\nuser ops\nport 22\nidentityfile ~/.ssh/id_mldsa44_ed25519\n' "$last"; exit 0;;
+  *" -O check "*) exit 255;;
+esac
+exit 0
+"#
+        );
+        let fake = fixture.root.join("fake-ssh");
+        fs::write(&fake, script).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = root;
+        fixture
+    }
+
+    #[tokio::test]
+    async fn rejects_mldsa44_ed25519_generation_when_unsupported() {
+        let fixture = pq_fixture(false).await;
+        let list = fixture.service.list_keys().await.unwrap();
+        assert_eq!(list.supported_algorithms, ["ed25519", "rsa", "ecdsa"]);
+
+        let err = fixture
+            .service
+            .generate_key(generate("id_mldsa44_ed25519", KeyKind::Mldsa44Ed25519, None))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Unsupported(_)), "{err:?}");
+        assert!(!ssh_dir(&fixture).join("id_mldsa44_ed25519").exists());
+    }
+
+    #[tokio::test]
+    async fn generates_scans_imports_and_tracks_agent_for_mldsa44_ed25519() {
+        if !local_ssh_supports_mldsa() {
+            return;
+        }
+        let fixture = pq_fixture(true).await;
+        let service = &fixture.service;
+        let dir = ssh_dir(&fixture);
+
+        let initial = service.list_keys().await.unwrap();
+        assert_eq!(
+            initial.supported_algorithms,
+            ["ed25519", "rsa", "ecdsa", "mldsa44-ed25519"]
+        );
+
+        // 1. Generate unencrypted PQ key.
+        let plain = service
+            .generate_key(generate("id_mldsa44_ed25519", KeyKind::Mldsa44Ed25519, None))
+            .await
+            .unwrap();
+        assert_eq!(plain.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(plain.encrypted, Some(false));
+        assert_eq!(plain.comment.as_deref(), Some("id_mldsa44_ed25519@test"));
+        assert!(plain.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+        assert!(plain
+            .public_key
+            .as_deref()
+            .unwrap()
+            .starts_with("ssh-mldsa44-ed25519 "));
+        assert_eq!(mode(&dir.join("id_mldsa44_ed25519")), 0o600);
+        assert_eq!(mode(&dir.join("id_mldsa44_ed25519.pub")), 0o644);
+        assert!(askpass_files(&fixture).is_empty());
+
+        // Fingerprint matches `ssh-keygen -l -E sha256`.
+        let fp_out = std::process::Command::new(system_keygen())
+            .args(["-l", "-E", "sha256", "-f"])
+            .arg(dir.join("id_mldsa44_ed25519.pub"))
+            .output()
+            .unwrap();
+        assert!(fp_out.status.success());
+        let expected_fp = String::from_utf8_lossy(&fp_out.stdout)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        assert_eq!(plain.fingerprint.as_deref(), Some(expected_fp.as_str()));
+
+        // Duplicate name is rejected without overwriting.
+        assert!(matches!(
+            service
+                .generate_key(generate("id_mldsa44_ed25519", KeyKind::Mldsa44Ed25519, None))
+                .await
+                .unwrap_err(),
+            AppError::Conflict(_)
+        ));
+
+        // 2. Generate encrypted PQ key via askpass (never argv/env) and verify passphrase works.
+        let locked = service
+            .generate_key(generate(
+                "pq_locked",
+                KeyKind::Mldsa44Ed25519,
+                Some("pq-s3cret-pass"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(locked.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(locked.encrypted, Some(true));
+        assert_eq!(locked.comment.as_deref(), Some("pq_locked@test"));
+        assert!(locked.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+        assert!(askpass_files(&fixture).is_empty());
+
+        let locked_priv = fs::read_to_string(dir.join("pq_locked")).unwrap();
+        let locked_pub = fs::read_to_string(dir.join("pq_locked.pub"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let ok_derived = service
+            .keygen(&["-y"], &locked_priv, Some("pq-s3cret-pass"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ok_derived.split_whitespace().take(2).collect::<Vec<_>>(),
+            locked_pub.split_whitespace().take(2).collect::<Vec<_>>()
+        );
+        let wrong_derived = service
+            .keygen(&["-y"], &locked_priv, Some("wrong-pass"))
+            .await
+            .unwrap();
+        assert!(wrong_derived.is_err());
+
+        // 3. Scan private-only PQ keys (both plain and encrypted) without .pub.
+        let plain_priv = fs::read_to_string(dir.join("id_mldsa44_ed25519")).unwrap();
+        let plain_pub = fs::read_to_string(dir.join("id_mldsa44_ed25519.pub"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        fs::write(dir.join("solo_pq_plain"), &plain_priv).unwrap();
+        fs::write(dir.join("solo_pq_locked"), &locked_priv).unwrap();
+        let scanned = service.list_keys().await.unwrap();
+        let solo_plain = scanned
+            .keys
+            .iter()
+            .find(|k| k.name == "solo_pq_plain")
+            .unwrap();
+        assert_eq!(solo_plain.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(solo_plain.encrypted, Some(false));
+        assert_eq!(solo_plain.fingerprint, plain.fingerprint);
+        assert!(solo_plain.public_key.is_some());
+
+        let solo_locked = scanned
+            .keys
+            .iter()
+            .find(|k| k.name == "solo_pq_locked")
+            .unwrap();
+        assert_eq!(solo_locked.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(solo_locked.encrypted, Some(true));
+        assert_eq!(solo_locked.fingerprint, locked.fingerprint);
+        assert!(solo_locked.public_key.is_some());
+
+        // 4. Agent fingerprint matching recognizes ssh-mldsa44-ed25519.
+        let agent_fps = agent_fingerprints_from(&format!("{plain_pub}\n"));
+        assert!(agent_fps.contains(plain.fingerprint.as_ref().unwrap()));
+        assert!(!agent_fps.contains(locked.fingerprint.as_ref().unwrap()));
+
+        // 5. Import PQ keys: plain, plain+publicKey, encrypted+passphrase, encrypted+publicKey.
+        let imp_plain = service
+            .import_key(import("imp_pq_plain", &plain_priv))
+            .await
+            .unwrap();
+        assert_eq!(imp_plain.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(imp_plain.fingerprint, plain.fingerprint);
+
+        let mut imp_plain_pub = import("imp_pq_plain_pub", &plain_priv);
+        imp_plain_pub.public_key = Some(plain_pub.clone());
+        let imp_plain_pub = service.import_key(imp_plain_pub).await.unwrap();
+        assert_eq!(imp_plain_pub.comment.as_deref(), Some("id_mldsa44_ed25519@test"));
+
+        let mut imp_enc_pass = import("imp_pq_enc_pass", &locked_priv);
+        imp_enc_pass.passphrase = Some("pq-s3cret-pass".into());
+        let imp_enc_pass = service.import_key(imp_enc_pass).await.unwrap();
+        assert_eq!(imp_enc_pass.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(imp_enc_pass.encrypted, Some(true));
+        assert_eq!(imp_enc_pass.fingerprint, locked.fingerprint);
+
+        let mut imp_enc_pub = import("imp_pq_enc_pub", &locked_priv);
+        imp_enc_pub.public_key = Some(locked_pub.clone());
+        let imp_enc_pub = service.import_key(imp_enc_pub).await.unwrap();
+        assert_eq!(imp_enc_pub.algorithm, PQ_KEY_OPENSSH_ALG);
+        assert_eq!(imp_enc_pub.encrypted, Some(true));
+        assert_eq!(imp_enc_pub.public_key.as_deref(), Some(locked_pub.as_str()));
+
+        // Mismatched publicKey is rejected for encrypted PQ key too.
+        let mut imp_mismatch = import("imp_pq_mismatch", &locked_priv);
+        imp_mismatch.public_key = Some(plain_pub);
+        assert!(matches!(
+            service.import_key(imp_mismatch).await.unwrap_err(),
+            AppError::InvalidRequest(_)
+        ));
+        assert!(askpass_files(&fixture).is_empty());
     }
 }

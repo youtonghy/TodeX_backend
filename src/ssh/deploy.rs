@@ -307,9 +307,21 @@ impl SshService {
         };
         let mut verified = false;
         if can_verify {
-            let check = self.key_login(&alias, &private_path).await?;
+            let mut check = self.key_login(&alias, &private_path).await?;
             if !check.ok {
                 self.restore_host(&alias, &switched, &host).await;
+                if check.failure == Some(SshFailureKind::AuthenticationFailed)
+                    && keys::is_post_quantum_key_algorithm(&key.algorithm)
+                {
+                    let hint = format!(
+                        "The remote sshd may not support {} keys (requires OpenSSH 10.6+); the original host configuration was kept unchanged.",
+                        key.algorithm
+                    );
+                    check.detail = Some(match check.detail.take() {
+                        Some(detail) if !detail.trim().is_empty() => format!("{detail}\n{hint}"),
+                        _ => hint,
+                    });
+                }
                 return Ok(failed(DeployStage::Verify, check, host));
             }
             verified = true;
@@ -936,5 +948,106 @@ exit 0
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn install_script_accepts_mldsa44_ed25519_key() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let home =
+            std::env::temp_dir().join(format!("todex-deploy-pq-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let mut blob = (19u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(b"ssh-mldsa44-ed25519");
+        blob.extend_from_slice(&[0x55u8; 64]);
+        let key = format!("ssh-mldsa44-ed25519 {} pq@test", STANDARD.encode(&blob));
+        for expected in ["todex-key-added", "todex-key-present"] {
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(INSTALL_SCRIPT)
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(child.stdin.take().unwrap(), "{key}").unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        }
+        let file = std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
+        assert_eq!(file, format!("{key}\n"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pq_key_verify_failure_explains_openssh_10_6_requirement() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let fixture = deploy_fixture("").await;
+        add_host(&fixture, "web", SshAuthMethod::Password).await;
+
+        // Write a valid unencrypted OpenSSH v1 ssh-mldsa44-ed25519 key pair.
+        let encode_str = |bytes: &[u8]| {
+            let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(bytes);
+            out
+        };
+        let mut pub_blob = encode_str(b"ssh-mldsa44-ed25519");
+        pub_blob.extend(encode_str(&[0x77u8; 48]));
+        let mut raw = b"openssh-key-v1\0".to_vec();
+        raw.extend(encode_str(b"none"));
+        raw.extend(encode_str(b"none"));
+        raw.extend(encode_str(&[]));
+        raw.extend(1u32.to_be_bytes());
+        raw.extend(encode_str(&pub_blob));
+        raw.extend(encode_str(&[0x88u8; 32]));
+        let pem = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+            STANDARD.encode(&raw)
+        );
+        let pub_line = format!("ssh-mldsa44-ed25519 {} pq@deploy\n", STANDARD.encode(&pub_blob));
+        let ssh_dir = fixture.root.join("home/.ssh");
+        std::fs::write(ssh_dir.join("id_mldsa44_ed25519"), pem).unwrap();
+        std::fs::write(ssh_dir.join("id_mldsa44_ed25519.pub"), pub_line).unwrap();
+
+        std::fs::write(fixture.root.join("verify-fail"), "").unwrap();
+        let failed = fixture
+            .service
+            .deploy_key("id_mldsa44_ed25519", request("web", Some("pw"), true))
+            .await
+            .unwrap();
+        assert!(!failed.ok);
+        assert_eq!(failed.stage, Some(DeployStage::Verify));
+        assert_eq!(failed.failure, Some(SshFailureKind::AuthenticationFailed));
+        let detail = failed.detail.as_deref().unwrap_or("");
+        assert!(detail.contains("ssh-mldsa44-ed25519"), "{detail}");
+        assert!(detail.contains("OpenSSH 10.6+"), "{detail}");
+
+        // Original host config was preserved.
+        let hosts = fixture.service.list_hosts().await.unwrap();
+        let web = hosts.iter().find(|h| h.alias == "web").unwrap();
+        assert_eq!(
+            web.managed.as_ref().unwrap().auth_method,
+            SshAuthMethod::Password
+        );
+
+        // Classic keys do not include the PQ OpenSSH 10.6+ hint.
+        add_key(&fixture, "classic_ed", None).await;
+        let classic_failed = fixture
+            .service
+            .deploy_key("classic_ed", request("web", Some("pw"), false))
+            .await
+            .unwrap();
+        assert!(!classic_failed.ok);
+        assert_eq!(classic_failed.stage, Some(DeployStage::Verify));
+        assert!(
+            !classic_failed
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("OpenSSH 10.6+"),
+            "{:?}",
+            classic_failed.detail
+        );
     }
 }
