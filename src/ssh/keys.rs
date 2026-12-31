@@ -48,10 +48,6 @@ const KEYGEN_LIMITS: CommandLimits = CommandLimits {
     timeout: Duration::from_secs(30),
     output_limit: 64 * 1024,
 };
-const QUERY_LIMITS: CommandLimits = CommandLimits {
-    timeout: Duration::from_secs(5),
-    output_limit: 64 * 1024,
-};
 /// Files OpenSSH gives a meaning other than "key"; never listed or created.
 const RESERVED_PREFIXES: &[&str] = &["config", "known_hosts", "authorized_keys", "environment"];
 
@@ -60,7 +56,6 @@ const OPENSSH_FOOTER: &str = "-----END OPENSSH PRIVATE KEY-----";
 const OPENSSH_KEY_MAGIC: &[u8] = b"openssh-key-v1\0";
 const PQ_KEY_OPENSSH_ALG: &str = "ssh-mldsa44-ed25519";
 const PQ_KEY_KIND_NAME: &str = "mldsa44-ed25519";
-const CLASSIC_KEY_KINDS: &[&str] = &["ed25519", "rsa", "ecdsa"];
 /// Legacy PEM private keys: PKCS#1 RSA/DSA, SEC1 EC, PKCS#8 (plain/encrypted).
 const PEM_HEADERS: &[(&str, &str)] = &[
     ("-----BEGIN RSA PRIVATE KEY-----", "ssh-rsa"),
@@ -239,35 +234,14 @@ impl SshService {
         })
     }
 
-    /// Key generation algorithms supported right now on this backend host.
-    /// Classical algorithms are always generated in-process; hybrid
-    /// post-quantum `mldsa44-ed25519` is included when the local `ssh` binary
-    /// advertises `ssh-mldsa44-ed25519` via `ssh -Q key`.
+    /// Key generation algorithms supported right now on this backend host,
+    /// backed by the cached [`SshService::capabilities`] OpenSSH probe.
     pub(crate) async fn supported_key_algorithms(&self) -> Vec<String> {
-        let mut algorithms: Vec<String> = CLASSIC_KEY_KINDS
-            .iter()
-            .map(|kind| (*kind).to_owned())
-            .collect();
-        if self.supports_pq_key().await {
-            algorithms.push(PQ_KEY_KIND_NAME.to_owned());
-        }
-        algorithms
+        self.capabilities().await.supported_key_algorithms
     }
 
     async fn supports_pq_key(&self) -> bool {
-        let mut command = external_command::secure_command(&self.inner.ssh_bin);
-        command.args(["-Q", "key"]);
-        prepare_captured(&mut command, false);
-        match external_command::run(command, None, QUERY_LIMITS).await {
-            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim() == PQ_KEY_OPENSSH_ALG),
-            Ok(_) => false,
-            Err(error) => {
-                tracing::debug!(%error, "ssh -Q key failed; assuming classical key algorithms only");
-                false
-            }
-        }
+        self.capabilities().await.post_quantum_key_supported
     }
 
     /// SHA256 fingerprints of the identities in the user's ssh-agent, or
@@ -1751,8 +1725,7 @@ mod tests {
     /// Configures a fixture with a fake `ssh` that reports either classic-only
     /// or PQ-enabled `-Q key`, paired with the real `ssh-keygen`.
     async fn pq_fixture(support_pq: bool) -> Fixture {
-        let fixture = keygen_fixture().await;
-        let root = fixture.root.display().to_string();
+        let mut fixture = keygen_fixture().await;
         let q_keys = if support_pq {
             "ssh-ed25519\\nssh-rsa\\necdsa-sha2-nistp256\\nssh-mldsa44-ed25519\\n"
         } else {
@@ -1772,7 +1745,15 @@ exit 0
         let fake = fixture.root.join("fake-ssh");
         fs::write(&fake, script).unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = root;
+        // Rebuild the service so its cached OpenSSH capability probe reads the
+        // updated fake `ssh` script.
+        fixture.service = SshService::with_home(
+            &fixture.root.join("data"),
+            fake.display().to_string(),
+            Some(fixture.root.join("home")),
+        )
+        .await
+        .unwrap();
         fixture
     }
 
