@@ -62,7 +62,7 @@ use super::record::{
     compacted_marker, decode_journal_record, encode_envelope, encrypted_content, open_event,
     parse_record, record_bytes, ENCRYPTED_FIELD, JOURNAL_COMPACTED_EVENT,
 };
-use super::{summarize_event, ConversationEvent, ProviderKind};
+use super::{summarize_event, ConversationEvent, ProviderKind, CONVERSATION_SCHEMA_VERSION};
 use crate::history_crypto::{self, ContentStream, SegmentKey};
 
 const SEGMENT_MAGIC: &[u8; 8] = b"TDXSEG1\n";
@@ -532,13 +532,15 @@ pub(super) fn segment_sequence_range(directory: &Path, number: u64) -> Option<(u
 
 /// Removes numbered plaintext shards (`events.NNNNNN.jsonl`, never active
 /// `events.jsonl`) whose records are completely covered by
-/// `first_sequence..=last_sequence`. Used after lossless segment salvage so
-/// leftover source shards do not remain alongside the rebuilt segment.
+/// `first_sequence..=last_sequence` and do not overlap any `lost_ranges`.
+/// Called only AFTER the rebuilt segment has been durably verified on disk so
+/// leftover source shards are never discarded before their records are safe.
 /// Blocking.
-pub(super) fn remove_covered_plain_leftovers(
+pub(super) fn remove_recovered_plain_leftovers(
     directory: &Path,
     first_sequence: u64,
     last_sequence: u64,
+    lost_ranges: &[(u64, u64)],
 ) -> std::io::Result<bool> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -553,7 +555,14 @@ pub(super) fn remove_covered_plain_leftovers(
             continue;
         }
         let path = entry.path();
-        if plain_file_covered_range(&path, first_sequence, last_sequence).is_some() {
+        let Some((lo, hi, _)) = plain_file_covered_range(&path, first_sequence, last_sequence)
+        else {
+            continue;
+        };
+        let overlaps_lost = lost_ranges
+            .iter()
+            .any(|&(lost_lo, lost_hi)| lo <= lost_hi && lost_lo <= hi);
+        if !overlaps_lost {
             match std::fs::remove_file(&path) {
                 Ok(()) => removed = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -565,6 +574,62 @@ pub(super) fn remove_covered_plain_leftovers(
         sync_directory_blocking(directory)?;
     }
     Ok(removed)
+}
+
+/// Collects readable records whose sequences fall within `first..=last` from
+/// any numbered leftover plaintext shards (`events.NNNNNN.jsonl`, never active
+/// `events.jsonl`) in `directory`, so segment salvage can recover damaged
+/// sequences from surviving leftover plain files instead of emitting
+/// placeholders. Blocking.
+fn collect_leftover_plain_records(
+    directory: &Path,
+    conversation_id: &str,
+    first: u64,
+    last: u64,
+) -> HashMap<u64, ConversationEvent> {
+    let mut recovered = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return recovered;
+    };
+    let mut plain_paths: Vec<(u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let number = numbered(&name, ".jsonl")?;
+            Some((number, entry.path()))
+        })
+        .collect();
+    plain_paths.sort_by_key(|(number, _)| *number);
+    let mut line = Vec::new();
+    for (_, path) in plain_paths {
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let trimmed = line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(event) = decode_journal_record(trimmed, conversation_id) else {
+                continue;
+            };
+            if event.schema_version != CONVERSATION_SCHEMA_VERSION
+                || event.conversation_id != conversation_id
+                || event.sequence < first
+                || event.sequence > last
+            {
+                continue;
+            }
+            recovered.entry(event.sequence).or_insert(event);
+        }
+    }
+    recovered
 }
 
 /// Hash the whole `.seg` and check its header, length, and SHA-256 against its index.
@@ -1789,21 +1854,25 @@ pub(super) fn commit_prepared(
     prepared: &PreparedSegment,
     stop_after: Option<CommitStep>,
 ) -> Result<(), SegmentError> {
+    let target_idx = directory.join(index_name(prepared.number));
+    let target_seg = directory.join(segment_name(prepared.number));
+    // Normal sealing must never silently overwrite an existing `.seg` or `.idx`
+    // (only explicit salvage via `replace_with_salvaged` may replace a segment).
+    if target_idx.try_exists()? || target_seg.try_exists()? {
+        return Err(invalid(format!(
+            "refusing to overwrite existing segment {:06}",
+            prepared.number
+        )));
+    }
     let stop = |step: CommitStep| stop_after == Some(step);
     if stop(CommitStep::Written) {
         return Ok(());
     }
-    std::fs::rename(
-        &prepared.temp_idx,
-        directory.join(index_name(prepared.number)),
-    )?;
+    std::fs::rename(&prepared.temp_idx, &target_idx)?;
     if stop(CommitStep::IndexRenamed) {
         return Ok(());
     }
-    std::fs::rename(
-        &prepared.temp_seg,
-        directory.join(segment_name(prepared.number)),
-    )?;
+    std::fs::rename(&prepared.temp_seg, &target_seg)?;
     if stop(CommitStep::SegmentRenamed) {
         return Ok(());
     }
@@ -1928,15 +1997,7 @@ pub(super) fn reconcile_directory(directory: &Path, building: bool) -> std::io::
         }
     }
     if !plains.is_empty() {
-        let mut seg_iter = segs.iter().copied().peekable();
-        while let Some(number) = seg_iter.next() {
-            let has_candidate_plain = match seg_iter.peek().copied() {
-                Some(next_seg) => plains.range(number..next_seg).next().is_some(),
-                None => plains.range(number..).next().is_some(),
-            };
-            if !has_candidate_plain {
-                continue;
-            }
+        for &number in &segs {
             match load_index_body(directory, number) {
                 Ok((_, body)) => {
                     let covered_leftovers: Vec<(&String, (u64, u64, bool))> = body
@@ -2058,6 +2119,7 @@ type StoredFrame = (FrameEntry, Vec<u8>);
 pub(super) struct SalvagedSegment {
     pub prepared: PreparedSegment,
     pub lost: u64,
+    pub lost_ranges: Vec<(u64, u64)>,
 }
 
 /// Rebuild segment `number` from whatever of it still reads (per-segment
@@ -2066,8 +2128,11 @@ pub(super) struct SalvagedSegment {
 /// when its envelope and full content decode (the summary is regenerated);
 /// a sealed run survives as a whole — both frames copied as they are —
 /// when both pass their checksum and every envelope of the run decodes.
-/// Every other sequence of `first..=last` becomes a `journal.recordLost`
-/// placeholder naming `backup`. `last` defaults to the newest sequence any
+/// Readable records from leftover numbered plaintext shards covering
+/// `first..=last` fill in any damaged/missing sequences before placeholders
+/// are emitted. Every remaining unrecoverable sequence of `first..=last`
+/// becomes a `journal.recordLost` placeholder naming `backup`. `last`
+/// defaults to the segment index's `last` or the newest sequence any
 /// envelope frame still holds. Never encrypts anything. Blocking.
 pub(super) fn salvage_segment(
     directory: &Path,
@@ -2078,9 +2143,9 @@ pub(super) fn salvage_segment(
     backup: &str,
 ) -> Result<SalvagedSegment, SegmentError> {
     let seg_path = directory.join(segment_name(number));
-    let frames = match load_index(directory, number) {
-        Ok(loaded) => loaded.body.frames,
-        Err(_) => walk_frames(&seg_path)?,
+    let (frames, indexed_last) = match load_index(directory, number) {
+        Ok(loaded) => (loaded.body.frames, Some(loaded.segment.last)),
+        Err(_) => (walk_frames(&seg_path)?, None),
     };
     let mut file = std::fs::File::open(&seg_path)?;
     let mut envelopes: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -2116,10 +2181,12 @@ pub(super) fn salvage_segment(
             }
         }
     }
-    let last = last.unwrap_or(newest);
+    let last = last.or(indexed_last).unwrap_or(newest);
     if last < first {
         return Err(invalid("nothing of the segment is readable"));
     }
+    let mut plain_fallbacks =
+        collect_leftover_plain_records(directory, conversation_id, first, last);
     // Sealed runs whose two frames and every envelope survived.
     let mut runs: HashMap<u64, (StoredFrame, StoredFrame)> = HashMap::new();
     let full_starts: Vec<u64> = sealed
@@ -2151,13 +2218,16 @@ pub(super) fn salvage_segment(
     let readable = |sequence: u64,
                     envelopes: &HashMap<u64, Vec<u8>>,
                     contents: &HashMap<u64, (bool, Vec<u8>)>,
-                    runs: &HashMap<u64, _>| {
+                    runs: &HashMap<u64, _>,
+                    plain_fallbacks: &HashMap<u64, ConversationEvent>| {
         runs.contains_key(&sequence)
             || (envelopes.contains_key(&sequence) && contents.contains_key(&sequence))
+            || plain_fallbacks.contains_key(&sequence)
     };
     let policy = SealPolicy::default();
     let mut builder = SegmentBuilder::create(directory, conversation_id, number, &policy)?;
     let mut lost = 0u64;
+    let mut lost_ranges: Vec<(u64, u64)> = Vec::new();
     let mut previous: Option<(Timestamp, Option<ProviderKind>)> = None;
     let mut sequence = first;
     let result = (|| -> Result<(), SegmentError> {
@@ -2208,10 +2278,20 @@ pub(super) fn salvage_segment(
                 sequence += 1;
                 continue;
             }
+            if let Some(event) = plain_fallbacks.remove(&sequence) {
+                let classified = policy.classify(event, conversation_id);
+                previous = Some((classified.stored.time, classified.stored.provider));
+                builder.observe(&classified.stored);
+                push_classified(&mut builder, classified)?;
+                sequence += 1;
+                continue;
+            }
             // A run of unreadable sequences shares one notice.
             let run_start = sequence;
             let mut run_end = sequence;
-            while run_end < last && !readable(run_end + 1, &envelopes, &contents, &runs) {
+            while run_end < last
+                && !readable(run_end + 1, &envelopes, &contents, &runs, &plain_fallbacks)
+            {
                 run_end += 1;
             }
             let run_length = run_end - run_start + 1;
@@ -2236,6 +2316,7 @@ pub(super) fn salvage_segment(
                 builder.push(&placeholder, Item::Plain(payload))?;
             }
             lost += run_length;
+            lost_ranges.push((run_start, run_end));
             sequence = run_end + 1;
         }
         Ok(())
@@ -2247,6 +2328,7 @@ pub(super) fn salvage_segment(
     Ok(SalvagedSegment {
         prepared: builder.finish(Vec::new())?,
         lost,
+        lost_ranges,
     })
 }
 

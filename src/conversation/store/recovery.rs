@@ -411,9 +411,26 @@ impl ConversationStore {
                 salvaged.prepared.discard();
                 return Err(error);
             }
-            if salvaged.lost == 0 {
-                let _ =
-                    segment::remove_covered_plain_leftovers(&path, salvaged_first, salvaged_last);
+            // Only remove leftover plain shards AFTER verifying the rebuilt
+            // segment is durably readable and passes whole-segment hashing.
+            let verified = segment::load_index(&path, number)
+                .ok()
+                .is_some_and(|loaded| {
+                    loaded.segment.first == salvaged_first
+                        && loaded.segment.last == salvaged_last
+                        && segment::verify_segment_file(
+                            &path.join(segment::segment_name(number)),
+                            &loaded.body,
+                        )
+                        .unwrap_or(false)
+                });
+            if verified {
+                let _ = segment::remove_recovered_plain_leftovers(
+                    &path,
+                    salvaged_first,
+                    salvaged_last,
+                    &salvaged.lost_ranges,
+                );
             }
             Ok(salvaged.lost)
         })
@@ -426,6 +443,7 @@ impl ConversationStore {
             lost_records = lost,
             "salvaged corrupt sealed journal segment; lost records replaced with placeholders"
         );
+        self.file_lists.remove(conversation_id);
         self.index_remove(conversation_id);
         self.digests.remove(conversation_id);
         self.user_message_scans.remove(conversation_id);
@@ -580,10 +598,20 @@ impl ConversationStore {
                 if files[position].is_sealed_segment() {
                     let number = files[position].number().unwrap_or_default();
                     let path = directory.clone();
-                    let loaded =
-                        tokio::task::spawn_blocking(move || segment::load_index(&path, number))
-                            .await
-                            .map_err(blocking_error)?;
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        let loaded = segment::load_index(&path, number)?;
+                        if !segment::verify_segment_file(
+                            &path.join(segment::segment_name(number)),
+                            &loaded.body,
+                        )? {
+                            return Err(SegmentError::Invalid(
+                                "segment checksum does not match its index".to_owned(),
+                            ));
+                        }
+                        Ok(loaded)
+                    })
+                    .await
+                    .map_err(blocking_error)?;
                     match loaded {
                         Ok(loaded) if loaded.segment.first == expected => {
                             expected = loaded.segment.last + 1;
@@ -667,6 +695,7 @@ impl ConversationStore {
                 position = end;
             }
             if repaired {
+                self.file_lists.remove(conversation_id);
                 self.index_remove(conversation_id);
                 self.digests.remove(conversation_id);
                 self.tails.remove(conversation_id);
@@ -1021,15 +1050,17 @@ impl ConversationStore {
     /// Convert the oldest sealed plaintext files of a conversation (one
     /// file, or several consecutive ones up to [`journal_segment_bytes`]
     /// when migrating 8 MiB v2 files) into one compressed segment named
-    /// after the first. The build runs without the conversation lock — the
-    /// sources are immutable once sealed — and is committed under it only
-    /// if they are unchanged. Returns `false` when nothing was waiting.
+    /// after the first (or a fresh unused segment number when a same-numbered
+    /// `.seg`/`.idx` already exists on disk). The build runs without the
+    /// conversation lock — the sources are immutable once sealed — and is
+    /// committed under it only if they are unchanged. Returns `false` when
+    /// nothing was waiting.
     pub(in crate::conversation) async fn seal_next(
         &self,
         conversation_id: &str,
     ) -> Result<bool, AppError> {
         let directory = self.directory(conversation_id)?;
-        let (group, expected_first) = {
+        let (group, expected_first, number) = {
             let _guard = self.lock(conversation_id).await;
             if !tokio::fs::try_exists(directory.join(MANIFEST_FILE)).await? {
                 return Ok(false);
@@ -1065,7 +1096,17 @@ impl ConversationStore {
                 })
                 .flatten();
             match first {
-                Some(first) => (group, first),
+                Some(first) => {
+                    let number = allocate_seal_target_number(
+                        &directory,
+                        &files,
+                        start,
+                        &group,
+                        conversation_id,
+                    )
+                    .await?;
+                    (group, first, number)
+                }
                 // An empty sealed file holds nothing to convert.
                 None => {
                     self.file_lists.remove(conversation_id);
@@ -1084,7 +1125,6 @@ impl ConversationStore {
                 }
             }
         };
-        let number = group[0].number().unwrap_or_default();
         let sources: Vec<String> = group.iter().map(|file| file.name.clone()).collect();
         self.sealing.insert(conversation_id.to_owned(), ());
         let path = directory.clone();
@@ -1144,4 +1184,73 @@ impl ConversationStore {
             keys: keys.deks().keys_snapshot(conversation_id).await,
         }
     }
+}
+
+/// Choose the output segment number for sealing `group` starting at `start`
+/// in `files`. Normally reuses `group[0]`'s number; when a `.seg` or `.idx`
+/// with that number already exists on disk (same-number collision with newer
+/// events), allocates an unused number that preserves sequence ordering
+/// instead of overwriting the existing segment.
+async fn allocate_seal_target_number(
+    directory: &Path,
+    files: &[JournalFile],
+    start: usize,
+    group: &[JournalFile],
+    conversation_id: &str,
+) -> Result<u64, AppError> {
+    let preferred = group[0].number().unwrap_or_default();
+    let seg_exists =
+        tokio::fs::try_exists(directory.join(segment::segment_name(preferred))).await?;
+    let idx_exists = tokio::fs::try_exists(directory.join(segment::index_name(preferred))).await?;
+    if !seg_exists && !idx_exists {
+        return Ok(preferred);
+    }
+    let prev_seg = files[..start]
+        .iter()
+        .rev()
+        .find(|file| file.is_sealed_segment())
+        .and_then(JournalFile::number);
+    let next_seg = files[start + group.len()..]
+        .iter()
+        .find(|file| file.is_sealed_segment())
+        .and_then(JournalFile::number);
+    let dir = directory.to_owned();
+    let (used_numbers, max_number) = tokio::task::spawn_blocking(move || {
+        let mut used = HashSet::new();
+        let mut max_num = 0u64;
+        let mut segs = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(number) = segment::numbered(&name, ".seg") {
+                used.insert(number);
+                max_num = max_num.max(number);
+                segs.push(number);
+            } else if let Some(number) = segment::numbered(&name, ".idx") {
+                used.insert(number);
+                max_num = max_num.max(number);
+            } else if let Some(number) = segment::numbered(&name, ".jsonl") {
+                used.insert(number);
+                max_num = max_num.max(number);
+            }
+        }
+        for number in segs {
+            if let Some(source_max) = segment::index_max_source_number(&dir, number) {
+                max_num = max_num.max(source_max);
+            }
+        }
+        Ok::<_, std::io::Error>((used, max_num))
+    })
+    .await
+    .map_err(blocking_error)??;
+    if let Some(hi) = next_seg {
+        let lo = prev_seg.unwrap_or(0);
+        if let Some(candidate) = (lo + 1..hi).find(|number| !used_numbers.contains(number)) {
+            return Ok(candidate);
+        }
+        return Err(AppError::Conflict(format!(
+            "conversation {conversation_id} has no free segment number before segment {hi:06}"
+        )));
+    }
+    Ok(max_number + 1)
 }

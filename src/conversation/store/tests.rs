@@ -3865,8 +3865,8 @@ async fn user_messages_handles_index_eviction_multi_segment_salvage_and_budget_e
     // Actual serialized JSON stays closely aligned with the ~8 MiB journal-byte
     // estimate (envelope + JSON field overhead is small compared to payload).
     assert!(
-        actual_json_bytes >= MAX_REPLAY_PAGE_BYTES / 2
-            && actual_json_bytes <= MAX_REPLAY_PAGE_BYTES + 2 * 1024 * 1024,
+        (MAX_REPLAY_PAGE_BYTES / 2..=MAX_REPLAY_PAGE_BYTES + 2 * 1024 * 1024)
+            .contains(&actual_json_bytes),
         "actual serialized JSON size {actual_json_bytes} drifted from ~8 MiB budget {MAX_REPLAY_PAGE_BYTES}"
     );
 
@@ -4007,6 +4007,209 @@ async fn same_number_seg_and_newer_plain_preserve_all_events_end_to_end() {
 }
 
 #[tokio::test]
+async fn same_number_seg_and_newer_plain_seal_without_overwriting_existing_segment() {
+    let root = temp_dir("todex-store03-same-number-seal");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let dir = root.join("conversations").join(&id);
+
+    // Create `events.000001.seg` holding sequences `1..=40` (merged from shards 1 and 2).
+    for seq in 1..=20u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    for seq in 21..=40u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    assert_eq!(store.seal_all_for_tests(&id).await.unwrap(), 1);
+    assert!(dir.join("events.000001.seg").exists());
+    let original_seg1 = fs::read(dir.join("events.000001.seg")).unwrap();
+
+    // Create a newer plaintext shard holding `41..=50`, then rename it to
+    // `events.000001.jsonl` (same number as existing `events.000001.seg`).
+    for seq in 41..=50u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    let newest_plain = dir.join("events.000003.jsonl");
+    assert!(newest_plain.exists());
+    fs::rename(&newest_plain, dir.join("events.000001.jsonl")).unwrap();
+
+    // Also verify `commit_prepared` itself refuses to clobber an existing `.seg`/`.idx`.
+    let colliding = segment::build_from_plain(
+        &dir,
+        &id,
+        1,
+        &["events.000001.jsonl".to_owned()],
+        41,
+        &segment::SealPolicy::default(),
+    )
+    .unwrap();
+    assert!(
+        segment::commit_prepared(&dir, &colliding, None).is_err(),
+        "commit_prepared must refuse to overwrite an existing segment"
+    );
+    colliding.discard();
+    assert_eq!(
+        fs::read(dir.join("events.000001.seg")).unwrap(),
+        original_seg1
+    );
+
+    // Reopen and seal normally: must allocate a fresh unused segment number
+    // instead of overwriting `events.000001.seg`.
+    let sealer = ConversationStore::new(root.clone()).await.unwrap();
+    assert_eq!(sealer.seal_all_for_tests(&id).await.unwrap(), 1);
+    assert_eq!(
+        fs::read(dir.join("events.000001.seg")).unwrap(),
+        original_seg1
+    );
+    assert!(!dir.join("events.000001.jsonl").exists());
+    assert!(dir.join("events.000003.seg").exists());
+    assert!(dir.join("events.000003.idx").exists());
+
+    // Recreate a brand-new ConversationStore from disk and verify ALL `1..=50`
+    // sequences and their exact payloads are intact.
+    let reopened = ConversationStore::new(root.clone()).await.unwrap();
+    let history = reopened.complete_history(&id).await.unwrap();
+    assert_eq!(history.len(), 50);
+    for (idx, event) in history.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(event.event_type, "provider.event");
+        assert_eq!(event.payload["n"], (idx + 1) as u64);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn corrupted_merged_segment_recovers_from_readable_partial_leftover_plain() {
+    let root = temp_dir("todex-store03-corrupt-seg-leftover");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let dir = root.join("conversations").join(&id);
+
+    // Build two plaintext shards (`1..=20` and `21..=40`) with ~52 KiB payloads
+    // so `1..=20` (~1.04 MiB) lands in frame 1 and `21..=40` lands in frame 2
+    // of `STREAM_FULL` when merged into one `events.000001.seg`.
+    let pad = "p".repeat(52_000);
+    let encode_shard = |range: std::ops::RangeInclusive<u64>| {
+        let mut bytes = Vec::new();
+        for seq in range {
+            let event =
+                ConversationEvent::new(&id, seq, "provider.event", json!({ "n": seq, "pad": pad }));
+            bytes.extend(encode_record(&event).unwrap());
+            bytes.push(b'\n');
+        }
+        bytes
+    };
+    let shard1_bytes = encode_shard(1..=20);
+    let shard2_bytes = encode_shard(21..=40);
+    fs::write(dir.join("events.000001.jsonl"), &shard1_bytes).unwrap();
+    fs::write(dir.join("events.000002.jsonl"), &shard2_bytes).unwrap();
+
+    // Merge both shards (`1..=40`) into `events.000001.seg`.
+    let prepared = segment::build_from_plain(
+        &dir,
+        &id,
+        1,
+        &[
+            "events.000001.jsonl".to_owned(),
+            "events.000002.jsonl".to_owned(),
+        ],
+        1,
+        &segment::SealPolicy::default(),
+    )
+    .unwrap();
+    segment::commit_prepared(&dir, &prepared, None).unwrap();
+    assert!(dir.join("events.000001.seg").exists());
+    assert!(dir.join("events.000001.idx").exists());
+    assert!(!dir.join("events.000001.jsonl").exists());
+    assert!(!dir.join("events.000002.jsonl").exists());
+
+    // Keep readable leftover `events.000002.jsonl` (`21..=40`) on disk.
+    fs::write(dir.join("events.000002.jsonl"), &shard2_bytes).unwrap();
+
+    // Corrupt the `21..=40` `STREAM_FULL` frame(s) in `events.000001.seg` with
+    // an equal-length byte flip so length & outer headers stay intact while
+    // frame CRC/inflate and whole-segment SHA-256 verification fail.
+    let loaded = segment::load_index(&dir, 1).unwrap();
+    let target_frames: Vec<_> = loaded
+        .body
+        .frames
+        .iter()
+        .filter(|frame| frame.stream == segment::STREAM_FULL && frame.first >= 21)
+        .collect();
+    assert!(
+        !target_frames.is_empty(),
+        "expected dedicated STREAM_FULL frame(s) covering 21..=40"
+    );
+    let seg_path = dir.join("events.000001.seg");
+    let mut seg_bytes = fs::read(&seg_path).unwrap();
+    let original_len = seg_bytes.len();
+    for frame in &target_frames {
+        let mid = frame.offset as usize + (frame.len as usize / 2);
+        seg_bytes[mid] ^= 0xff;
+    }
+    assert_eq!(seg_bytes.len(), original_len);
+    fs::write(&seg_path, &seg_bytes).unwrap();
+    assert!(
+        !segment::verify_segment_file(&seg_path, &loaded.body).unwrap(),
+        "equal-length byte flip must fail whole-segment verification"
+    );
+
+    // Reopen ConversationStore and verify ALL `1..=40` events are recovered
+    // with their original readable content (NO `journal.recordLost` placeholders).
+    let reopened = ConversationStore::new(root.clone()).await.unwrap();
+    let history = reopened.complete_history(&id).await.unwrap();
+    assert_eq!(history.len(), 40);
+    for (idx, event) in history.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(
+            event.event_type,
+            "provider.event",
+            "sequence {} must not become a placeholder",
+            idx + 1
+        );
+        assert_eq!(event.payload["n"], (idx + 1) as u64);
+        assert_eq!(event.payload["pad"], pad);
+    }
+    assert!(
+        !dir.join("events.000002.jsonl").exists(),
+        "covered leftover plain file should be removed after verified salvage"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn ensure_digest_survives_deterministic_mid_build_lru_eviction() {
     let root = temp_dir("todex-store02-digest-evict");
     let store = ConversationStore::new(root.clone()).await.unwrap();
@@ -4090,7 +4293,9 @@ async fn ensure_digest_survives_deterministic_mid_build_lru_eviction() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The held guard is the point: it parks the journal write.
+#[allow(clippy::await_holding_lock)]
 async fn replay_pending_delta_flush_completes_cleanly_when_caller_aborted() {
     let root = temp_dir("todex-store04-replay-abort");
     let store = ConversationStore::new(root.clone()).await.unwrap();
