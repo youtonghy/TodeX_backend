@@ -136,10 +136,7 @@ pub(crate) fn parse_pq_kex_algorithms(stdout: &str) -> Vec<String> {
 
     let mut result = Vec::new();
     for &known in KNOWN_PQ_KEX_ALGORITHMS {
-        if reported
-            .iter()
-            .any(|alg| alg.eq_ignore_ascii_case(known))
-        {
+        if reported.iter().any(|alg| alg.eq_ignore_ascii_case(known)) {
             result.push(known.to_owned());
         }
     }
@@ -209,18 +206,25 @@ mlkem1024x448-sha512
                 "mlkem1024x448-sha512",
             ]
         );
-        assert!(parse_pq_kex_algorithms("curve25519-sha256\ndiffie-hellman-group14-sha256\n").is_empty());
+        assert!(
+            parse_pq_kex_algorithms("curve25519-sha256\ndiffie-hellman-group14-sha256\n")
+                .is_empty()
+        );
     }
 
     #[test]
     fn identifies_pq_kex_and_key_support() {
         assert!(is_post_quantum_kex_algorithm("mlkem768x25519-sha256"));
         assert!(is_post_quantum_kex_algorithm("MLKEM768NISTP256-SHA256"));
-        assert!(is_post_quantum_kex_algorithm("sntrup761x25519-sha512@openssh.com"));
+        assert!(is_post_quantum_kex_algorithm(
+            "sntrup761x25519-sha512@openssh.com"
+        ));
         assert!(!is_post_quantum_kex_algorithm("curve25519-sha256"));
         assert!(!is_post_quantum_kex_algorithm("ecdh-sha2-nistp256"));
 
-        assert!(parse_pq_key_supported("ssh-ed25519\nssh-mldsa44-ed25519\nssh-rsa\n"));
+        assert!(parse_pq_key_supported(
+            "ssh-ed25519\nssh-mldsa44-ed25519\nssh-rsa\n"
+        ));
         assert!(!parse_pq_key_supported("ssh-ed25519\nssh-rsa\n"));
     }
 
@@ -230,6 +234,9 @@ mlkem1024x448-sha512
         assert_eq!(caps, SshCapabilities::default());
         assert!(!caps.post_quantum_kex_supported);
         assert!(!caps.post_quantum_key_supported);
-        assert_eq!(caps.supported_key_algorithms, vec!["ed25519", "rsa", "ecdsa"]);
+        assert_eq!(
+            caps.supported_key_algorithms,
+            vec!["ed25519", "rsa", "ecdsa"]
+        );
     }
 }

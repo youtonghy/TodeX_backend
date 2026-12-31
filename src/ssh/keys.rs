@@ -513,9 +513,8 @@ impl SshService {
             )));
         }
         let result = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let mut private = zeroize::Zeroizing::new(
-                fs::read_to_string(&guard.private)?.replace("\r\n", "\n"),
-            );
+            let mut private =
+                zeroize::Zeroizing::new(fs::read_to_string(&guard.private)?.replace("\r\n", "\n"));
             if !private.ends_with('\n') {
                 private.push('\n');
             }
@@ -670,7 +669,9 @@ fn is_valid_openssh_key_algorithm(alg: &str) -> bool {
     let has_known_prefix =
         alg.starts_with("ssh-") || alg.starts_with("ecdsa-") || alg.starts_with("sk-");
     has_known_prefix
-        && alg.split_once('-').is_some_and(|(_, tail)| !tail.is_empty())
+        && alg
+            .split_once('-')
+            .is_some_and(|(_, tail)| !tail.is_empty())
         && alg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'@' | b'_'))
@@ -988,12 +989,13 @@ fn key_view(name: String, pair: ScannedPair) -> SshKeyView {
         Some(PrivateContent::OpenSsh(private)) => {
             // OpenSSH keeps the public half in clear even for encrypted keys;
             // the comment is only readable when unencrypted.
-            let public = ParsedPublicKey::from_ssh_key(private.public_key()).map(|parsed| {
-                match file_public {
-                    Some(file_public) => parsed.with_comment_if_empty(&file_public.comment),
-                    None => parsed,
-                }
-            });
+            let public =
+                ParsedPublicKey::from_ssh_key(private.public_key()).map(
+                    |parsed| match file_public {
+                        Some(file_public) => parsed.with_comment_if_empty(&file_public.comment),
+                        None => parsed,
+                    },
+                );
             (public, Some(private.is_encrypted()), None)
         }
         Some(PrivateContent::OpenSshGeneric { public, encrypted }) => {
@@ -1765,7 +1767,11 @@ exit 0
 
         let err = fixture
             .service
-            .generate_key(generate("id_mldsa44_ed25519", KeyKind::Mldsa44Ed25519, None))
+            .generate_key(generate(
+                "id_mldsa44_ed25519",
+                KeyKind::Mldsa44Ed25519,
+                None,
+            ))
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Unsupported(_)), "{err:?}");
@@ -1789,7 +1795,11 @@ exit 0
 
         // 1. Generate unencrypted PQ key.
         let plain = service
-            .generate_key(generate("id_mldsa44_ed25519", KeyKind::Mldsa44Ed25519, None))
+            .generate_key(generate(
+                "id_mldsa44_ed25519",
+                KeyKind::Mldsa44Ed25519,
+                None,
+            ))
             .await
             .unwrap();
         assert_eq!(plain.algorithm, PQ_KEY_OPENSSH_ALG);
@@ -1822,7 +1832,11 @@ exit 0
         // Duplicate name is rejected without overwriting.
         assert!(matches!(
             service
-                .generate_key(generate("id_mldsa44_ed25519", KeyKind::Mldsa44Ed25519, None))
+                .generate_key(generate(
+                    "id_mldsa44_ed25519",
+                    KeyKind::Mldsa44Ed25519,
+                    None
+                ))
                 .await
                 .unwrap_err(),
             AppError::Conflict(_)
@@ -1840,7 +1854,11 @@ exit 0
         assert_eq!(locked.algorithm, PQ_KEY_OPENSSH_ALG);
         assert_eq!(locked.encrypted, Some(true));
         assert_eq!(locked.comment.as_deref(), Some("pq_locked@test"));
-        assert!(locked.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+        assert!(locked
+            .fingerprint
+            .as_deref()
+            .unwrap()
+            .starts_with("SHA256:"));
         assert!(askpass_files(&fixture).is_empty());
 
         let locked_priv = fs::read_to_string(dir.join("pq_locked")).unwrap();
@@ -1908,7 +1926,10 @@ exit 0
         let mut imp_plain_pub = import("imp_pq_plain_pub", &plain_priv);
         imp_plain_pub.public_key = Some(plain_pub.clone());
         let imp_plain_pub = service.import_key(imp_plain_pub).await.unwrap();
-        assert_eq!(imp_plain_pub.comment.as_deref(), Some("id_mldsa44_ed25519@test"));
+        assert_eq!(
+            imp_plain_pub.comment.as_deref(),
+            Some("id_mldsa44_ed25519@test")
+        );
 
         let mut imp_enc_pass = import("imp_pq_enc_pass", &locked_priv);
         imp_enc_pass.passphrase = Some("pq-s3cret-pass".into());

@@ -1875,12 +1875,9 @@ impl SshService {
             return Ok(self.forward_view(&spec));
         };
         if let Err(detail) = self.check_pq_kex_requirement(&spec.alias).await {
-            self.inner.forwards.fail(
-                id,
-                generation,
-                SshFailureKind::KeyExchangeFailed,
-                detail,
-            );
+            self.inner
+                .forwards
+                .fail(id, generation, SshFailureKind::KeyExchangeFailed, detail);
             return Ok(self.forward_view(&spec));
         }
         // ssh adds forwards from ssh_config to every connection to the
@@ -3213,11 +3210,15 @@ exit 0
         );
         // Must not misclassify host key or authentication failures as KEX errors.
         assert_eq!(
-            classify_failure("debug1: kex: algorithm: mlkem768x25519-sha256\nPermission denied (publickey)."),
+            classify_failure(
+                "debug1: kex: algorithm: mlkem768x25519-sha256\nPermission denied (publickey)."
+            ),
             SshFailureKind::AuthenticationFailed
         );
         assert_eq!(
-            classify_failure("debug1: kex: algorithm: mlkem768x25519-sha256\nHost key verification failed."),
+            classify_failure(
+                "debug1: kex: algorithm: mlkem768x25519-sha256\nHost key verification failed."
+            ),
             SshFailureKind::HostKeyUnverified
         );
     }
@@ -3439,12 +3440,18 @@ exit 0
 
         let pq_res = service.test_connection("pqhost", None).await.unwrap();
         assert!(pq_res.ok);
-        assert_eq!(pq_res.kex_algorithm.as_deref(), Some("mlkem768x25519-sha256"));
+        assert_eq!(
+            pq_res.kex_algorithm.as_deref(),
+            Some("mlkem768x25519-sha256")
+        );
         assert_eq!(pq_res.post_quantum_kex, Some(true));
 
         let classic_res = service.test_connection("classichost", None).await.unwrap();
         assert!(classic_res.ok);
-        assert_eq!(classic_res.kex_algorithm.as_deref(), Some("curve25519-sha256"));
+        assert_eq!(
+            classic_res.kex_algorithm.as_deref(),
+            Some("curve25519-sha256")
+        );
         assert_eq!(classic_res.post_quantum_kex, Some(false));
 
         let reused_res = service.test_connection("reusedhost", None).await.unwrap();
@@ -3457,7 +3464,9 @@ exit 0
         assert_eq!(fail_res.failure, Some(SshFailureKind::KeyExchangeFailed));
         assert_eq!(
             fail_res.detail.as_deref(),
-            Some("Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found.")
+            Some(
+                "Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found."
+            )
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3465,7 +3474,13 @@ exit 0
     #[tokio::test]
     async fn require_policy_blocks_connections_when_host_lacks_pq_kex() {
         let fixture = fixture("Host configonly\n").await;
-        assert!(!fixture.service.capabilities().await.post_quantum_kex_supported);
+        assert!(
+            !fixture
+                .service
+                .capabilities()
+                .await
+                .post_quantum_kex_supported
+        );
 
         fixture
             .service
@@ -3496,12 +3511,14 @@ exit 0
             fixture.service.terminal_command("strict-host", None).await,
             Err(AppError::Unsupported(_))
         ));
-        assert!(fixture
-            .service
-            .test_connection("configonly", None)
-            .await
-            .unwrap()
-            .ok);
+        assert!(
+            fixture
+                .service
+                .test_connection("configonly", None)
+                .await
+                .unwrap()
+                .ok
+        );
 
         // Global Require: configonly is blocked, classic-override still succeeds!
         fixture
@@ -3527,12 +3544,14 @@ exit 0
             fixture.service.terminal_command("configonly", None).await,
             Err(AppError::Unsupported(_))
         ));
-        assert!(fixture
-            .service
-            .test_connection("classic-override", None)
-            .await
-            .unwrap()
-            .ok);
+        assert!(
+            fixture
+                .service
+                .test_connection("classic-override", None)
+                .await
+                .unwrap()
+                .ok
+        );
         assert!(fixture
             .service
             .terminal_command("classic-override", None)

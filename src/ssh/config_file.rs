@@ -1201,7 +1201,11 @@ Host db
         ));
 
         // Without PQ algorithms, never emit unsupported algorithm names.
-        for policy in [PqKexPolicy::Prefer, PqKexPolicy::Require, PqKexPolicy::Classic] {
+        for policy in [
+            PqKexPolicy::Prefer,
+            PqKexPolicy::Require,
+            PqKexPolicy::Classic,
+        ] {
             let settings = ConnectionSettings {
                 pq_kex_policy: policy,
                 ..ConnectionSettings::default()

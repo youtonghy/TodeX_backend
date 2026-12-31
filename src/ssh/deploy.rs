@@ -1005,7 +1005,10 @@ exit 0
             "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
             STANDARD.encode(&raw)
         );
-        let pub_line = format!("ssh-mldsa44-ed25519 {} pq@deploy\n", STANDARD.encode(&pub_blob));
+        let pub_line = format!(
+            "ssh-mldsa44-ed25519 {} pq@deploy\n",
+            STANDARD.encode(&pub_blob)
+        );
         let ssh_dir = fixture.root.join("home/.ssh");
         std::fs::write(ssh_dir.join("id_mldsa44_ed25519"), pem).unwrap();
         std::fs::write(ssh_dir.join("id_mldsa44_ed25519.pub"), pub_line).unwrap();
