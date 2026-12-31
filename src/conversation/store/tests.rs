@@ -3189,8 +3189,10 @@ async fn read_last_event_handles_short_long_trailing_blanks_unterminated_and_ove
     let directory = root.join("conversations").join(&id);
     let active = directory.join(EVENTS_FILE);
 
+    let fixed_time = jiff::Timestamp::now();
     let encode = |seq: u64, payload: Value| {
-        let ev = ConversationEvent::new(&id, seq, "provider.event", payload);
+        let mut ev = ConversationEvent::new(&id, seq, "provider.event", payload);
+        ev.time = fixed_time;
         encode_record(&ev).unwrap()
     };
 
