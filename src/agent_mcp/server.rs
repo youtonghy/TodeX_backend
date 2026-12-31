@@ -1064,6 +1064,9 @@ impl SshTools {
         tap: mpsc::UnboundedSender<OutputChunk>,
     ) -> ExecOutcome {
         let mut command = self.mcp.ssh().command(SshMode::Batch);
+        if let Err(detail) = self.mcp.ssh().check_pq_kex_requirement(&request.host).await {
+            return ExecOutcome::NotStarted(detail);
+        }
         command
             .arg("--")
             .arg(&request.host)
@@ -1394,9 +1397,10 @@ impl ExecOutcome {
                 }))
             }
             Self::NotStarted(detail) => {
-                completed["failure"] = json!(SshFailureKind::Other);
+                let failure = classify_failure(&detail);
+                completed["failure"] = json!(failure);
                 CallToolResult::structured_error(json!({
-                    "failure": SshFailureKind::Other,
+                    "failure": failure,
                     "message": detail,
                     "durationMs": duration_ms,
                 }))
@@ -1548,6 +1552,9 @@ fn failure_hint(failure: SshFailureKind) -> Option<&'static str> {
         ),
         SshFailureKind::AuthenticationFailed => Some(
             "Key/agent authentication failed and no login was possible from here. For password-only hosts, ask the user to log in from the TodeX Terminal view; that connection is reused until it has been idle for 5 minutes.",
+        ),
+        SshFailureKind::KeyExchangeFailed => Some(
+            "SSH key exchange failed: the server may not support the required post-quantum KEX policy. Ask the user to adjust the host or global PQ KEX policy in SSH settings.",
         ),
         SshFailureKind::Unreachable => Some("The host could not be reached from the TodeX machine."),
         SshFailureKind::TimedOut => Some("Connecting to the host timed out."),

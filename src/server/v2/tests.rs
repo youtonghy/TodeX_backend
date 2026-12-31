@@ -665,6 +665,7 @@ async fn v2_http_requires_auth_and_persists_an_owned_conversation() {
         ("PUT", "/v2/ssh/hosts/web/agent-access"),
         ("GET", "/v2/ssh/settings"),
         ("PUT", "/v2/ssh/settings"),
+        ("GET", "/v2/ssh/capabilities"),
         ("GET", "/v2/ssh/agent-output-filter"),
         ("GET", "/v2/ssh/agent-local"),
         ("PUT", "/v2/ssh/agent-local"),
@@ -701,8 +702,19 @@ async fn v2_http_requires_auth_and_persists_an_owned_conversation() {
             "serverAliveInterval": 15,
             "serverAliveCountMax": 3,
             "acceptNewHostKeys": true,
+            "pqKexPolicy": "prefer",
         })
     );
+    let caps = app
+        .clone()
+        .oneshot(signed_request(&device, "GET", "/v2/ssh/capabilities", ""))
+        .await
+        .unwrap();
+    assert_eq!(caps.status(), StatusCode::OK);
+    let caps_body: Value =
+        serde_json::from_slice(&to_bytes(caps.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(caps_body["postQuantumKexSupported"].is_boolean());
+    assert!(caps_body["supportedKeyAlgorithms"].is_array());
     // A body from a client without the host key setting keeps it on.
     let enabled = r#"{"serverAliveEnabled":true,"serverAliveInterval":20,"serverAliveCountMax":4}"#;
     let saved = app

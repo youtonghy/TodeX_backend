@@ -57,6 +57,7 @@ impl SftpFs {
         alias: &str,
         password: Option<Zeroizing<String>>,
     ) -> Result<Self, AppError> {
+        ssh.ensure_pq_kex_available(alias).await?;
         // The password file outlives authentication only until this returns:
         // a finished SFTP handshake means ssh is past its prompts.
         let (mut command, _secret) = match &password {
@@ -190,6 +191,9 @@ fn connect_error(alias: &str, stderr: &str, sftp_error: Option<&SftpError>) -> A
         SshFailureKind::HostKeyChanged => AppError::RemoteHostKeyUnverified(format!(
             "{alias}: the host key changed since it was confirmed; verify the server before updating known_hosts"
         )),
+        SshFailureKind::KeyExchangeFailed => {
+            AppError::RemoteFailed(format!("{alias}: SSH key exchange failed: {stderr}"))
+        }
         SshFailureKind::Unreachable | SshFailureKind::TimedOut => {
             AppError::RemoteUnreachable(format!("{alias}: {stderr}"))
         }

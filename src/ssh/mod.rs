@@ -8,6 +8,7 @@
 //! client may send one per connection, answered via the askpass helper from
 //! a one-shot file (see [`askpass`]).
 
+pub(crate) mod capabilities;
 pub(crate) mod config_file;
 pub(crate) mod deploy;
 pub(crate) mod forward;
@@ -34,7 +35,7 @@ use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::{
     process::Command,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, OnceCell, RwLock},
 };
 use uuid::Uuid;
 
@@ -46,7 +47,9 @@ use crate::{
     secure_fs,
 };
 
-pub(crate) use config_file::{ConnectionSettings, ManagedHost, SnippetImport, SshAuthMethod};
+pub(crate) use config_file::{
+    ConnectionSettings, HostPqKexPolicy, ManagedHost, PqKexPolicy, SnippetImport, SshAuthMethod,
+};
 use forward::{ForwardInput, ForwardRuntime, ForwardSpec, ForwardView};
 use ip_pool::{
     AssignmentInput, AssignmentUpdate, AssignmentView, HostTraits, PoolConfigInput, PoolRuntime,
@@ -238,6 +241,9 @@ struct PersistedStore {
     /// Non-key auth methods by alias; hosts not listed use keys.
     #[serde(default)]
     auth_methods: BTreeMap<String, String>,
+    /// Per-host PQ KEX overrides by alias; hosts not listed inherit global.
+    #[serde(default)]
+    kex_policies: BTreeMap<String, String>,
     #[serde(default)]
     connection: Option<config_file::StoredConnection>,
     /// Read entry by entry so one invalid forward does not drop the rest;
@@ -263,6 +269,8 @@ struct PersistedStoreRef<'a> {
     agent_access: &'a BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     auth_methods: BTreeMap<&'a str, &'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    kex_policies: BTreeMap<&'a str, &'static str>,
     connection: &'a ConnectionSettings,
     #[serde(skip_serializing_if = "<[ForwardSpec]>::is_empty")]
     forwards: &'a [ForwardSpec],
@@ -280,10 +288,21 @@ impl SshStore {
     fn from_json(bytes: &[u8]) -> Result<Self, AppError> {
         let persisted: PersistedStore = serde_json::from_slice(bytes)?;
         let mut auth_methods = persisted.auth_methods;
-        let parse = |alias: &str, value: &str| {
+        let mut kex_policies = persisted.kex_policies;
+        let parse_auth = |alias: &str, value: &str| {
             SshAuthMethod::from_stored(value).unwrap_or_else(|| {
                 tracing::warn!(alias, value, "unknown ssh auth method in store; using keys");
                 SshAuthMethod::Key
+            })
+        };
+        let parse_kex = |alias: &str, value: &str| {
+            HostPqKexPolicy::from_stored(value).unwrap_or_else(|| {
+                tracing::warn!(
+                    alias,
+                    value,
+                    "unknown ssh pqKexPolicy in store; inheriting global"
+                );
+                HostPqKexPolicy::Inherit
             })
         };
         let managed_hosts = persisted
@@ -294,10 +313,14 @@ impl SshStore {
                 // An inline value was written by v2.3.1 after it dropped the
                 // table, so it is the newer one.
                 let method = match host.auth_method.take().or(stored) {
-                    Some(value) => parse(&host.alias, &value),
+                    Some(value) => parse_auth(&host.alias, &value),
                     None => SshAuthMethod::Key,
                 };
-                host.into_host(method)
+                let kex_policy = match kex_policies.remove(&host.alias) {
+                    Some(value) => parse_kex(&host.alias, &value),
+                    None => HostPqKexPolicy::Inherit,
+                };
+                host.into_host(method, kex_policy)
             })
             .collect();
         Ok(Self {
@@ -351,6 +374,12 @@ impl SshStore {
                 .iter()
                 .filter(|host| host.auth_method != SshAuthMethod::Key)
                 .map(|host| (host.alias.as_str(), host.auth_method.as_str()))
+                .collect(),
+            kex_policies: self
+                .managed_hosts
+                .iter()
+                .filter(|host| !host.pq_kex_policy.is_inherit())
+                .map(|host| (host.alias.as_str(), host.pq_kex_policy.as_str()))
                 .collect(),
             connection: &self.connection,
             forwards: &self.forwards,
@@ -434,6 +463,23 @@ pub(crate) struct ConnectionTestResult {
     pub detail: Option<String>,
 }
 
+/// Result of `POST /v2/ssh/hosts/{alias}/test` (`SshTestResult` in protocol):
+/// carries the negotiated KEX algorithm when `ssh -v` ran a fresh handshake.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostTestResult {
+    pub ok: bool,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<SshFailureKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kex_algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_quantum_kex: Option<bool>,
+}
+
 /// Classified `ssh` failure so clients can show an actionable hint.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -444,6 +490,8 @@ pub(crate) enum SshFailureKind {
     HostKeyChanged,
     /// Key/agent authentication failed or a password would be required.
     AuthenticationFailed,
+    /// Key exchange negotiation failed (e.g. PQ KEX required but unsupported).
+    KeyExchangeFailed,
     Unreachable,
     TimedOut,
     Other,
@@ -516,6 +564,8 @@ struct Inner {
     pool_sync: Mutex<()>,
     /// Serializes `known_hosts` edits so concurrent `ssh-keygen -R` runs do not race.
     known_hosts_lock: Mutex<()>,
+    /// Probed OpenSSH PQ KEX and key capabilities, cached for the service lifetime.
+    capabilities: OnceCell<capabilities::SshCapabilities>,
 }
 
 /// Builds ssh commands that read only TodeX's wrapper config. Cheap to
@@ -639,6 +689,7 @@ impl SshService {
                 pool,
                 pool_sync: Mutex::new(()),
                 known_hosts_lock: Mutex::new(()),
+                capabilities: OnceCell::new(),
             }),
         };
         {
@@ -699,8 +750,58 @@ impl SshService {
         Ok(())
     }
 
+    /// Probed OpenSSH capabilities on this host, cached after the first call.
+    pub async fn capabilities(&self) -> capabilities::SshCapabilities {
+        self.inner
+            .capabilities
+            .get_or_init(|| async { capabilities::probe(&self.inner.ssh_bin).await })
+            .await
+            .clone()
+    }
+
+    /// Effective PQ KEX policy for `alias` (per-host override if managed,
+    /// otherwise the global connection setting).
+    pub(crate) async fn effective_pq_kex_policy(&self, alias: &str) -> PqKexPolicy {
+        let store = self.inner.store.read().await;
+        let global = store.connection.pq_kex_policy;
+        store
+            .managed_hosts
+            .iter()
+            .find(|host| host.alias == alias)
+            .map(|host| host.pq_kex_policy.resolve(global))
+            .unwrap_or(global)
+    }
+
+    /// Rejects connections to `alias` when its effective policy is `Require`
+    /// but the host's OpenSSH supports no post-quantum KEX algorithm, so a
+    /// strict policy never silently falls back to classical KEX.
+    pub(crate) async fn check_pq_kex_requirement(&self, alias: &str) -> Result<(), String> {
+        if self.effective_pq_kex_policy(alias).await != PqKexPolicy::Require {
+            return Ok(());
+        }
+        let caps = self.capabilities().await;
+        if caps.post_quantum_kex_supported {
+            return Ok(());
+        }
+        Err(match caps.open_ssh_version {
+            Some(version) => format!(
+                "Post-quantum key exchange is required for {alias}, but the host OpenSSH ({version}) does not support any post-quantum KEX algorithm."
+            ),
+            None => format!(
+                "Post-quantum key exchange is required for {alias}, but the host OpenSSH does not support any post-quantum KEX algorithm."
+            ),
+        })
+    }
+
+    pub(crate) async fn ensure_pq_kex_available(&self, alias: &str) -> Result<(), AppError> {
+        self.check_pq_kex_requirement(alias)
+            .await
+            .map_err(AppError::Unsupported)
+    }
+
     /// Writes `hosts.conf`, `defaults.conf` and the `-F` wrapper.
     async fn write_generated_files(&self, store: &SshStore) -> Result<(), AppError> {
+        let caps = self.capabilities().await;
         let managed_path = self.inner.dir.join(MANAGED_HOSTS_FILE);
         let defaults_path = self.inner.dir.join(DEFAULTS_FILE);
         let wrapper = config_file::render_wrapper_config(
@@ -711,8 +812,14 @@ impl SshService {
             &defaults_path,
             system_config().as_deref(),
         );
-        let managed = config_file::render_managed_hosts(&store.managed_hosts);
-        let defaults = config_file::render_connection_defaults(&store.connection);
+        let managed = config_file::render_managed_hosts(
+            &store.managed_hosts,
+            &caps.post_quantum_kex_algorithms,
+        );
+        let defaults = config_file::render_connection_defaults(
+            &store.connection,
+            &caps.post_quantum_kex_algorithms,
+        );
         let dir = self.inner.dir.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             secure_fs::write_owner_only_atomic(&dir.join(MANAGED_HOSTS_FILE), managed.as_bytes())?;
@@ -766,6 +873,7 @@ impl SshService {
         alias: &str,
         password: Option<&str>,
     ) -> Result<(TerminalCommand, Option<AskpassSecret>), AppError> {
+        self.ensure_pq_kex_available(alias).await?;
         let mut args = self.options(SshMode::Interactive);
         let mut env: Vec<(String, OsString)> = external_command::inherited_env()
             .into_iter()
@@ -1076,6 +1184,14 @@ impl SshService {
             return Err(AppError::Unsupported(
                 "shared SSH connections are not available on this system".to_owned(),
             ));
+        }
+        if let Err(detail) = self.check_pq_kex_requirement(alias).await {
+            return Ok(ConnectionTestResult {
+                ok: false,
+                duration_ms: 0,
+                failure: Some(SshFailureKind::KeyExchangeFailed),
+                detail: Some(detail),
+            });
         }
         // The password file lives until ssh exited; the master it leaves
         // behind has authenticated by then.
@@ -1548,8 +1664,18 @@ impl SshService {
         &self,
         alias: &str,
         password: Option<&str>,
-    ) -> Result<ConnectionTestResult, AppError> {
+    ) -> Result<HostTestResult, AppError> {
         self.require_host(alias).await?;
+        if let Err(detail) = self.check_pq_kex_requirement(alias).await {
+            return Ok(HostTestResult {
+                ok: false,
+                duration_ms: 0,
+                failure: Some(SshFailureKind::KeyExchangeFailed),
+                detail: Some(detail),
+                kex_algorithm: None,
+                post_quantum_kex: None,
+            });
+        }
         // The password file lives until ssh exited.
         let (mut command, _secret) = match password {
             Some(password) => {
@@ -1560,12 +1686,14 @@ impl SshService {
             }
             None => (self.command(SshMode::Batch), None),
         };
+        // `-v` exposes the negotiated `kex: algorithm:` line when a fresh
+        // handshake happens while keeping ControlMaster reuse intact.
         // `exit 0` works in sh, cmd.exe and PowerShell login shells alike.
-        command.arg("--").arg(alias).arg("exit 0");
+        command.arg("-v").arg("--").arg(alias).arg("exit 0");
         prepare_captured(&mut command, false);
         let started = Instant::now();
         let outcome = external_command::run(command, None, TEST_LIMITS).await;
-        test_result(outcome, started.elapsed())
+        host_test_result(outcome, started.elapsed())
     }
 
     pub async fn ftp_sites(&self) -> Vec<FtpSite> {
@@ -1746,6 +1874,15 @@ impl SshService {
         let Some(generation) = generation else {
             return Ok(self.forward_view(&spec));
         };
+        if let Err(detail) = self.check_pq_kex_requirement(&spec.alias).await {
+            self.inner.forwards.fail(
+                id,
+                generation,
+                SshFailureKind::KeyExchangeFailed,
+                detail,
+            );
+            return Ok(self.forward_view(&spec));
+        }
         // ssh adds forwards from ssh_config to every connection to the
         // host; `ClearAllForwardings` would drop this forward too.
         if let Ok(resolved) = self.resolve_with(&spec.alias, false).await {
@@ -1937,6 +2074,7 @@ impl SshService {
             return Err(AppError::Conflict("the IP pool is disabled".to_owned()));
         }
         self.require_host(&alias).await?;
+        self.ensure_pq_kex_available(&alias).await?;
         let askpass = match password {
             Some(password) => Some(self.askpass_env(&alias, password).await?),
             None => None,
@@ -2196,44 +2334,115 @@ fn host_key_targets(alias: &str, resolved: &ResolvedHost) -> Result<Vec<String>,
     Ok(targets)
 }
 
-/// What a `exit 0` run of ssh came to.
+/// Parses the last negotiated `kex: algorithm: <name>` from `ssh -v` stderr.
+/// Using the last match picks the destination host when `ProxyJump` is active.
+fn parse_negotiated_kex(stderr: &str) -> Option<String> {
+    let mut negotiated = None;
+    for line in stderr.lines() {
+        let Some((_, rest)) = line.split_once("kex: algorithm:") else {
+            continue;
+        };
+        if let Some(token) = rest.split_whitespace().next() {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                negotiated = Some(trimmed.to_owned());
+            }
+        }
+    }
+    negotiated
+}
+
+/// Removes `ssh -v` debug lines (and the leading `OpenSSH_` banner) so real
+/// error messages are not crowded out by verbose output before truncation.
+fn strip_ssh_debug_lines(stderr: &str) -> String {
+    let cleaned: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("debug1:")
+                && !trimmed.starts_with("debug2:")
+                && !trimmed.starts_with("debug3:")
+                && !trimmed.starts_with("OpenSSH_")
+        })
+        .collect();
+    let joined = cleaned.join("\n").trim().to_owned();
+    if joined.is_empty() {
+        stderr.trim().to_owned()
+    } else {
+        joined
+    }
+}
+
+/// What a `exit 0` run of ssh came to (shared by login/deploy).
 fn test_result(
     outcome: Result<external_command::CommandOutput, ExternalCommandError>,
     elapsed: Duration,
 ) -> Result<ConnectionTestResult, AppError> {
+    let result = host_test_result(outcome, elapsed)?;
+    Ok(ConnectionTestResult {
+        ok: result.ok,
+        duration_ms: result.duration_ms,
+        failure: result.failure,
+        detail: result.detail,
+    })
+}
+
+/// What a `ssh -v ... exit 0` test run came to, including negotiated KEX.
+fn host_test_result(
+    outcome: Result<external_command::CommandOutput, ExternalCommandError>,
+    elapsed: Duration,
+) -> Result<HostTestResult, AppError> {
     let duration_ms = elapsed.as_millis() as u64;
     Ok(match outcome {
-        Ok(output) if output.status.success() => ConnectionTestResult {
-            ok: true,
-            duration_ms,
-            failure: None,
-            detail: None,
-        },
+        Ok(output) if output.status.success() => {
+            let raw_stderr = String::from_utf8_lossy(&output.stderr);
+            let kex_algorithm = parse_negotiated_kex(&raw_stderr);
+            let post_quantum_kex = kex_algorithm
+                .as_deref()
+                .map(capabilities::is_post_quantum_kex_algorithm);
+            HostTestResult {
+                ok: true,
+                duration_ms,
+                failure: None,
+                detail: None,
+                kex_algorithm,
+                post_quantum_kex,
+            }
+        }
         Ok(output) => {
-            let detail = bounded_text(&output.stderr, ERROR_DETAIL_LIMIT)
+            let raw_stderr = String::from_utf8_lossy(&output.stderr);
+            let failure = classify_failure(&raw_stderr);
+            let cleaned = strip_ssh_debug_lines(&raw_stderr);
+            let detail = bounded_text(cleaned.as_bytes(), ERROR_DETAIL_LIMIT)
                 .trim()
                 .to_owned();
-            ConnectionTestResult {
+            HostTestResult {
                 ok: false,
                 duration_ms,
-                failure: Some(classify_failure(&detail)),
-                detail: Some(detail),
+                failure: Some(failure),
+                detail: (!detail.is_empty()).then_some(detail),
+                kex_algorithm: None,
+                post_quantum_kex: None,
             }
         }
         Err(ExternalCommandError::NotFound) => {
             return Err(AppError::Unsupported("ssh executable not found".to_owned()))
         }
-        Err(ExternalCommandError::TimedOut) => ConnectionTestResult {
+        Err(ExternalCommandError::TimedOut) => HostTestResult {
             ok: false,
             duration_ms,
             failure: Some(SshFailureKind::TimedOut),
             detail: None,
+            kex_algorithm: None,
+            post_quantum_kex: None,
         },
-        Err(error) => ConnectionTestResult {
+        Err(error) => HostTestResult {
             ok: false,
             duration_ms,
             failure: Some(SshFailureKind::Other),
             detail: Some(error.to_string()),
+            kex_algorithm: None,
+            post_quantum_kex: None,
         },
     })
 }
@@ -2248,6 +2457,16 @@ pub(crate) fn classify_failure(stderr: &str) -> SshFailureKind {
         SshFailureKind::HostKeyUnverified
     } else if text.contains("permission denied") || text.contains("too many authentication") {
         SshFailureKind::AuthenticationFailed
+    } else if text.contains("no matching key exchange method")
+        || text.contains("kex_exchange_identification")
+        || text.contains("key exchange failed")
+        || text.contains("kex_protocol_error")
+        || text.contains("post-quantum key exchange is required")
+        || (text.contains("unable to negotiate") && text.contains("key exchange"))
+        || text.contains("unsupported kex algorithm")
+        || text.contains("unknown kex type")
+    {
+        SshFailureKind::KeyExchangeFailed
     } else if text.contains("timed out") {
         SshFailureKind::TimedOut
     } else if text.contains("could not resolve hostname")
@@ -2978,6 +3197,347 @@ exit 0
             classify_failure("ssh: Could not resolve hostname x: nodename nor servname"),
             SshFailureKind::Unreachable
         );
+        assert_eq!(
+            classify_failure(
+                "Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found. Their offer: diffie-hellman-group14-sha256"
+            ),
+            SshFailureKind::KeyExchangeFailed
+        );
+        assert_eq!(
+            classify_failure("kex_exchange_identification: Connection closed by remote host"),
+            SshFailureKind::KeyExchangeFailed
+        );
+        assert_eq!(
+            classify_failure("kex_protocol_error: type 30 seq 1"),
+            SshFailureKind::KeyExchangeFailed
+        );
+        // Must not misclassify host key or authentication failures as KEX errors.
+        assert_eq!(
+            classify_failure("debug1: kex: algorithm: mlkem768x25519-sha256\nPermission denied (publickey)."),
+            SshFailureKind::AuthenticationFailed
+        );
+        assert_eq!(
+            classify_failure("debug1: kex: algorithm: mlkem768x25519-sha256\nHost key verification failed."),
+            SshFailureKind::HostKeyUnverified
+        );
+    }
+
+    #[test]
+    fn parses_kex_and_strips_debug_lines() {
+        let verbose_pq = "\
+OpenSSH_10.6p1, LibreSSL 3.3.6
+debug1: kex: algorithm: curve25519-sha256
+debug1: kex: host key algorithm: ssh-ed25519
+debug1: kex: algorithm: mlkem768x25519-sha256
+";
+        assert_eq!(
+            parse_negotiated_kex(verbose_pq).as_deref(),
+            Some("mlkem768x25519-sha256")
+        );
+        assert_eq!(
+            parse_negotiated_kex("debug1: kex: host key algorithm: ssh-ed25519\n"),
+            None
+        );
+
+        let verbose_err = "\
+OpenSSH_10.6p1, LibreSSL 3.3.6
+debug1: Reading configuration data /tmp/ssh_config
+debug1: Connecting to 10.0.0.5 [10.0.0.5] port 22.
+Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found.
+";
+        assert_eq!(
+            strip_ssh_debug_lines(verbose_err),
+            "Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found."
+        );
+        assert_eq!(
+            strip_ssh_debug_lines("debug1: only debug\n"),
+            "debug1: only debug"
+        );
+    }
+
+    #[tokio::test]
+    async fn kex_policies_side_table_stays_v2_3_0_compatible() {
+        let (root, service) = service_with_store("{}").await;
+        service
+            .create_host(ManagedHost {
+                pq_kex_policy: HostPqKexPolicy::Require,
+                ..managed("strict")
+            })
+            .await
+            .unwrap();
+        service
+            .create_host(ManagedHost {
+                pq_kex_policy: HostPqKexPolicy::Classic,
+                ..managed("legacy")
+            })
+            .await
+            .unwrap();
+        service.create_host(managed("default")).await.unwrap();
+
+        let bytes = std::fs::read(root.join("data/ssh").join(STORE_FILE)).unwrap();
+        let old: SshStoreV230 = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old.managed_hosts.len(), 3);
+
+        let stored = stored_json(&root);
+        assert_eq!(
+            stored["kexPolicies"],
+            serde_json::json!({"legacy": "classic", "strict": "require"})
+        );
+        for host in stored["managedHosts"].as_array().unwrap() {
+            assert!(host.get("pqKexPolicy").is_none(), "{host}");
+        }
+
+        // Reloading preserves per-host policies; renames & deletes keep the side table clean.
+        let reloaded = SshService::with_home(&root.join("data"), "ssh".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded.effective_pq_kex_policy("strict").await,
+            PqKexPolicy::Require
+        );
+        assert_eq!(
+            reloaded.effective_pq_kex_policy("legacy").await,
+            PqKexPolicy::Classic
+        );
+        assert_eq!(
+            reloaded.effective_pq_kex_policy("default").await,
+            PqKexPolicy::Prefer
+        );
+
+        reloaded
+            .update_host(
+                "strict",
+                ManagedHost {
+                    pq_kex_policy: HostPqKexPolicy::Require,
+                    ..managed("strict2")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_json(&root)["kexPolicies"],
+            serde_json::json!({"legacy": "classic", "strict2": "require"})
+        );
+
+        reloaded.delete_host("strict2").await.unwrap();
+        reloaded.delete_host("legacy").await.unwrap();
+        assert!(stored_json(&root).get("kexPolicies").is_none());
+
+        // Unknown values in kexPolicies fall back to Inherit and are not written back.
+        let (root2, service2) = service_with_store(
+            r#"{"managedHosts":[{"alias":"a","hostName":"a.example"}],"kexPolicies":{"a":"future","gone":"require"}}"#,
+        )
+        .await;
+        assert_eq!(
+            service2.effective_pq_kex_policy("a").await,
+            PqKexPolicy::Prefer
+        );
+        assert!(stored_json(&root2).get("kexPolicies").is_none());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[tokio::test]
+    async fn pq_capable_ssh_renders_kex_and_parses_test_negotiation() {
+        let root = std::env::temp_dir().join(format!("todex-ssh-pq-{}", Uuid::new_v4().simple()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let fake = root.join("fake-pq-ssh");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+case " $* " in
+  *" -V "*) echo "OpenSSH_10.6p1, LibreSSL 3.3.6" >&2; exit 0;;
+  *" -Q kex "*) printf 'curve25519-sha256\nsntrup761x25519-sha512@openssh.com\nmlkem768x25519-sha256\n'; exit 0;;
+  *" -Q key "*) printf 'ssh-ed25519\nssh-mldsa44-ed25519\n'; exit 0;;
+  *" -G "*) printf 'hostname example\nuser ops\nport 22\n'; exit 0;;
+esac
+last=""; for arg in "$@"; do prev="$last"; last="$arg"; done
+case "$prev" in
+  pqhost)
+    echo "OpenSSH_10.6p1, LibreSSL 3.3.6" >&2
+    echo "debug1: kex: algorithm: mlkem768x25519-sha256" >&2
+    exit 0;;
+  classichost)
+    echo "debug1: kex: algorithm: curve25519-sha256" >&2
+    exit 0;;
+  reusedhost)
+    exit 0;;
+  kexfail)
+    echo "OpenSSH_10.6p1, LibreSSL 3.3.6" >&2
+    echo "debug1: Reading configuration data /tmp/ssh_config" >&2
+    echo "Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found." >&2
+    exit 255;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let service =
+            SshService::with_home(&root.join("data"), fake.display().to_string(), Some(home))
+                .await
+                .unwrap();
+        let caps = service.capabilities().await;
+        assert!(caps.post_quantum_kex_supported);
+        assert!(caps.post_quantum_key_supported);
+        assert_eq!(
+            caps.post_quantum_kex_algorithms,
+            vec![
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512@openssh.com"
+            ]
+        );
+
+        let defaults_path = root.join("data/ssh").join(DEFAULTS_FILE);
+        assert!(std::fs::read_to_string(&defaults_path)
+            .unwrap()
+            .contains("KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com"));
+
+        service
+            .set_connection_settings(ConnectionSettings {
+                pq_kex_policy: PqKexPolicy::Require,
+                ..ConnectionSettings::default()
+            })
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&defaults_path)
+            .unwrap()
+            .contains("KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com"));
+
+        service
+            .set_connection_settings(ConnectionSettings {
+                pq_kex_policy: PqKexPolicy::Classic,
+                ..ConnectionSettings::default()
+            })
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&defaults_path)
+            .unwrap()
+            .contains("KexAlgorithms -mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com"));
+
+        for (alias, policy) in [
+            ("pqhost", HostPqKexPolicy::Require),
+            ("classichost", HostPqKexPolicy::Classic),
+            ("reusedhost", HostPqKexPolicy::Inherit),
+            ("kexfail", HostPqKexPolicy::Require),
+        ] {
+            service
+                .create_host(ManagedHost {
+                    pq_kex_policy: policy,
+                    ..managed(alias)
+                })
+                .await
+                .unwrap();
+        }
+        let hosts_conf =
+            std::fs::read_to_string(root.join("data/ssh").join(MANAGED_HOSTS_FILE)).unwrap();
+        assert!(hosts_conf.contains("Host pqhost\n  HostName 10.0.0.5\n  KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"));
+        assert!(hosts_conf.contains("Host classichost\n  HostName 10.0.0.5\n  KexAlgorithms -mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"));
+        assert!(hosts_conf.contains("Host reusedhost\n  HostName 10.0.0.5\n\n"));
+
+        let pq_res = service.test_connection("pqhost", None).await.unwrap();
+        assert!(pq_res.ok);
+        assert_eq!(pq_res.kex_algorithm.as_deref(), Some("mlkem768x25519-sha256"));
+        assert_eq!(pq_res.post_quantum_kex, Some(true));
+
+        let classic_res = service.test_connection("classichost", None).await.unwrap();
+        assert!(classic_res.ok);
+        assert_eq!(classic_res.kex_algorithm.as_deref(), Some("curve25519-sha256"));
+        assert_eq!(classic_res.post_quantum_kex, Some(false));
+
+        let reused_res = service.test_connection("reusedhost", None).await.unwrap();
+        assert!(reused_res.ok);
+        assert_eq!(reused_res.kex_algorithm, None);
+        assert_eq!(reused_res.post_quantum_kex, None);
+
+        let fail_res = service.test_connection("kexfail", None).await.unwrap();
+        assert!(!fail_res.ok);
+        assert_eq!(fail_res.failure, Some(SshFailureKind::KeyExchangeFailed));
+        assert_eq!(
+            fail_res.detail.as_deref(),
+            Some("Unable to negotiate with 10.0.0.5 port 22: no matching key exchange method found.")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn require_policy_blocks_connections_when_host_lacks_pq_kex() {
+        let fixture = fixture("Host configonly\n").await;
+        assert!(!fixture.service.capabilities().await.post_quantum_kex_supported);
+
+        fixture
+            .service
+            .create_host(ManagedHost {
+                pq_kex_policy: HostPqKexPolicy::Classic,
+                ..managed("classic-override")
+            })
+            .await
+            .unwrap();
+        fixture
+            .service
+            .create_host(ManagedHost {
+                pq_kex_policy: HostPqKexPolicy::Require,
+                ..managed("strict-host")
+            })
+            .await
+            .unwrap();
+
+        // Global Prefer: strict-host is blocked, configonly and classic-override work.
+        let strict_test = fixture
+            .service
+            .test_connection("strict-host", None)
+            .await
+            .unwrap();
+        assert!(!strict_test.ok);
+        assert_eq!(strict_test.failure, Some(SshFailureKind::KeyExchangeFailed));
+        assert!(matches!(
+            fixture.service.terminal_command("strict-host", None).await,
+            Err(AppError::Unsupported(_))
+        ));
+        assert!(fixture
+            .service
+            .test_connection("configonly", None)
+            .await
+            .unwrap()
+            .ok);
+
+        // Global Require: configonly is blocked, classic-override still succeeds!
+        fixture
+            .service
+            .set_connection_settings(ConnectionSettings {
+                pq_kex_policy: PqKexPolicy::Require,
+                ..ConnectionSettings::default()
+            })
+            .await
+            .unwrap();
+        let defaults =
+            std::fs::read_to_string(fixture.root.join("data/ssh").join(DEFAULTS_FILE)).unwrap();
+        assert!(!defaults.contains("KexAlgorithms"));
+
+        let config_test = fixture
+            .service
+            .test_connection("configonly", None)
+            .await
+            .unwrap();
+        assert!(!config_test.ok);
+        assert_eq!(config_test.failure, Some(SshFailureKind::KeyExchangeFailed));
+        assert!(matches!(
+            fixture.service.terminal_command("configonly", None).await,
+            Err(AppError::Unsupported(_))
+        ));
+        assert!(fixture
+            .service
+            .test_connection("classic-override", None)
+            .await
+            .unwrap()
+            .ok);
+        assert!(fixture
+            .service
+            .terminal_command("classic-override", None)
+            .await
+            .is_ok());
     }
 
     #[test]
@@ -3090,6 +3650,7 @@ exit 0
                 server_alive_interval: 5,
                 server_alive_count_max: 10,
                 accept_new_host_keys: true,
+                pq_kex_policy: PqKexPolicy::Prefer,
             }
         );
         assert_eq!(
@@ -3099,7 +3660,19 @@ exit 0
                 server_alive_interval: 600,
                 server_alive_count_max: 1,
                 accept_new_host_keys: true,
+                pq_kex_policy: PqKexPolicy::Prefer,
             }
+        );
+        assert_eq!(
+            load(r#"{"connection":{"pqKexPolicy":"require"}}"#),
+            ConnectionSettings {
+                pq_kex_policy: PqKexPolicy::Require,
+                ..ConnectionSettings::default()
+            }
+        );
+        assert_eq!(
+            load(r#"{"connection":{"pqKexPolicy":"futureMode"}}"#),
+            ConnectionSettings::default()
         );
         assert_eq!(load(r#"{"connection":{}}"#), ConnectionSettings::default());
     }
@@ -3291,6 +3864,7 @@ exit 0
                 server_alive_interval: 20,
                 server_alive_count_max: 4,
                 accept_new_host_keys: true,
+                pq_kex_policy: PqKexPolicy::Prefer,
             })
             .await
             .unwrap();

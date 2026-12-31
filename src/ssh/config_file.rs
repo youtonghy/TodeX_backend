@@ -63,6 +63,79 @@ pub(crate) struct ManagedHost {
     pub options: Vec<SshOption>,
     #[serde(default, skip_serializing_if = "SshAuthMethod::is_key")]
     pub auth_method: SshAuthMethod,
+    #[serde(default, skip_serializing_if = "HostPqKexPolicy::is_inherit")]
+    pub pq_kex_policy: HostPqKexPolicy,
+}
+
+/// Post-quantum key exchange policy applied globally to backend OpenSSH runs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PqKexPolicy {
+    #[default]
+    Prefer,
+    Require,
+    Classic,
+}
+
+impl PqKexPolicy {
+    pub(crate) fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "prefer" => Some(Self::Prefer),
+            "require" => Some(Self::Require),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+}
+
+/// Per-host override for post-quantum key exchange (`Inherit` follows the
+/// global [`ConnectionSettings::pq_kex_policy`]).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HostPqKexPolicy {
+    #[default]
+    Inherit,
+    Prefer,
+    Require,
+    Classic,
+}
+
+impl HostPqKexPolicy {
+    pub(crate) fn is_inherit(&self) -> bool {
+        *self == Self::Inherit
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub(crate) fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "inherit" => Some(Self::Inherit),
+            "prefer" => Some(Self::Prefer),
+            "require" => Some(Self::Require),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn explicit(self) -> Option<PqKexPolicy> {
+        match self {
+            Self::Inherit => None,
+            Self::Prefer => Some(PqKexPolicy::Prefer),
+            Self::Require => Some(PqKexPolicy::Require),
+            Self::Classic => Some(PqKexPolicy::Classic),
+        }
+    }
+
+    pub(crate) fn resolve(self, global: PqKexPolicy) -> PqKexPolicy {
+        self.explicit().unwrap_or(global)
+    }
 }
 
 /// How a managed host authenticates. Passwords themselves are never stored:
@@ -136,7 +209,11 @@ impl StoredHost {
         }
     }
 
-    pub(crate) fn into_host(self, auth_method: SshAuthMethod) -> ManagedHost {
+    pub(crate) fn into_host(
+        self,
+        auth_method: SshAuthMethod,
+        pq_kex_policy: HostPqKexPolicy,
+    ) -> ManagedHost {
         ManagedHost {
             alias: self.alias,
             host_name: self.host_name,
@@ -146,6 +223,7 @@ impl StoredHost {
             proxy_jump: self.proxy_jump,
             options: self.options,
             auth_method,
+            pq_kex_policy,
         }
     }
 }
@@ -178,6 +256,9 @@ pub(crate) struct ConnectionSettings {
     /// leave it out of their body, which keeps the default.
     #[serde(default = "default_accept_new_host_keys")]
     pub accept_new_host_keys: bool,
+    /// Post-quantum key exchange policy applied by default to every ssh run.
+    #[serde(default)]
+    pub pq_kex_policy: PqKexPolicy,
 }
 
 fn default_accept_new_host_keys() -> bool {
@@ -191,6 +272,7 @@ impl Default for ConnectionSettings {
             server_alive_interval: 15,
             server_alive_count_max: 3,
             accept_new_host_keys: default_accept_new_host_keys(),
+            pq_kex_policy: PqKexPolicy::default(),
         }
     }
 }
@@ -227,6 +309,7 @@ impl ConnectionSettings {
                 SERVER_ALIVE_COUNT_MAX_RANGE,
             ),
             accept_new_host_keys: self.accept_new_host_keys,
+            pq_kex_policy: self.pq_kex_policy,
         }
     }
 }
@@ -241,6 +324,7 @@ pub(crate) struct StoredConnection {
     server_alive_interval: u32,
     server_alive_count_max: u32,
     accept_new_host_keys: bool,
+    pq_kex_policy: Option<String>,
 }
 
 impl Default for StoredConnection {
@@ -251,17 +335,29 @@ impl Default for StoredConnection {
             server_alive_interval: defaults.server_alive_interval,
             server_alive_count_max: defaults.server_alive_count_max,
             accept_new_host_keys: defaults.accept_new_host_keys,
+            pq_kex_policy: None,
         }
     }
 }
 
 impl From<StoredConnection> for ConnectionSettings {
     fn from(stored: StoredConnection) -> Self {
+        let pq_kex_policy = match stored.pq_kex_policy.as_deref() {
+            Some(raw) => PqKexPolicy::from_stored(raw).unwrap_or_else(|| {
+                tracing::warn!(
+                    value = raw,
+                    "unknown ssh pqKexPolicy in store; using prefer"
+                );
+                PqKexPolicy::Prefer
+            }),
+            None => PqKexPolicy::default(),
+        };
         Self {
             server_alive_enabled: stored.server_alive_enabled,
             server_alive_interval: stored.server_alive_interval,
             server_alive_count_max: stored.server_alive_count_max,
             accept_new_host_keys: stored.accept_new_host_keys,
+            pq_kex_policy,
         }
         .clamped()
     }
@@ -649,7 +745,7 @@ impl ManagedHost {
         Ok(self)
     }
 
-    fn render(&self, out: &mut String) {
+    fn render(&self, out: &mut String, pq_kex_algorithms: &[String]) {
         out.push_str(&format!("Host {}\n", self.alias));
         out.push_str(&format!("  HostName {}\n", self.host_name));
         if let Some(user) = &self.user {
@@ -670,33 +766,67 @@ impl ManagedHost {
         if let Some(proxy_jump) = &self.proxy_jump {
             out.push_str(&format!("  ProxyJump {proxy_jump}\n"));
         }
+        if let Some(policy) = self.pq_kex_policy.explicit() {
+            if let Some(kex_line) = render_kex_algorithms_line(policy, pq_kex_algorithms) {
+                out.push_str(&format!("  {kex_line}\n"));
+            }
+        }
         for option in &self.options {
             out.push_str(&format!("  {} \"{}\"\n", option.key, option.value));
         }
     }
 }
 
-pub(crate) fn render_managed_hosts(hosts: &[ManagedHost]) -> String {
+/// Renders an OpenSSH `KexAlgorithms` directive for `policy` using only the
+/// host's probed `pq_algorithms`. Never emits algorithm names the host
+/// OpenSSH does not support; returns `None` when `pq_algorithms` is empty.
+pub(crate) fn render_kex_algorithms_line(
+    policy: PqKexPolicy,
+    pq_algorithms: &[String],
+) -> Option<String> {
+    if pq_algorithms.is_empty() {
+        return None;
+    }
+    let joined = pq_algorithms.join(",");
+    let spec = match policy {
+        PqKexPolicy::Prefer => format!("^{joined}"),
+        PqKexPolicy::Require => joined,
+        PqKexPolicy::Classic => format!("-{joined}"),
+    };
+    Some(format!("KexAlgorithms {spec}"))
+}
+
+pub(crate) fn render_managed_hosts(hosts: &[ManagedHost], pq_kex_algorithms: &[String]) -> String {
     let mut out = String::from(
         "# Generated by TodeX from its SSH host list. Manual edits are overwritten.\n",
     );
     for host in hosts {
         out.push('\n');
-        host.render(&mut out);
+        host.render(&mut out, pq_kex_algorithms);
     }
     out
 }
 
 /// TodeX's connection defaults as a `Host *` block; empty when none apply.
-pub(crate) fn render_connection_defaults(settings: &ConnectionSettings) -> String {
+pub(crate) fn render_connection_defaults(
+    settings: &ConnectionSettings,
+    pq_kex_algorithms: &[String],
+) -> String {
     let mut out = String::from(
         "# Generated by TodeX from its SSH connection settings. Manual edits are overwritten.\n",
     );
-    if settings.server_alive_enabled {
-        out.push_str(&format!(
-            "\nHost *\n  ServerAliveInterval {}\n  ServerAliveCountMax {}\n",
-            settings.server_alive_interval, settings.server_alive_count_max
-        ));
+    let kex_line = render_kex_algorithms_line(settings.pq_kex_policy, pq_kex_algorithms);
+    if settings.server_alive_enabled || kex_line.is_some() {
+        out.push_str("\nHost *\n");
+        if settings.server_alive_enabled {
+            out.push_str(&format!(
+                "  ServerAliveInterval {}\n  ServerAliveCountMax {}\n",
+                settings.server_alive_interval, settings.server_alive_count_max
+            ));
+        }
+        if let Some(line) = kex_line {
+            out.push_str(&format!("  {line}\n"));
+        }
     }
     out
 }
@@ -957,8 +1087,9 @@ mod tests {
                 value: "30".into(),
             }],
             auth_method: SshAuthMethod::Key,
+            pq_kex_policy: HostPqKexPolicy::Inherit,
         };
-        let rendered = render_managed_hosts(&[host]);
+        let rendered = render_managed_hosts(&[host], &[]);
         assert!(rendered.contains(
             "Host web\n  HostName 10.0.0.1\n  User ops\n  Port 2222\n  IdentityFile \"~/.ssh/id ed25519\"\n  ProxyJump bastion\n  ServerAliveInterval \"30\"\n"
         ));
@@ -983,7 +1114,7 @@ mod tests {
         let host = host.normalized().unwrap();
         assert_eq!(host.identity_file, None);
         assert_eq!(
-            render_managed_hosts(std::slice::from_ref(&host)),
+            render_managed_hosts(std::slice::from_ref(&host), &[]),
             "# Generated by TodeX from its SSH host list. Manual edits are overwritten.
 
 Host db
@@ -1011,9 +1142,9 @@ Host db
     #[test]
     fn renders_and_validates_connection_defaults() {
         let mut settings = ConnectionSettings::default();
-        assert!(!render_connection_defaults(&settings).contains("Host"));
+        assert!(!render_connection_defaults(&settings, &[]).contains("Host"));
         settings.server_alive_enabled = true;
-        assert!(render_connection_defaults(&settings)
+        assert!(render_connection_defaults(&settings, &[])
             .ends_with("\nHost *\n  ServerAliveInterval 15\n  ServerAliveCountMax 3\n"));
         assert!(settings.validate().is_ok());
         for (interval, count) in [(4, 3), (601, 3), (15, 0), (15, 11)] {
@@ -1037,6 +1168,86 @@ Host db
             assert!(boundary.validate().is_ok(), "{interval}/{count}");
             assert_eq!(boundary.clone().clamped(), boundary);
         }
+    }
+
+    #[test]
+    fn renders_pq_kex_policies_for_defaults_and_managed_hosts() {
+        let pq = vec![
+            "mlkem768x25519-sha256".to_owned(),
+            "sntrup761x25519-sha512@openssh.com".to_owned(),
+        ];
+
+        // Global defaults with PQ algorithms supported.
+        let prefer = ConnectionSettings {
+            pq_kex_policy: PqKexPolicy::Prefer,
+            ..ConnectionSettings::default()
+        };
+        assert!(render_connection_defaults(&prefer, &pq).ends_with(
+            "\nHost *\n  KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"
+        ));
+        let require = ConnectionSettings {
+            pq_kex_policy: PqKexPolicy::Require,
+            ..ConnectionSettings::default()
+        };
+        assert!(render_connection_defaults(&require, &pq).ends_with(
+            "\nHost *\n  KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"
+        ));
+        let classic = ConnectionSettings {
+            pq_kex_policy: PqKexPolicy::Classic,
+            ..ConnectionSettings::default()
+        };
+        assert!(render_connection_defaults(&classic, &pq).ends_with(
+            "\nHost *\n  KexAlgorithms -mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"
+        ));
+
+        // Without PQ algorithms, never emit unsupported algorithm names.
+        for policy in [PqKexPolicy::Prefer, PqKexPolicy::Require, PqKexPolicy::Classic] {
+            let settings = ConnectionSettings {
+                pq_kex_policy: policy,
+                ..ConnectionSettings::default()
+            };
+            assert!(!render_connection_defaults(&settings, &[]).contains("KexAlgorithms"));
+        }
+
+        // Per-host overrides.
+        let inherit_host = ManagedHost {
+            alias: "inherit".into(),
+            host_name: "10.0.0.1".into(),
+            pq_kex_policy: HostPqKexPolicy::Inherit,
+            ..ManagedHost::default()
+        };
+        let require_host = ManagedHost {
+            alias: "strict".into(),
+            host_name: "10.0.0.2".into(),
+            pq_kex_policy: HostPqKexPolicy::Require,
+            ..ManagedHost::default()
+        };
+        let classic_host = ManagedHost {
+            alias: "legacy".into(),
+            host_name: "10.0.0.3".into(),
+            pq_kex_policy: HostPqKexPolicy::Classic,
+            ..ManagedHost::default()
+        };
+        let rendered = render_managed_hosts(&[inherit_host, require_host, classic_host], &pq);
+        assert!(rendered.contains("Host inherit\n  HostName 10.0.0.1\n\n"));
+        assert!(rendered.contains(
+            "Host strict\n  HostName 10.0.0.2\n  KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"
+        ));
+        assert!(rendered.contains(
+            "Host legacy\n  HostName 10.0.0.3\n  KexAlgorithms -mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com\n"
+        ));
+
+        // Without PQ algorithms, host overrides never emit unsupported KexAlgorithms either.
+        let no_pq = render_managed_hosts(
+            &[ManagedHost {
+                alias: "strict".into(),
+                host_name: "10.0.0.2".into(),
+                pq_kex_policy: HostPqKexPolicy::Require,
+                ..ManagedHost::default()
+            }],
+            &[],
+        );
+        assert!(!no_pq.contains("KexAlgorithms"));
     }
 
     #[test]

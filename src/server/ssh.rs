@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::privacy_filter::{AgentOutputFilter, AgentOutputFilterUpdate};
+use crate::ssh::capabilities::SshCapabilities;
 use crate::ssh::deploy::KeyDeployRequest;
 use crate::ssh::forward::ForwardInput;
 use crate::ssh::ip_pool::{AssignmentInput, AssignmentUpdate, PoolConfigInput};
@@ -86,6 +87,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/v2/ssh/settings",
             get(get_connection_settings).put(set_connection_settings),
         )
+        .route("/v2/ssh/capabilities", get(get_capabilities))
         .route(
             "/v2/ssh/agent-output-filter",
             get(get_agent_output_filter).put(set_agent_output_filter),
@@ -503,6 +505,14 @@ async fn get_connection_settings(
 ) -> Result<Json<ConnectionSettings>, AppError> {
     require_auth(&state, &headers)?;
     Ok(Json(state.ssh.connection_settings().await))
+}
+
+async fn get_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SshCapabilities>, AppError> {
+    require_auth(&state, &headers)?;
+    Ok(Json(state.ssh.capabilities().await))
 }
 
 async fn set_connection_settings(
@@ -945,5 +955,76 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn capabilities_endpoint_requires_auth_and_reports_host_support() {
+        let fake = crate::ssh::tests::fixture("").await;
+        let root = fake.root.join("app");
+        let fake_pq = fake.root.join("fake-pq-ssh");
+        std::fs::write(
+            &fake_pq,
+            r#"#!/bin/sh
+case " $* " in
+  *" -V "*) echo "OpenSSH_10.6p1, LibreSSL 3.3.6" >&2; exit 0;;
+  *" -Q kex "*) printf 'curve25519-sha256\nsntrup761x25519-sha512@openssh.com\nmlkem768x25519-sha256\n'; exit 0;;
+  *" -Q key "*) printf 'ssh-ed25519\nssh-mldsa44-ed25519\n'; exit 0;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_pq, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config {
+            data_dir: root.join("data"),
+            workspace_roots: vec![root.join("workspaces")],
+            ..Config::default()
+        };
+        config.agent.ssh_bin = fake_pq.display().to_string();
+        let state = AppState::new_for_tests(config).await.unwrap();
+        let app = crate::server::loopback_test_router(state);
+        let device = TestDevice::new(39);
+        device.enroll(&root.join("data"));
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/ssh/capabilities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let mut builder = Request::builder().method("GET").uri("/v2/ssh/capabilities");
+        for (name, value) in device.sign("GET", "/v2/ssh/capabilities", b"") {
+            builder = builder.header(name, value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "openSshVersion": "OpenSSH_10.6p1, LibreSSL 3.3.6",
+                "postQuantumKexAlgorithms": [
+                    "mlkem768x25519-sha256",
+                    "sntrup761x25519-sha512@openssh.com",
+                ],
+                "postQuantumKexSupported": true,
+                "supportedKeyAlgorithms": ["ed25519", "rsa", "ecdsa", "mldsa44-ed25519"],
+                "postQuantumKeySupported": true,
+            })
+        );
     }
 }
