@@ -415,11 +415,17 @@ impl<'a> EncodedFrames<'a> {
         } else {
             let mut raw = String::with_capacity(prepared.frame_bytes);
             raw.push('{');
-            for index in 0..prepared.count {
+            for (index, id) in prepared
+                .ids
+                .iter()
+                .copied()
+                .enumerate()
+                .take(prepared.count)
+            {
                 if index > 0 {
                     raw.push(',');
                 }
-                let id = prepared.ids[index].expect("prepared frame id");
+                let id = id.expect("prepared frame id");
                 raw.push_str(&self.encoded[id].0);
             }
             raw.push('}');
