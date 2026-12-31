@@ -6049,20 +6049,14 @@ async fn opening_batch_manifest_failure_still_executes_committed_turn_and_announ
     // - Ok(true) when recorded
     // - Ok(false) when absent
     // - Err(_) when digest/read fails (never collapsed into false)
-    assert_eq!(
-        supervisor
-            .journal_has_turn_event(&manifest.id, &turn_id, "turn.completed")
-            .await
-            .unwrap(),
-        true
-    );
-    assert_eq!(
-        supervisor
-            .journal_has_turn_event(&manifest.id, "nonexistent-turn", "turn.completed")
-            .await
-            .unwrap(),
-        false
-    );
+    assert!(supervisor
+        .journal_has_turn_event(&manifest.id, &turn_id, "turn.completed")
+        .await
+        .unwrap());
+    assert!(!supervisor
+        .journal_has_turn_event(&manifest.id, "nonexistent-turn", "turn.completed")
+        .await
+        .unwrap());
     assert!(supervisor
         .journal_has_turn_event(&manifest.id, &turn_id, "not.a.terminal.event")
         .await
@@ -6071,6 +6065,262 @@ async fn opening_batch_manifest_failure_still_executes_committed_turn_and_announ
         .journal_has_turn_event("nonexistent-conversation-id", &turn_id, "turn.completed")
         .await
         .is_err());
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The held guard is the point: it parks the opening journal write.
+#[allow(clippy::await_holding_lock)]
+async fn dropped_prompt_future_during_opening_journal_write_completes_turn_and_releases_active() {
+    let (root, store, _, workspace) = control_fixture("todex-store04-drop-prompt-future").await;
+    let executable = write_provider_fixture(&root).to_string_lossy().to_string();
+    let workspace_root = workspace.parent().unwrap().to_path_buf();
+    let config = Arc::new(Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        network_enabled: true,
+        pairing_encryption: PairingEncryption::None,
+        data_dir: root.join("data"),
+        workspace_roots: vec![workspace_root],
+        history_retention_days: None,
+        history_seal_min_bytes: crate::config::DEFAULT_HISTORY_SEAL_MIN_BYTES,
+        keep_awake: false,
+        agent: AgentConfig {
+            default_agent: "codex".to_owned(),
+            codex_bin: executable.clone(),
+            claude_bin: executable.clone(),
+            pi_bin: executable.clone(),
+            grok_bin: executable,
+            grok_auth_method: None,
+            grok_env_allowlist: Vec::new(),
+            devin_bin: "devin".to_owned(),
+            devin_auth_method: None,
+            devin_api_key_env: None,
+            devin_env_allowlist: Vec::new(),
+            opencode_bin: "opencode".to_owned(),
+            opencode_env_allowlist: Vec::new(),
+            dsh_bin: "dsh".to_owned(),
+            dsh_env_allowlist: Vec::new(),
+            omp_bin: "omp".to_owned(),
+            omp_env_allowlist: Vec::new(),
+            antigravity_bin: "agy".to_owned(),
+            antigravity_env_allowlist: Vec::new(),
+            acp_profiles: BTreeMap::new(),
+            ssh_bin: "ssh".to_owned(),
+            provider_idle_timeout_minutes: 0,
+            provider_keepalive_seconds: 300,
+            provider_prewarm: false,
+            legacy_codex_gateway: false,
+        },
+        security: SecurityConfig {
+            enable_auth: true,
+            enable_tls: false,
+            ..Default::default()
+        },
+        api: Default::default(),
+        deployment: Default::default(),
+        ipc: Default::default(),
+        update: Default::default(),
+        checkpoints: Default::default(),
+    });
+    let supervisor =
+        ConversationSupervisor::new(config, store.clone(), ConversationEventHub::default());
+    let manifest = supervisor
+        .create_owned("owner-a", ProviderKind::Codex, workspace, None, None)
+        .await
+        .unwrap();
+    let _ = store.ensure_read_initialized(&manifest.id).await;
+
+    let started_before = store.journal_writes_started();
+    let hold = store.hold_journal_writes();
+
+    let prompt_supervisor = supervisor.clone();
+    let conv_id = manifest.id.clone();
+    let prompt_task = tokio::spawn(async move {
+        prompt_supervisor
+            .prompt_owned(
+                "owner-a",
+                &conv_id,
+                ConversationPrompt {
+                    client_request_id: Some("req-drop-mid-write".to_owned()),
+                    text: "complete even if http prompt request drops".to_owned(),
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    work_mode: None,
+                    permission_profile: None,
+                    sandbox_mode: None,
+                    approval_policy: None,
+                    skills: Vec::new(),
+                    content: Vec::new(),
+                    after_plan: None,
+                    replan: None,
+                },
+            )
+            .await
+    });
+
+    // Wait until the opening batch write has started and paused on `hold`,
+    // which happens AFTER `begin_turn` registered `active`.
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.journal_writes_started() <= started_before {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "prompt never reached the held opening journal write"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        supervisor.active.contains_key(&manifest.id),
+        "turn should be registered in active while opening journal write is held"
+    );
+
+    // Drop/cancel the outer HTTP prompt request future while paused in the
+    // journal write.
+    prompt_task.abort();
+    let _ = prompt_task.await;
+
+    // Release the held journal write and verify the detached startup spawns
+    // the driver, drives the turn to a terminal event, and releases `active`.
+    drop(hold);
+
+    let finish_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut completed_turn_id = None;
+    while tokio::time::Instant::now() < finish_deadline {
+        if !supervisor.active.contains_key(&manifest.id) {
+            let history = store.complete_history(&manifest.id).await.unwrap();
+            if let Some(terminal) = history.iter().find(|ev| ev.event_type == "turn.completed") {
+                completed_turn_id = terminal
+                    .payload
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let turn_id = completed_turn_id
+        .expect("detached turn must execute to turn.completed after outer prompt future dropped");
+    assert!(
+        !supervisor.active.contains_key(&manifest.id),
+        "active entry must be released once detached turn finishes"
+    );
+    let history = store.complete_history(&manifest.id).await.unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|ev| ev.event_type == "turn.started" && ev.payload["turnId"] == turn_id),
+        "expected matching turn.started for completed turn"
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|ev| ev.event_type == "turn.completed" && ev.payload["turnId"] == turn_id)
+            .count(),
+        1,
+        "expected exactly one turn.completed terminal event"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn emit_terminal_with_manifest_failure_commits_once_without_duplicating() {
+    let (root, store, _, workspace) = control_fixture("todex-store04-terminal-manifest").await;
+    let executable = write_provider_fixture(&root).to_string_lossy().to_string();
+    let workspace_root = workspace.parent().unwrap().to_path_buf();
+    let config = Arc::new(Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        network_enabled: true,
+        pairing_encryption: PairingEncryption::None,
+        data_dir: root.join("data"),
+        workspace_roots: vec![workspace_root],
+        history_retention_days: None,
+        history_seal_min_bytes: crate::config::DEFAULT_HISTORY_SEAL_MIN_BYTES,
+        keep_awake: false,
+        agent: AgentConfig {
+            default_agent: "codex".to_owned(),
+            codex_bin: executable.clone(),
+            claude_bin: executable.clone(),
+            pi_bin: executable.clone(),
+            grok_bin: executable,
+            grok_auth_method: None,
+            grok_env_allowlist: Vec::new(),
+            devin_bin: "devin".to_owned(),
+            devin_auth_method: None,
+            devin_api_key_env: None,
+            devin_env_allowlist: Vec::new(),
+            opencode_bin: "opencode".to_owned(),
+            opencode_env_allowlist: Vec::new(),
+            dsh_bin: "dsh".to_owned(),
+            dsh_env_allowlist: Vec::new(),
+            omp_bin: "omp".to_owned(),
+            omp_env_allowlist: Vec::new(),
+            antigravity_bin: "agy".to_owned(),
+            antigravity_env_allowlist: Vec::new(),
+            acp_profiles: BTreeMap::new(),
+            ssh_bin: "ssh".to_owned(),
+            provider_idle_timeout_minutes: 0,
+            provider_keepalive_seconds: 300,
+            provider_prewarm: false,
+            legacy_codex_gateway: false,
+        },
+        security: SecurityConfig {
+            enable_auth: true,
+            enable_tls: false,
+            ..Default::default()
+        },
+        api: Default::default(),
+        deployment: Default::default(),
+        ipc: Default::default(),
+        update: Default::default(),
+        checkpoints: Default::default(),
+    });
+    let supervisor =
+        ConversationSupervisor::new(config, store.clone(), ConversationEventHub::default());
+    let manifest = supervisor
+        .create_owned("owner-a", ProviderKind::Codex, workspace, None, None)
+        .await
+        .unwrap();
+    store
+        .append(
+            &manifest.id,
+            "turn.started",
+            json!({ "turnId": "turn-term-1", "provider": "codex" }),
+        )
+        .await
+        .unwrap();
+
+    // Fail the manifest write during terminal emission; journal commit still
+    // succeeds, so `emit_terminal` must NOT retry/duplicate or force `Failed`.
+    store.fail_next_manifest_write();
+    supervisor
+        .emit_terminal(
+            &manifest.id,
+            "turn-term-1",
+            "turn.completed",
+            json!({ "turnId": "turn-term-1" }),
+        )
+        .await;
+
+    let history = store.complete_history(&manifest.id).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|ev| ev.event_type == "turn.completed" && ev.payload["turnId"] == "turn-term-1")
+            .count(),
+        1,
+        "terminal event must be written exactly once when manifest mirror write fails"
+    );
+    assert_ne!(
+        store.get(&manifest.id).await.unwrap().status,
+        ConversationStatus::Failed,
+        "committed terminal event must not force status to Failed"
+    );
 
     let _ = fs::remove_dir_all(root);
 }

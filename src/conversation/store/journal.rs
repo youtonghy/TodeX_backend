@@ -1680,6 +1680,17 @@ impl ConversationStore {
             );
             return Ok(false);
         }
+        // Under the conversation lock, refuse to overwrite an already-existing
+        // target `.seg` or `.idx` on normal sealing (`commit_prepared` also
+        // enforces this invariant at the filesystem level).
+        if tokio::fs::try_exists(directory.join(segment::segment_name(prepared.number))).await?
+            || tokio::fs::try_exists(directory.join(segment::index_name(prepared.number))).await?
+        {
+            return Err(AppError::Conflict(format!(
+                "conversation {conversation_id} refusing to overwrite existing segment {:06}",
+                prepared.number
+            )));
+        }
         let stop = self.commit_stop();
         let path = directory.to_owned();
         let body_sources = prepared.body.sources.clone();
@@ -1875,14 +1886,14 @@ impl ConversationStore {
     /// until the guard drops; [`Self::journal_writes_started`] counts the
     /// writes that reached the hold.
     #[cfg(test)]
-    pub(super) fn hold_journal_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn hold_journal_writes(&self) -> std::sync::MutexGuard<'_, ()> {
         self.journal_write_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[cfg(test)]
-    pub(super) fn journal_writes_started(&self) -> usize {
+    pub(crate) fn journal_writes_started(&self) -> usize {
         self.journal_writes_started.load(Ordering::SeqCst)
     }
 

@@ -557,10 +557,17 @@ impl ConversationSupervisor {
         prompt: ConversationPrompt,
     ) -> Result<String, AppError> {
         self.writable_owned(owner_id, conversation_id).await?;
-        let _request_guard = self.request_gate(conversation_id).lock_owned().await;
+        let request_guard = self.request_gate(conversation_id).lock_owned().await;
         // Queue delivery goes through `prompt_inner` and is not refused.
         self.ensure_not_scheduled(conversation_id).await?;
-        self.prompt_inner(owner_id, conversation_id, prompt).await
+        self.prompt_with_queue_item_guarded(
+            owner_id,
+            conversation_id,
+            prompt,
+            None,
+            Some(request_guard),
+        )
+        .await
     }
 
     pub(super) fn request_gate(&self, conversation_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -586,6 +593,18 @@ impl ConversationSupervisor {
         conversation_id: &str,
         prompt: ConversationPrompt,
         queued: Option<follow_ups::FollowUpItem>,
+    ) -> Result<String, AppError> {
+        self.prompt_with_queue_item_guarded(owner_id, conversation_id, prompt, queued, None)
+            .await
+    }
+
+    async fn prompt_with_queue_item_guarded(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+        prompt: ConversationPrompt,
+        queued: Option<follow_ups::FollowUpItem>,
+        request_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<String, AppError> {
         // Every prompt path (direct, retry, queue delivery) passes here;
         // `save_request` checks again under the conversation lock.
@@ -797,176 +816,194 @@ impl ConversationSupervisor {
                 sha256: sha256_hex(skill.content.as_bytes()),
             });
         }
-        let (turn_id, cancel_rx) = self.begin_turn(conversation_id, &manifest).await?;
-        if restore_note {
-            self.restore_notes.remove(conversation_id);
-        }
-        self.checkpoint_baseline(&manifest).await;
-
-        let sealed_key = fingerprint_key
-            .as_deref()
-            .filter(|_| self.store.history_encrypted());
-        let saved_request =
-            saved_request(&request_snapshot, sealed_key).map(|saved| (saved, sealed_key.is_some()));
-        let (saved_request, request_sealed) = match saved_request {
-            Ok(saved) => saved,
-            Err(error) => {
-                self.active.remove(conversation_id);
-                return Err(error);
+        // Detach the critical section (register `active` -> commit opening
+        // batch -> spawn driver, or clean up `active` on uncommitted failure)
+        // from the caller's request future so cancelling/dropping the HTTP
+        // prompt request can never abort mid-startup between committing
+        // `turn.started` and spawning the driver (or releasing `active`).
+        let supervisor = self.clone();
+        let owner_id = owner_id.to_owned();
+        let conversation_id = conversation_id.to_owned();
+        tokio::spawn(async move {
+            let _request_guard = request_guard;
+            let (turn_id, cancel_rx) = supervisor.begin_turn(&conversation_id, &manifest).await?;
+            let mut active_guard = StartupActiveGuard::new(&supervisor.active, &conversation_id);
+            if restore_note {
+                supervisor.restore_notes.remove(&conversation_id);
             }
-        };
-        if let Err(error) = self.store.save_request(conversation_id, &json!({
-            "schemaVersion": 1, "turnId": turn_id, "request": saved_request, "files": snapshot_files,
-        })).await {
-            self.active.remove(conversation_id);
-            return Err(error);
-        }
-        // The user message, the injected skills and the turn start are
-        // journalled with one write and one sync.
-        let mut opening = vec![(
-            "message.created".to_owned(),
-            user_message_payload(
-                &turn_id,
-                client_request_id.as_deref(),
-                &request_fingerprint,
-                &user_text,
-                request_sealed.then_some(&request_snapshot),
-            ),
-        )];
-        if !injected.is_empty() {
+            supervisor.checkpoint_baseline(&manifest).await;
+
+            let sealed_key = fingerprint_key
+                .as_deref()
+                .filter(|_| supervisor.store.history_encrypted());
+            let (saved_request, request_sealed) =
+                saved_request(&request_snapshot, sealed_key)
+                    .map(|saved| (saved, sealed_key.is_some()))?;
+            supervisor
+                .store
+                .save_request(
+                    &conversation_id,
+                    &json!({
+                        "schemaVersion": 1,
+                        "turnId": turn_id,
+                        "request": saved_request,
+                        "files": snapshot_files,
+                    }),
+                )
+                .await?;
+            // The user message, the injected skills and the turn start are
+            // journalled with one write and one sync.
+            let mut opening = vec![(
+                "message.created".to_owned(),
+                user_message_payload(
+                    &turn_id,
+                    client_request_id.as_deref(),
+                    &request_fingerprint,
+                    &user_text,
+                    request_sealed.then_some(&request_snapshot),
+                ),
+            )];
+            if !injected.is_empty() {
+                opening.push((
+                    "skill.injected".to_owned(),
+                    json!({
+                        "turnId": turn_id,
+                        "skills": injected.iter().map(|(name, content)| json!({
+                            "name": name,
+                            "bytes": content.len(),
+                        })).collect::<Vec<_>>(),
+                    }),
+                ));
+            }
             opening.push((
-                "skill.injected".to_owned(),
+                "turn.started".to_owned(),
                 json!({
                     "turnId": turn_id,
-                    "skills": injected.iter().map(|(name, content)| json!({
-                        "name": name,
-                        "bytes": content.len(),
-                    })).collect::<Vec<_>>(),
+                    "clientRequestId": client_request_id,
+                    "provider": manifest.provider,
+                    "requestedPermissions": {
+                        "permissionMode": permission_mode,
+                        "workMode": work_mode,
+                        "profile": permission_profile,
+                        "sandboxMode": sandbox_mode,
+                        "approvalPolicy": approval_policy
+                    },
+                    "effectivePermissions": effective_permissions,
+                    "configurationStatus": "validated"
                 }),
             ));
-        }
-        opening.push((
-            "turn.started".to_owned(),
-            json!({ "turnId": turn_id, "clientRequestId": client_request_id, "provider": manifest.provider,
-                "requestedPermissions": { "permissionMode": permission_mode, "workMode": work_mode, "profile": permission_profile, "sandboxMode": sandbox_mode, "approvalPolicy": approval_policy },
-                "effectivePermissions": effective_permissions, "configurationStatus": "validated" }),
-        ));
-        if let Err(error) = self.store.ensure_read_initialized(conversation_id).await {
-            tracing::warn!(
-                conversation_id,
-                error = %error,
-                "read position before turn start was not initialized"
+            if let Err(error) = supervisor.store.ensure_read_initialized(&conversation_id).await {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    error = %error,
+                    "read position before turn start was not initialized"
+                );
+            }
+            let committed = supervisor
+                .store
+                .append_many_and_publish_outcome(&conversation_id, opening, &supervisor.hub)
+                .await?;
+            if let Some(error) = committed.manifest_error {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    turn_id,
+                    error = %error,
+                    "turn opening events committed to journal, but manifest write failed; continuing turn execution with dirty manifest healing"
+                );
+            }
+
+            tracing::info!(
+                conversation_id = %conversation_id,
+                skill_count = injected.len(),
+                prompt_bytes = provider_text.len(),
+                "provider prompt includes injected skill context"
             );
-        }
-        match self
-            .store
-            .append_many_and_publish_outcome(conversation_id, opening, &self.hub)
-            .await
-        {
-            Ok(committed) => {
-                if let Some(error) = committed.manifest_error {
-                    tracing::warn!(
-                        conversation_id,
-                        turn_id,
-                        error = %error,
-                        "turn opening events committed to journal, but manifest write failed; continuing turn execution with dirty manifest healing"
-                    );
-                }
-            }
-            Err(error) => {
-                self.active.remove(conversation_id);
-                return Err(error);
-            }
-        }
 
-        tracing::info!(
-            conversation_id,
-            skill_count = injected.len(),
-            prompt_bytes = provider_text.len(),
-            "provider prompt includes injected skill context"
-        );
-
-        if manifest.title_auto && !manifest.ephemeral {
-            let prompt_for_title = if !raw_prompt_text.trim().is_empty() {
-                raw_prompt_text
-            } else {
-                user_text.clone()
-            };
-            if !prompt_for_title.trim().is_empty() {
-                let data_dir = self.config.data_dir.clone();
-                let store = self.store.clone();
-                let conv_id = manifest.id.clone();
-                tokio::spawn(async move {
-                    let settings = match tokio::task::spawn_blocking(move || {
-                        crate::auto_title::load(&data_dir)
-                    })
-                    .await
-                    {
-                        Ok(Ok(settings)) => settings,
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                conversation_id = %conv_id,
-                                error = %error,
-                                "failed to load auto-title settings"
-                            );
-                            return;
-                        }
-                        Err(_) => return,
-                    };
-                    if !settings.should_auto_generate() {
-                        return;
-                    }
-                    match crate::auto_title::generate(&settings, &prompt_for_title, None).await {
-                        Ok(title) => {
-                            if let Err(error) = store.update_auto_title(&conv_id, &title).await {
+            if manifest.title_auto && !manifest.ephemeral {
+                let prompt_for_title = if !raw_prompt_text.trim().is_empty() {
+                    raw_prompt_text
+                } else {
+                    user_text.clone()
+                };
+                if !prompt_for_title.trim().is_empty() {
+                    let data_dir = supervisor.config.data_dir.clone();
+                    let store = supervisor.store.clone();
+                    let conv_id = manifest.id.clone();
+                    tokio::spawn(async move {
+                        let settings = match tokio::task::spawn_blocking(move || {
+                            crate::auto_title::load(&data_dir)
+                        })
+                        .await
+                        {
+                            Ok(Ok(settings)) => settings,
+                            Ok(Err(error)) => {
                                 tracing::warn!(
                                     conversation_id = %conv_id,
                                     error = %error,
-                                    "failed to save generated conversation title"
+                                    "failed to load auto-title settings"
+                                );
+                                return;
+                            }
+                            Err(_) => return,
+                        };
+                        if !settings.should_auto_generate() {
+                            return;
+                        }
+                        match crate::auto_title::generate(&settings, &prompt_for_title, None).await {
+                            Ok(title) => {
+                                if let Err(error) = store.update_auto_title(&conv_id, &title).await {
+                                    tracing::warn!(
+                                        conversation_id = %conv_id,
+                                        error = %error,
+                                        "failed to save generated conversation title"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    conversation_id = %conv_id,
+                                    error = %error,
+                                    "auto-title generation skipped or failed"
                                 );
                             }
                         }
-                        Err(error) => {
-                            tracing::debug!(
-                                conversation_id = %conv_id,
-                                error = %error,
-                                "auto-title generation skipped or failed"
-                            );
-                        }
-                    }
-                });
+                    });
+                }
             }
-        }
 
-        self.spawn_turn(SpawnTurn {
-            owner_id: owner_id.to_owned(),
-            turn_id: turn_id.clone(),
-            client_request_id,
-            manifest,
-            provider_state,
-            agent_mcp,
-            effective_permissions,
-            driver,
-            prompt: DriverPrompt {
+            active_guard.disarm();
+            supervisor.spawn_turn(SpawnTurn {
+                owner_id,
                 turn_id: turn_id.clone(),
-                text: provider_text,
-                content: driver_content,
-                skills: loaded_skills,
-                model,
-                reasoning_effort,
-                permission_mode,
-                work_mode,
-                permission_profile,
-                sandbox_mode,
-                approval_policy,
-                after_plan,
-                replan,
-            },
-            cancel: cancel_rx,
-            adopt: None,
-            queued,
-        });
-        Ok(turn_id)
+                client_request_id,
+                manifest,
+                provider_state,
+                agent_mcp,
+                effective_permissions,
+                driver,
+                prompt: DriverPrompt {
+                    turn_id: turn_id.clone(),
+                    text: provider_text,
+                    content: driver_content,
+                    skills: loaded_skills,
+                    model,
+                    reasoning_effort,
+                    permission_mode,
+                    work_mode,
+                    permission_profile,
+                    sandbox_mode,
+                    approval_policy,
+                    after_plan,
+                    replan,
+                },
+                cancel: cancel_rx,
+                adopt: None,
+                queued,
+            });
+            Ok::<_, AppError>(turn_id)
+        })
+        .await
+        .map_err(|error| AppError::Anyhow(anyhow::anyhow!("turn startup task failed: {error}")))?
     }
 
     /// Registers `conversation_id`'s new turn as running once its workspace
@@ -1173,7 +1210,7 @@ impl ConversationSupervisor {
         work: ProviderWork,
     ) -> Result<(), AppError> {
         self.writable_owned(owner_id, conversation_id).await?;
-        let _request_guard = self.request_gate(conversation_id).lock_owned().await;
+        let request_guard = self.request_gate(conversation_id).lock_owned().await;
         self.store.ensure_not_legacy(conversation_id).await?;
         let manifest = self.store.get(conversation_id).await?;
         ensure_owner(&manifest, owner_id)?;
@@ -1194,69 +1231,71 @@ impl ConversationSupervisor {
         let driver = self.registry.driver(manifest.provider)?;
         let provider_state = self.store.provider_state(conversation_id).await?;
         let agent_mcp = self.turn_agent_mcp(&manifest).await;
-        let (turn_id, cancel_rx) = self.begin_turn(conversation_id, &manifest).await?;
-        let started = json!({
-            "turnId": turn_id, "clientRequestId": null, "provider": manifest.provider,
-            "requestedPermissions": { "permissionMode": settings.permission_mode, "workMode": settings.work_mode, "profile": settings.permission_profile, "sandboxMode": settings.sandbox_mode, "approvalPolicy": settings.approval_policy },
-            "effectivePermissions": effective_permissions, "configurationStatus": "validated",
-            "trigger": "provider", "triggerDetail": trigger,
-        });
-        if let Err(error) = self.store.ensure_read_initialized(conversation_id).await {
-            tracing::warn!(
-                conversation_id,
-                error = %error,
-                "read position before provider turn start was not initialized"
+        let supervisor = self.clone();
+        let owner_id = owner_id.to_owned();
+        let conversation_id = conversation_id.to_owned();
+        tokio::spawn(async move {
+            let _request_guard = request_guard;
+            let (turn_id, cancel_rx) = supervisor.begin_turn(&conversation_id, &manifest).await?;
+            let mut active_guard = StartupActiveGuard::new(&supervisor.active, &conversation_id);
+            let started = json!({
+                "turnId": turn_id, "clientRequestId": null, "provider": manifest.provider,
+                "requestedPermissions": { "permissionMode": settings.permission_mode, "workMode": settings.work_mode, "profile": settings.permission_profile, "sandboxMode": settings.sandbox_mode, "approvalPolicy": settings.approval_policy },
+                "effectivePermissions": effective_permissions, "configurationStatus": "validated",
+                "trigger": "provider", "triggerDetail": trigger,
+            });
+            if let Err(error) = supervisor.store.ensure_read_initialized(&conversation_id).await {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    error = %error,
+                    "read position before provider turn start was not initialized"
+                );
+            }
+            let committed = supervisor
+                .store
+                .append_many_and_publish_outcome(
+                    &conversation_id,
+                    vec![("turn.started".to_owned(), started)],
+                    &supervisor.hub,
+                )
+                .await?;
+            if let Some(error) = committed.manifest_error {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    turn_id,
+                    error = %error,
+                    "provider-initiated turn.started committed to journal, but manifest write failed; continuing turn execution with dirty manifest healing"
+                );
+            }
+            tracing::info!(
+                conversation_id = %conversation_id,
+                "provider started work on its own; opened a turn for it"
             );
-        }
-        match self
-            .store
-            .append_many_and_publish_outcome(
-                conversation_id,
-                vec![("turn.started".to_owned(), started)],
-                &self.hub,
-            )
-            .await
-        {
-            Ok(committed) => {
-                if let Some(error) = committed.manifest_error {
-                    tracing::warn!(
-                        conversation_id,
-                        turn_id,
-                        error = %error,
-                        "provider-initiated turn.started committed to journal, but manifest write failed; continuing turn execution with dirty manifest healing"
-                    );
-                }
-            }
-            Err(error) => {
-                self.active.remove(conversation_id);
-                return Err(error);
-            }
-        }
-        tracing::info!(
-            conversation_id,
-            "provider started work on its own; opened a turn for it"
-        );
-        self.spawn_turn(SpawnTurn {
-            owner_id: owner_id.to_owned(),
-            turn_id: turn_id.clone(),
-            client_request_id: None,
-            manifest,
-            provider_state,
-            agent_mcp,
-            effective_permissions,
-            driver,
-            prompt: DriverPrompt {
-                turn_id,
-                text: String::new(),
-                content: Vec::new(),
-                skills: Vec::new(),
-                ..settings
-            },
-            cancel: cancel_rx,
-            adopt: Some(adoption),
-            queued: None,
-        });
-        Ok(())
+            active_guard.disarm();
+            supervisor.spawn_turn(SpawnTurn {
+                owner_id,
+                turn_id: turn_id.clone(),
+                client_request_id: None,
+                manifest,
+                provider_state,
+                agent_mcp,
+                effective_permissions,
+                driver,
+                prompt: DriverPrompt {
+                    turn_id,
+                    text: String::new(),
+                    content: Vec::new(),
+                    skills: Vec::new(),
+                    ..settings
+                },
+                cancel: cancel_rx,
+                adopt: Some(adoption),
+                queued: None,
+            });
+            Ok::<_, AppError>(())
+        })
+        .await
+        .map_err(|error| AppError::Anyhow(anyhow::anyhow!("provider turn startup task failed: {error}")))?
     }
 
     /// Journals exactly one terminal event for a turn whose driver task ended,
@@ -1461,24 +1500,87 @@ impl ConversationSupervisor {
         event_type: &str,
         payload: Value,
     ) {
+        let journal_state_uncertain = std::sync::atomic::AtomicBool::new(false);
         let result = retry_with_backoff(&TERMINAL_EVENT_RETRY_DELAYS, |attempt| {
             let payload = payload.clone();
+            let journal_state_uncertain = &journal_state_uncertain;
             async move {
                 if attempt > 0 {
                     match self
                         .journal_has_turn_event(conversation_id, turn_id, event_type)
                         .await
                     {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        Err(error) => return Err(error),
+                        Ok(true) => {
+                            journal_state_uncertain
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            journal_state_uncertain
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Err(error) => {
+                            journal_state_uncertain
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            return Err(error);
+                        }
                     }
                 }
-                self.emit(conversation_id, event_type, payload).await
+                match self
+                    .store
+                    .append_many_and_publish_outcome(
+                        conversation_id,
+                        vec![(event_type.to_owned(), payload)],
+                        &self.hub,
+                    )
+                    .await
+                {
+                    Ok(committed) => {
+                        if let Some(error) = committed.manifest_error {
+                            tracing::warn!(
+                                conversation_id,
+                                turn_id,
+                                event_type,
+                                error = %error,
+                                "terminal turn event committed to journal, but manifest write failed; relying on dirty manifest healing"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
             }
         })
         .await;
         if let Err(error) = result {
+            if journal_state_uncertain.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::error!(
+                    conversation_id,
+                    turn_id,
+                    event_type,
+                    error = %error,
+                    "unable to confirm whether terminal turn event reached the journal; skipping forced Failed status so recovery reconciles from the journal"
+                );
+                return;
+            }
+            match self
+                .journal_has_turn_event(conversation_id, turn_id, event_type)
+                .await
+            {
+                Ok(true) => return,
+                Err(check_error) => {
+                    tracing::error!(
+                        conversation_id,
+                        turn_id,
+                        event_type,
+                        error = %error,
+                        check_error = %check_error,
+                        "failed to persist terminal turn event and could not confirm journal state; skipping forced Failed status so recovery reconciles from the journal"
+                    );
+                    return;
+                }
+                Ok(false) => {}
+            }
             tracing::error!(
                 conversation_id,
                 turn_id,
@@ -1669,6 +1771,34 @@ impl ConversationSupervisor {
                     "conversation {conversation_id} no longer holds journal event {sequence}"
                 ))
             })
+    }
+}
+
+/// Removes the `active` entry registered by `begin_turn` if startup fails or
+/// panics before handing ownership to `spawn_turn`.
+struct StartupActiveGuard {
+    active: Arc<DashMap<String, ActiveTurn>>,
+    conversation_id: Option<String>,
+}
+
+impl StartupActiveGuard {
+    fn new(active: &Arc<DashMap<String, ActiveTurn>>, conversation_id: &str) -> Self {
+        Self {
+            active: Arc::clone(active),
+            conversation_id: Some(conversation_id.to_owned()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.conversation_id = None;
+    }
+}
+
+impl Drop for StartupActiveGuard {
+    fn drop(&mut self) {
+        if let Some(conversation_id) = self.conversation_id.take() {
+            self.active.remove(&conversation_id);
+        }
     }
 }
 
