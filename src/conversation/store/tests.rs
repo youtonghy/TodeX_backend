@@ -4101,6 +4101,154 @@ async fn same_number_seg_and_newer_plain_seal_without_overwriting_existing_segme
 }
 
 #[tokio::test]
+async fn colliding_plain_before_later_unsealed_plain_allocates_in_order_and_refuses_when_no_gap() {
+    let root = temp_dir("todex-store03-order-preserving-seal");
+    let store = ConversationStore::new(root.clone()).await.unwrap();
+    let id = store
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let dir = root.join("conversations").join(&id);
+
+    // 1) Create `events.000001.seg` holding sequences `1..=40` (merged from shards 1 & 2).
+    for seq in 1..=20u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    for seq in 21..=40u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    assert_eq!(store.seal_all_for_tests(&id).await.unwrap(), 1);
+    assert!(dir.join("events.000001.seg").exists());
+
+    // 2) Create two ~80 KiB plaintext shards (`41..=50` and `51..=60`) so each
+    // stays below the 128 KiB test segment limit, but together they exceed it
+    // and `seal_next` seals `41..=50` in its own group before `51..=60`.
+    let pad = "p".repeat(8 * 1024);
+    for seq in 41..=50u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq, "pad": pad }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    for seq in 51..=60u64 {
+        store
+            .append(&id, "provider.event", json!({ "n": seq, "pad": pad }))
+            .await
+            .unwrap();
+    }
+    store.seal_active_for_tests(&id).await.unwrap();
+    // Rename `events.000003.jsonl` (`41..=50`) -> `events.000001.jsonl` and
+    // `events.000004.jsonl` (`51..=60`) -> `events.000003.jsonl`, giving:
+    // `events.000001.seg (1..=40)`, `events.000001.jsonl (41..=50)`, `events.000003.jsonl (51..=60)`.
+    fs::rename(
+        dir.join("events.000003.jsonl"),
+        dir.join("events.000001.jsonl"),
+    )
+    .unwrap();
+    fs::rename(
+        dir.join("events.000004.jsonl"),
+        dir.join("events.000003.jsonl"),
+    )
+    .unwrap();
+
+    // Sealing `41..=50` must pick `000002.seg` (strictly between `000001.seg`
+    // and `000003.jsonl`), NOT `000004.seg`!
+    let sealer = ConversationStore::new(root.clone()).await.unwrap();
+    assert!(sealer.seal_next(&id).await.unwrap());
+    assert!(dir.join("events.000002.seg").exists());
+    assert!(!dir.join("events.000004.seg").exists());
+    assert!(dir.join("events.000003.jsonl").exists());
+
+    // Seal the remaining `000003.jsonl`, reopen from disk, and verify `1..=60`.
+    assert!(sealer.seal_next(&id).await.unwrap());
+    let reopened = ConversationStore::new(root.clone()).await.unwrap();
+    let history = reopened.complete_history(&id).await.unwrap();
+    assert_eq!(history.len(), 60);
+    for (idx, event) in history.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+        assert_eq!(event.event_type, "provider.event");
+        assert_eq!(event.payload["n"], (idx + 1) as u64);
+    }
+
+    // 3) Also verify that when NO unused number exists before the next numbered
+    // `.jsonl` (e.g. `000001.seg`, `000001.jsonl`, `000002.jsonl`), `seal_next`
+    // refuses with Conflict instead of jumping past `000002.jsonl`.
+    let root2 = temp_dir("todex-store03-no-gap-refuses");
+    let store2 = ConversationStore::new(root2.clone()).await.unwrap();
+    let id2 = store2
+        .create(ConversationManifest::new(
+            ProviderKind::Codex,
+            root2.clone(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let dir2 = root2.join("conversations").join(&id2);
+    for seq in 1..=20u64 {
+        store2
+            .append(&id2, "provider.event", json!({ "n": seq }))
+            .await
+            .unwrap();
+    }
+    store2.seal_active_for_tests(&id2).await.unwrap();
+    assert_eq!(store2.seal_all_for_tests(&id2).await.unwrap(), 1);
+    for seq in 21..=30u64 {
+        store2
+            .append(&id2, "provider.event", json!({ "n": seq, "pad": pad }))
+            .await
+            .unwrap();
+    }
+    store2.seal_active_for_tests(&id2).await.unwrap();
+    for seq in 31..=40u64 {
+        store2
+            .append(&id2, "provider.event", json!({ "n": seq, "pad": pad }))
+            .await
+            .unwrap();
+    }
+    store2.seal_active_for_tests(&id2).await.unwrap();
+    // `events.000001.seg (1..=20)`, `events.000002.jsonl (21..=30)`, `events.000003.jsonl (31..=40)`
+    // -> rename to `000001.jsonl` + `000002.jsonl` leaving no free slot in `(1..2)`.
+    fs::rename(
+        dir2.join("events.000002.jsonl"),
+        dir2.join("events.000001.jsonl"),
+    )
+    .unwrap();
+    fs::rename(
+        dir2.join("events.000003.jsonl"),
+        dir2.join("events.000002.jsonl"),
+    )
+    .unwrap();
+    let sealer2 = ConversationStore::new(root2.clone()).await.unwrap();
+    let err = sealer2.seal_next(&id2).await.unwrap_err();
+    assert!(
+        matches!(err, AppError::Conflict(_)),
+        "expected Conflict when no order-preserving slot exists, got {err:?}"
+    );
+    assert!(dir2.join("events.000001.jsonl").exists());
+    assert!(!dir2.join("events.000003.seg").exists());
+
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root2).unwrap();
+}
+
+#[tokio::test]
 async fn corrupted_merged_segment_recovers_from_readable_partial_leftover_plain() {
     let root = temp_dir("todex-store03-corrupt-seg-leftover");
     let store = ConversationStore::new(root.clone()).await.unwrap();

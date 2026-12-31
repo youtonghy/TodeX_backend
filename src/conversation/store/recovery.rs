@@ -1205,15 +1205,13 @@ async fn allocate_seal_target_number(
     if !seg_exists && !idx_exists {
         return Ok(preferred);
     }
-    let prev_seg = files[..start]
+    let prev_numbered = files[..start].iter().rev().find_map(JournalFile::number);
+    // Bound the target number by the first numbered file (`.seg` OR `.jsonl`)
+    // following `group` so sealing a colliding shard never jumps past a later
+    // unsealed plaintext shard and scrambles physical file order.
+    let next_numbered = files[start + group.len()..]
         .iter()
-        .rev()
-        .find(|file| file.is_sealed_segment())
-        .and_then(JournalFile::number);
-    let next_seg = files[start + group.len()..]
-        .iter()
-        .find(|file| file.is_sealed_segment())
-        .and_then(JournalFile::number);
+        .find_map(JournalFile::number);
     let dir = directory.to_owned();
     let (used_numbers, max_number) = tokio::task::spawn_blocking(move || {
         let mut used = HashSet::new();
@@ -1243,13 +1241,13 @@ async fn allocate_seal_target_number(
     })
     .await
     .map_err(blocking_error)??;
-    if let Some(hi) = next_seg {
-        let lo = prev_seg.unwrap_or(0);
+    if let Some(hi) = next_numbered {
+        let lo = prev_numbered.unwrap_or(0);
         if let Some(candidate) = (lo + 1..hi).find(|number| !used_numbers.contains(number)) {
             return Ok(candidate);
         }
         return Err(AppError::Conflict(format!(
-            "conversation {conversation_id} has no free segment number before segment {hi:06}"
+            "conversation {conversation_id} has no free order-preserving segment number before file {hi:06}"
         )));
     }
     Ok(max_number + 1)
